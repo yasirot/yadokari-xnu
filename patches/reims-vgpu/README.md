@@ -1,0 +1,14 @@
+# reims-vgpu へのパッチ (LGPL-3.0-or-later)
+
+ここに置くものは reims-vgpu (`GPL-2.0-or-later OR LGPL-3.0-or-later` のうち LGPL-3.0-or-later を選ぶ) を
+yadokari-xnu で使うためのパッチと、それを作るための見出しで、**LGPL-3.0-or-later** で配る。yadokari-xnu の
+ほかのファイル (MIT、XNU のパッチは APSL) とは混ぜない。使い方の決めは internal/research/licenses-and-tools.md の
+12-02 と 12-03 の追記、段 0 の結果は internal/design/metal-stage0.md。
+
+| ファイル | 中身 |
+|---|---|
+| 0001-host-region-memory-budget-cache-dir.patch | ホストのライブラリ: (1) config に region_host_address / region_length を足し、ホストが作ったメモリ (Windows ではセクションのビュー) を region (BAR 2) に使う。yadokari-xnu はそれをゲストの別のプロセス (ydkproc) にも写す。(2) 環境変数 REIMS_VGPU_MEMORY_BUDGET_MB で IOSurface のキャッシュと deferred の予算の元を抑える (ページファイルの無いホスト)。(3) 環境変数 REIMS_VGPU_CACHE_DIR でキャッシュの置き場を変える (C: に置かない)。テストは直していない (リリースの作りだけ) |
+| sdk-compat.h | ゲストの Metal の bundle (guest/bundle) を古い macOS の SDK (Xcode 26.3 の 26.2) で作るための宣言。tools/mac/reims-guest-build.sh が SDK に足りない時だけ読ませる |
+
+reims-vgpu の版: 23111b346937147ef6c577310406e40b679c3b2a (2026-12-02)。ホストの DLL、ゲストの kext、bundle は
+同じ版から作る。

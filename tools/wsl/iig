@@ -1,0 +1,54 @@
+#!/bin/bash
+# iig の代わり (Linux で XNU をビルドするため)。iig は Xcode にだけあり公開されていないので、出力は利用者の Mac の
+# Xcode で作る (internal/design/x1-plan.md)。ここでは Mac で作った出力を写すだけにする。
+#   iig --def X.iig --header X.h --impl X.iig.cpp [iig の引数...] -- [clang の引数...]
+# - $IIG_OUT (既定 $YX/iig-out) に <X>.h、<X>.iig.cpp、<X>.iig.sha256 (元の .iig の sha256) があれば写す。
+#   sha256 が今の .iig と合わなければ、古い出力として断る
+# - 無ければ、引数を $YX/build/iig-requests.txt に 1 行ずつ記録して失敗する (Mac で同じ引数で iig を動かすため)
+# - IIG_PLACEHOLDER=1 なら、#error だけの仮の出力を書く (IOKit 以外のビルドを先に進めるため)
+YX=${YX:-/root/yx}
+OUT=${IIG_OUT:-$YX/iig-out}
+REQ=$YX/build/iig-requests.txt
+def= header= impl=
+args=("$@")
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--def) def=$2; shift 2 ;;
+	--header) header=$2; shift 2 ;;
+	--impl) impl=$2; shift 2 ;;
+	--) break ;;
+	*) shift ;;
+	esac
+done
+if [ -z "$def" ] || [ -z "$header" ] || [ -z "$impl" ]; then
+	echo "iig (yadokari-xnu の代わり): --def、--header、--impl が要る" >&2
+	exit 2
+fi
+base=$(basename "$def" .iig)
+h=$OUT/$base.h
+c=$OUT/$base.iig.cpp
+s=$OUT/$base.iig.sha256
+if [ -f "$h" ] && [ -f "$c" ] && [ -f "$s" ]; then
+	want=$(cut -d' ' -f1 "$s")
+	have=$(sha256sum "$def" | cut -d' ' -f1)
+	if [ "$want" != "$have" ]; then
+		echo "iig (yadokari-xnu の代わり): $base の出力は別の $base.iig から作られている ($s)。Mac で作り直す" >&2
+		exit 1
+	fi
+	cp "$h" "$header" && cp "$c" "$impl"
+	exit $?
+fi
+if [ "${IIG_PLACEHOLDER:-0}" = 1 ]; then
+	# Mac の出力を待たずに IOKit 以外のビルドを進めるときだけ使う。中身は #error だけで、使えば必ず止まる
+	printf '#error "%s.h は iig の仮の出力 (IIG_PLACEHOLDER=1)。Mac で作った出力を取り込む"\n' "$base" >"$header"
+	printf '#error "%s.iig.cpp は iig の仮の出力 (IIG_PLACEHOLDER=1)"\n' "$base" >"$impl"
+	exit 0
+fi
+mkdir -p "$(dirname "$REQ")"
+{
+	printf '%s\t%s' "$PWD" "$(sha256sum "$def" | cut -d' ' -f1)"
+	printf '\t%q' "${args[@]}"
+	printf '\n'
+} >>"$REQ"
+echo "iig (yadokari-xnu の代わり): $base の出力が無い ($OUT)。引数を $REQ に記録した。Mac で作る (tools/mac/iig-gen.sh)" >&2
+exit 1

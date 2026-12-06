@@ -1,0 +1,107 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0001] kalloc, IOKit: build with clang that lacks Apple's XNU type builtins
+
+osfmk/kern/kalloc.h and iokit/IOKit/IOLib.h use __builtin_xnu_type_summary,
+__builtin_xnu_type_signature and __builtin_xnu_types_compatible without a
+guard. Only Apple's clang provides them, and kalloc.h is included by almost
+every file, so upstream clang cannot build the kernel at all.
+
+Keep the builtins when the compiler has them (__has_builtin) and otherwise
+fall back to: every type is data-only (one kalloc_type class instead of
+pointer/data segregation), an empty type signature, and no pointer type check.
+This only weakens the type-based heap hardening; allocation sizes do not change.
+
+Why not in the arch layer: the macros live in machine-independent headers that
+every subsystem includes, before any arch header can intervene.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-11-28.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/kern/kalloc.h
++++ b/osfmk/kern/kalloc.h
+@@ -858,8 +858,14 @@
+  *
+  * @param type          The type to analyze
+  */
++#if __has_builtin(__builtin_xnu_type_summary)
+ #define KT_SUMMARY_GRANULES(type) \
+ 	(__builtin_xnu_type_summary(type) & KT_SUMMARY_MASK_TYPE_BITS)
++#else
++/* yadokari-xnu: clang without Apple's type summary treats every type as data-only. */
++#define KT_SUMMARY_GRANULES(type) \
++	((void)sizeof(type), KT_SUMMARY_MASK_DATA & KT_SUMMARY_MASK_TYPE_BITS)
++#endif
+ 
+ /*!
+  * @macro KALLOC_TYPE_SIG_CHECK
+@@ -920,9 +926,14 @@
+  * @param ptr           the pointer whose type needs to be checked.
+  * @param type          the type which the pointer will be checked against.
+  */
++#if __has_builtin(__builtin_xnu_types_compatible)
+ #define KALLOC_TYPE_IS_COMPATIBLE_PTR(ptr, type)                         \
+ 	(__builtin_xnu_types_compatible(os_get_pointee_type(ptr), type) ||   \
+-	    __builtin_xnu_types_compatible(os_get_pointee_type(ptr), void))  \
++	    __builtin_xnu_types_compatible(os_get_pointee_type(ptr), void))
++#else
++/* yadokari-xnu: clang without Apple's type compatibility check accepts any pointer. */
++#define KALLOC_TYPE_IS_COMPATIBLE_PTR(ptr, type) 1
++#endif
+ 
+ #define KALLOC_TYPE_ASSERT_COMPATIBLE_POINTER(ptr, type) \
+ 	_Static_assert(KALLOC_TYPE_IS_COMPATIBLE_PTR(ptr, type), \
+@@ -1648,7 +1659,14 @@
+ #define KALLOC_TYPE_EMIT_SIG(sig_type, ...)                              \
+ 	(KALLOC_TYPE_CHECK(KT_SUMMARY_MASK_DATA, sig_type, ##__VA_ARGS__) || \
+ 	KALLOC_TYPE_VM_SIZE_CHECK(sig_type, ##__VA_ARGS__))?                 \
+-	"" : __builtin_xnu_type_signature(sig_type)
++	"" : KALLOC_TYPE_SIGNATURE(sig_type)
++
++#if __has_builtin(__builtin_xnu_type_signature)
++#define KALLOC_TYPE_SIGNATURE(sig_type) __builtin_xnu_type_signature(sig_type)
++#else
++/* yadokari-xnu: clang without Apple's type signature emits an empty signature. */
++#define KALLOC_TYPE_SIGNATURE(sig_type) ""
++#endif
+ 
+ /*
+  * Kalloc type flags are adjusted to indicate if the type is "data-only" or
+--- a/iokit/IOKit/IOLib.h
++++ b/iokit/IOKit/IOLib.h
+@@ -96,9 +96,14 @@
+ 	return s;
+ }
+ 
++#if __has_builtin(__builtin_xnu_types_compatible)
+ #define IOKIT_TYPE_IS_COMPATIBLE_PTR(ptr, type) \
+ 	(__builtin_xnu_types_compatible(os_get_pointee_type(ptr), type) ||   \
+-	    __builtin_xnu_types_compatible(os_get_pointee_type(ptr), void))  \
++	    __builtin_xnu_types_compatible(os_get_pointee_type(ptr), void))
++#else
++/* yadokari-xnu: clang without Apple's type compatibility check accepts any pointer. */
++#define IOKIT_TYPE_IS_COMPATIBLE_PTR(ptr, type) 1
++#endif
+ 
+ #define IOKIT_TYPE_ASSERT_COMPATIBLE_POINTER(ptr, type) \
+ 	_Static_assert(IOKIT_TYPE_IS_COMPATIBLE_PTR(ptr, type), \

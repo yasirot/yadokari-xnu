@@ -1,0 +1,56 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0002] i386: let the arch layer define CPU_DATA() without %gs
+
+XNU on x86 reaches the current CPU's cpu_data_t through %gs: CPU_DATA() is
+((cpu_data_t __seg_gs *)0), so every CPU_DATA()->field becomes a %gs-relative
+access, also inside machine-independent code through inline helpers
+(current_thread(), preemption level, ...). A user-mode XNU on Windows cannot
+use %gs for this: Windows keeps the thread's TEB there and restores it on every
+context switch.
+
+When YDK_XNU_USER is defined, take CPU_DATA() from the yadokari-xnu arch layer
+(<ydk_xnu/cpu_data.h>), which reads the cpu_data_t pointer from a Windows TLS
+slot. Builds without YDK_XNU_USER are unchanged.
+
+Why not only in the arch layer: the macro is defined in osfmk/i386/cpu_data.h,
+which machine-independent code includes; there is no hook to replace it.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-11-28.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/i386/cpu_data.h
++++ b/osfmk/i386/cpu_data.h
+@@ -351,7 +351,12 @@
+ #error use a compiler that supports address spaces or __seg_gs
+ #endif
+ 
++#if defined(YDK_XNU_USER)
++/* yadokari-xnu: user-mode XNU cannot own %gs (Windows keeps the TEB there). */
++#include <ydk_xnu/cpu_data.h>
++#else
+ #define CPU_DATA()            ((cpu_data_t __seg_gs *)0UL)
++#endif
+ 
+ /*
+  * Everyone within the osfmk part of the kernel can use the fast

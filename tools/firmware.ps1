@@ -1,0 +1,160 @@
+# ファームウェア (boot.efi) の役: イメージと NVRAM のファイルだけを読んで、次に何を起こすかを決めて起こす。インストールの
+# 段のつなぎ (Recovery → MSU の RAM ディスク → SU RAM ディスクの封印 → …) を、本物の Mac と同じく NVRAM と Boot.plist で決める。
+# internal/todo/plan-install.md。
+#   pwsh -File tools\firmware.ps1 -Image <img> -Nvram <nvram.bin> [-DryRun] [-Cpus 8] [-Mem 6144] [-SmbiosFile <file>]
+# 決め方:
+#   1. NVRAM の efi-boot-device (efi-boot-next があればそちら) から、ボリュームの UUID と boot.efi の道を取る
+#   2. そのボリューム (UUID で引く。名前は段ごとに変わる) の、boot.efi の横の com.apple.Boot.plist を読む
+#   3. Kernel Flags に auth-root-dmg=file:///<道> があれば: Root UUID のボリュームから dmg を取り出し、dmg の SHA-256 で引く
+#      作り置きの一式 (<イメージの横>\fw-cache\<ハッシュの頭>\basesystem.img と patch\) を使い、残りの Kernel Flags と
+#      ydk_bootuuid=<Root UUID> (本物の boot.efi は Root UUID を /chosen の boot-uuid に置く) で play.ps1 を起こす。
+#      UDIF の dmg は tools/mkbaseimg.sh (mkrecovery.sh の中)、生の APFS は tools/mkgptimg.py で GPT に包む
+#   4. auth-root-dmg が無く Kernel Flags がある (12-04 に見たのは -bsdmgroot だけ。入れた macOS の初めての起動で、XNU が
+#      同じイメージの Recovery の BaseSystem.dmg にルートを移して Data を作る): tools/start-macos.ps1 -WithBaseSystem
+#      -NoRestart -BootArgs '<Kernel Flags>' で入れた macOS を起こす
+#   5. Boot.plist が無い: ふつうの起動。tools/start-macos.ps1 で起こし、台本はそこで終わる (以後の再起動は start-macos が
+#      起こし直す。毎日の起動と同じ)
+#   6. 終了コード 12 (ゲストが再起動を頼んだ) なら 1 から読み直す。ほかは止まる
+# 入れた macOS の起動は、本物の Mac と同じく Cryptex を graft する (start-macos.ps1 の既定。パッチ 0028 が要る)。
+# -FakeGraft で前の形 (graftdmg を偽り、Preboot に写した中身を使う)。-NoGpu は start-macos.ps1 に渡す。
+# -DryRun: 読んだものと、起こすコマンドを出すだけ (作り置きも作らない)。
+# 毎日のイメージ (download\macos-image.txt) は断る (稽古のイメージだけに使う)。時間切れは付けない (段 3a の封印を切ると
+# イメージが壊れる)。記録は <イメージの横>\fw-<日時>-console.log と fw.log。
+param([Parameter(Mandatory = $true)][string]$Image, [Parameter(Mandatory = $true)][string]$Nvram, [switch]$DryRun,
+	[int]$Cpus = 8, [int]$Mem = 6144, [string]$SmbiosFile = '', [int]$MaxBoots = 10, [switch]$FakeGraft, [switch]$NoGpu, [switch]$FakeAmfi, [switch]$FakeSandbox)
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$Image = (Resolve-Path $Image).Path
+$imgDir = Split-Path -Parent $Image
+$daily = Join-Path $repo 'download\macos-image.txt'
+if (Test-Path $daily) {
+	$d = (Get-Content $daily -TotalCount 1).Trim().Trim('"')
+	if ($d -and (Test-Path $d) -and ((Resolve-Path $d).Path -eq $Image)) { throw "毎日のイメージ ($Image) には使わない" }
+}
+$fwlog = Join-Path $imgDir 'fw.log'
+function Note([string]$s) { $l = "[{0}] {1}" -f (Get-Date -Format 'MM-dd HH:mm:ss'), $s; Write-Host $l; if (-not $DryRun) { Add-Content -Path $fwlog -Value $l } }
+function Apfsr { $o = @(python -I (Join-Path $repo 'exp\stage3\apfsr.py') @args 2>&1); if ($LASTEXITCODE) { throw "apfsr.py $($args -join ' '): $($o -join ' ')" }; $o }
+
+# NVRAM のファイル (ydkd-xnu の --nvram) の「名前=値\0」の並びから、最後に現れた値を取る
+function Get-NvramVar([string]$name) {
+	$s = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($Nvram))
+	$v = $null
+	foreach ($e in ($s -split "`0")) { if ($e.StartsWith("$name=")) { $v = $e.Substring($name.Length + 1) } }
+	$v
+}
+# efi-boot-device の XML: <array><dict>IOMatch … UUID …</dict><dict>… Path …</dict></array>
+function Get-BootTarget {
+	$x = Get-NvramVar 'efi-boot-next'
+	$src = 'efi-boot-next'
+	if (-not $x) { $x = Get-NvramVar 'efi-boot-device'; $src = 'efi-boot-device' }
+	if (-not $x) { return $null }
+	$u = [regex]::Match($x, '<key>UUID</key>\s*<string>([0-9A-Fa-f-]{36})</string>')
+	$p = [regex]::Match($x, '<key>Path</key>\s*<string>([^<]*)</string>')
+	if (-not $u.Success -or -not $p.Success) { throw "$src の形が違う: $x" }
+	[pscustomobject]@{ From = $src; Uuid = $u.Groups[1].Value.ToUpper(); Path = $p.Groups[1].Value }
+}
+# apfsr.py vols の行から UUID → 名前
+function Get-VolumeName([string]$uuid) {
+	foreach ($l in (Apfsr $Image vols)) {
+		if ("$l" -match '^(.*?)\s+role=\S+\s+uuid=([0-9A-F-]{36})' -and $Matches[2] -eq $uuid) { return $Matches[1].Trim() }
+	}
+	throw "UUID $uuid のボリュームが無い"
+}
+function Find-MsysBash {
+	# $env:YDK_MSYS_BASH、$env:MSYS2_ROOT、各ドライブの直下の msys64 と MSYS2 の順 (tools/build.ps1 と同じ探し方)
+	$roots = @($env:MSYS2_ROOT) + @(foreach ($d in Get-PSDrive -PSProvider FileSystem) { foreach ($n in 'msys64', 'MSYS2') { Join-Path $d.Root $n } })
+	foreach ($b in @($env:YDK_MSYS_BASH) + @($roots | Where-Object { $_ } | ForEach-Object { Join-Path $_ 'usr\bin\bash.exe' })) { if ($b -and (Test-Path $b)) { return $b } }
+	throw 'MSYS2 の bash が無い ($env:YDK_MSYS_BASH で指す)'
+}
+function ConvertTo-MsysPath([string]$p) { $p = (Resolve-Path $p).Path; '/' + $p.Substring(0, 1).ToLower() + ($p.Substring(2) -replace '\\', '/') }
+
+# auth-root-dmg の dmg から、起こせる一式 (basesystem.img と patch\) を作る。dmg の SHA-256 の頭で作り置く
+function Get-RootSet([string]$dmg) {
+	$h = (Get-FileHash $dmg -Algorithm SHA256).Hash.Substring(0, 16)
+	$dir = Join-Path $imgDir "fw-cache\$h"
+	if ((Test-Path "$dir\basesystem.img") -and (Test-Path "$dir\patch")) { Note "作り置きを使う: $dir"; return $dir }
+	New-Item -ItemType Directory -Force $dir | Out-Null
+	$fs = [IO.File]::OpenRead($dmg); $head = New-Object byte[] 64; [void]$fs.Read($head, 0, 64)
+	[void]$fs.Seek(-512, 'End'); $tail = New-Object byte[] 4; [void]$fs.Read($tail, 0, 4); $fs.Close()
+	if ([Text.Encoding]::ASCII.GetString($head, 32, 4) -eq 'NXSB') {
+		Note "生の APFS なので GPT に包む: $dmg"
+		python -I (Join-Path $repo 'tools\mkgptimg.py') $dmg "$dir\basesystem.img"
+		if ($LASTEXITCODE) { throw 'mkgptimg.py が失敗' }
+	} elseif ([Text.Encoding]::ASCII.GetString($tail) -ne 'koly') { throw "dmg の形が分からない: $dmg" }
+	$bash = Find-MsysBash
+	$z = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+	$sz = if ($env:SEVENZ) { $env:SEVENZ } elseif ($z) { ConvertTo-MsysPath $z } else { '/d/local/data/scoop/shims/7z.exe' }
+	Note "一式を作る (mkrecovery.sh。数分〜十数分): $dir"
+	$env:MSYSTEM = 'MSYS'; $env:CHERE_INVOKING = '1'
+	& $bash -lc "cd '$(ConvertTo-MsysPath $repo)' && SEVENZ='$sz' bash tools/mkrecovery.sh '$(ConvertTo-MsysPath $dmg)' '$(ConvertTo-MsysPath $dir)'" *> "$dir\mkrecovery.log"
+	if ($LASTEXITCODE) { throw "mkrecovery.sh が失敗 ($dir\mkrecovery.log)" }
+	$dir
+}
+
+for ($boot = 1; $boot -le $MaxBoots; $boot++) {
+	$t = Get-BootTarget
+	if (-not $t) { Note 'NVRAM に起動先 (efi-boot-device) が無い。止まる'; break }
+	$vol = Get-VolumeName $t.Uuid
+	$folder = (Split-Path -Parent ($t.Path -replace '\\', '/')) -replace '\\', '/'
+	Note "起動先 ($($t.From)): $vol ($($t.Uuid)) の $($t.Path)"
+	$work = Join-Path $imgDir 'fw-work'
+	New-Item -ItemType Directory -Force $work | Out-Null
+	$plist = Join-Path $work 'com.apple.Boot.plist'
+	Remove-Item $plist -ErrorAction SilentlyContinue
+	try { [void](Apfsr $Image get $vol "$folder/com.apple.Boot.plist" $plist) } catch { Remove-Item $plist -ErrorAction SilentlyContinue }
+	# 入れた macOS を起こす start-macos.ps1 の引数 (4 と 5)
+	$sa = @('-NoProfile', '-File', (Join-Path $repo 'tools\start-macos.ps1'), '-Image', $Image, '-Nvram', (Resolve-Path $Nvram).Path)
+	if ($FakeGraft) { $sa += '-FakeGraft' }
+if ($FakeAmfi) { $sa += '-FakeAmfi' }
+if ($FakeSandbox) { $sa += '-FakeSandbox' }
+	if ($NoGpu) { $sa += '-NoGpu' }
+	if (-not (Test-Path $plist)) {
+		Note "Boot.plist が無い ($vol $folder): ふつうの起動"
+		Note ("起こすコマンド: start-macos.ps1 " + (($sa | Select-Object -Skip 3) -join ' '))
+		if ($DryRun) { break }
+		Note '入れた macOS を起こす。以後の再起動は start-macos.ps1 が起こし直す (台本はここで終わる)'
+		& pwsh @sa
+		break
+	}
+	$px = [xml](Get-Content $plist -Raw)
+	$kv = @{}; $keys = $px.plist.dict.ChildNodes
+	for ($i = 0; $i -lt $keys.Count - 1; $i++) { if ($keys[$i].Name -eq 'key') { $kv[$keys[$i].InnerText] = $keys[$i + 1].InnerText } }
+	$flags = "$($kv['Kernel Flags'])"; $rootUuid = "$($kv['Root UUID'])".ToUpper()
+	Note "Boot.plist: Kernel Flags = $flags、Root UUID = $rootUuid、Kernel Cache = $($kv['Kernel Cache']) (自前のカーネルなので使わない)"
+	$m = [regex]::Match($flags, 'auth-root-dmg=file://(\S+)')
+	if (-not $m.Success) {
+		if (-not $flags.Trim()) { Note 'Kernel Flags も auth-root-dmg も無い。この形はまだ台本に無いので止まる'; break }
+		$sa += @('-WithBaseSystem', '-NoRestart', '-BootArgs', $flags.Trim())
+		Note ("入れた macOS を Kernel Flags つきで起こす: start-macos.ps1 " + (($sa | Select-Object -Skip 3 | ForEach-Object { if ("$_" -match '\s') { "'$_'" } else { "$_" } }) -join ' '))
+		if ($DryRun) { break }
+		& pwsh @sa
+		$code = $LASTEXITCODE
+		Note "start-macos.ps1 の終了コード $code"
+		if ($code -ne 12) { Note '再起動ではないので止まる'; break }
+		continue
+	}
+	$dmgPath = [Uri]::UnescapeDataString($m.Groups[1].Value)
+	$rest = (($flags -replace 'auth-root-dmg=\S+', '') -replace '\s+', ' ').Trim()
+	$rootVol = Get-VolumeName $rootUuid
+	$bootArgs = "$rest ydk_bootuuid=$rootUuid"
+	$a = @('-RecoveryGui', '-NoRestart', '-RecoveryDir', '<一式>', '-TargetDisk', $Image, '-NvramFile', (Resolve-Path $Nvram).Path,
+		'-RootDev', 'disk2s1', '-Cpus', $Cpus, '-Mem', $Mem)
+	if ($SmbiosFile) { $a += @('-SmbiosFile', (Resolve-Path $SmbiosFile).Path) }
+	$a += @('-BootArgs', $bootArgs)
+	Note "ルートの dmg: $rootVol ($rootUuid) の $dmgPath"
+	if ($DryRun) {
+		Note ("起こすコマンド: play.ps1 " + (($a | ForEach-Object { if ("$_" -match '\s') { "'$_'" } else { "$_" } }) -join ' '))
+		break
+	}
+	$dmg = Join-Path $work ([IO.Path]::GetFileName($dmgPath))
+	Remove-Item $dmg -ErrorAction SilentlyContinue
+	[void](Apfsr $Image get $rootVol $dmgPath $dmg)
+	$set = Get-RootSet $dmg
+	$a[3] = $set
+	$con = Join-Path $imgDir ("fw-{0}-console.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+	Note ("起こす ($boot 回目): play.ps1 " + ($a -join ' ') + "。記録 $con")
+	& powershell -ExecutionPolicy Bypass -File (Join-Path $repo 'build\play-s3\play.ps1') @a *> $con
+	$code = $LASTEXITCODE
+	Note "ydkd-xnu の終了コード $code"
+	if ($code -ne 12) { Note '再起動ではないので止まる'; break }
+}

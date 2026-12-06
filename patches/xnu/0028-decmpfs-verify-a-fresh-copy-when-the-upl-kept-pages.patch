@@ -1,0 +1,92 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0028] decmpfs: verify a fresh copy when the UPL kept valid pages
+
+A user-mode XNU rewrites the syscall and %gs instructions of a code page in
+place when the page is entered executable into a user pmap (patch 0009).
+When a compressed file on a sealed volume is paged in with a verification
+block larger than a page (16 KiB), decmpfs_pagein_compressed keeps the
+pages that are already valid in the UPL, decompresses only the absent
+ones, and hands the whole UPL to VNOP_VERIFY. A kept page that was
+rewritten then makes the hash fail with EBADMSG. With the OS cryptex
+grafted for real (no ydk_fakegraft), this hit the shared cache's
+libsystem_kernel syscall stubs and launchd died ("initproc exited").
+
+With YDK_XNU_USER defined, when the verification block is larger than a
+page and any page of the range was kept, decompress the whole range
+again into a scratch buffer and verify that instead. The UPL is not
+touched. Ranges where every page was absent take the original path.
+Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-04.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -1595,11 +1595,44 @@
+ 
+ 	if (!err && verify_block_size) {
+ 		size_t cur_verify_block_size = verify_block_size;
+-
+-		if ((err = VNOP_VERIFY(vp, uplPos, vec.buf, rounded_uplSize, &cur_verify_block_size, NULL, 0, NULL, NULL))) {
++		void *verify_buf = vec.buf;
++#if defined(YDK_XNU_USER)
++		/*
++		 * yadokari-xnu: a page that was already valid in the UPL may have been rewritten in place by the
++		 * arch layer (patch 0009 rewrites the syscall and %gs instructions of a code page when it is
++		 * entered executable into a user pmap). The loop above kept such pages and decompressed only the
++		 * absent ones, so verifying the UPL would hash the rewritten bytes and fail, and a file on a
++		 * sealed volume (the shared cache in a grafted cryptex) could not be paged in. When any page of
++		 * the range was kept, decompress the whole range again into a scratch buffer and verify that.
++		 * The UPL is left as it is.
++		 */
++		void *ydk_scratch = NULL;
++		if (verify_block_size > PAGE_SIZE &&
++		    num_invalid_pages < (int)(round_page((vm_offset_t)uplSize) / PAGE_SIZE)) {
++			ydk_scratch = kalloc_data((vm_size_t)rounded_uplSize, Z_WAITOK | Z_ZERO);
++			if (ydk_scratch == NULL) {
++				err = ENOMEM;
++			} else {
++				decmpfs_vector ydk_vec = {
++					.buf = ydk_scratch,
++					.size = (size_t)rounded_uplSize,
++				};
++				uint64_t ydk_did_read = 0;
++				err = decmpfs_fetch_uncompressed_data(vp, cp, hdr, uplPos, uplSize, 1, &ydk_vec, &ydk_did_read);
++				verify_buf = ydk_scratch;
++			}
++		}
++		if (!err)
++#endif
++		if ((err = VNOP_VERIFY(vp, uplPos, verify_buf, rounded_uplSize, &cur_verify_block_size, NULL, 0, NULL, NULL))) {
+ 			ErrorLogWithPath("Verification failed with error %d, uplPos = %lld, uplSize = %d, did_read = %d, valid_pages = %d, invalid_pages = %d, tail_page_valid = %d\n",
+ 			    err, (long long)uplPos, (int)rounded_uplSize, (int)did_read, num_valid_pages, num_invalid_pages, file_tail_page_valid);
+ 		}
++#if defined(YDK_XNU_USER)
++		if (ydk_scratch != NULL) {
++			kfree_data(ydk_scratch, (vm_size_t)rounded_uplSize);
++		}
++#endif
+ 		/* XXX : If the verify block size changes, redo the read */
+ 	}
+ 

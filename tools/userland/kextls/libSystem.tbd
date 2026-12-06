@@ -1,0 +1,10 @@
+--- !tapi-tbd
+# yadokari-xnu: kextls のリンクに要る libSystem の書き出しの一部 (本物の libSystem は共有キャッシュにある)
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1351
+exports:
+  - targets:         [ x86_64-macos ]
+    symbols:         [ _printf, _strcmp, _malloc, _free, _qsort, _exit, ___stack_chk_guard, ___stack_chk_fail ]
+...

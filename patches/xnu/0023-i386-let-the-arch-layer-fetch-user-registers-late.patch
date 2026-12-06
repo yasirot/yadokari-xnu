@@ -1,0 +1,72 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0023] i386: let the arch layer fetch user registers late
+
+A user-mode XNU on Windows receives most user page faults through a
+debugger port. Reading the faulting thread's registers there costs about
+25 microseconds (GetThreadContext on another process's thread), while a
+page fault only needs the instruction pointer, the fault address and the
+error code, which the exception record already has. When YDK_XNU_USER is
+defined, the arch layer may hand such a fault to user_trap with only rip
+valid in the PCB and a mark in the unused isf._pad field. USER_STATE() is
+where every reader and writer of the user registers goes through (signal
+delivery, exception messages, thread_get_state and thread_set_state,
+backtraces, restartable ranges), so let it ask the arch layer to fetch the
+real registers first when the mark is set. The arch layer's own fast path
+reads thread->machine.iss directly. This cannot be done in the arch layer
+alone: the readers are spread over osfmk and bsd and are not hooks.
+Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-03.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/i386/thread.h
++++ b/osfmk/i386/thread.h
+@@ -161,7 +161,27 @@
+
+ #define THREAD_TO_PCB(Thr)      (&(Thr)->machine)
+
++#if defined(YDK_XNU_USER)
++/*
++ * yadokari-xnu (patch 0023): the arch layer may leave the user registers of
++ * a thread stopped in a page fault unfetched, with only rip valid and a mark
++ * in isf._pad. Fetch them before anyone reads or writes them.
++ */
++extern void ydk_user_state_fill(thread_t thr);
++#define USER_STATE(Thr)                                                         \
++	({                                                                      \
++	        thread_t __ydk_thr = (Thr);                                     \
++	        x86_saved_state_t *__ydk_iss = __ydk_thr->machine.iss;          \
++	        if (__builtin_expect(__ydk_iss != NULL &&                       \
++	            __ydk_iss->flavor == x86_SAVED_STATE64 &&                   \
++	            __ydk_iss->ss_64.isf._pad != 0, 0)) {                       \
++	                ydk_user_state_fill(__ydk_thr);                         \
++	        }                                                               \
++	        __ydk_iss;                                                      \
++	})
++#else
+ #define USER_STATE(Thr)         ((Thr)->machine.iss)
++#endif
+ #define USER_REGS32(Thr)        (saved_state32(USER_STATE(Thr)))
+ #define USER_REGS64(Thr)        (saved_state64(USER_STATE(Thr)))
+

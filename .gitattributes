@@ -1,0 +1,2 @@
+# WSL と MSYS2 の bash がシェルスクリプトとパッチを読むので、改行を変えずに書き出す (core.autocrlf=true の PC でも)
+* -text

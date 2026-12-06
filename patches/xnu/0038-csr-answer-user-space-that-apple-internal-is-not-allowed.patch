@@ -1,0 +1,94 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0038] csr: answer user space that CSR_ALLOW_APPLE_INTERNAL is not allowed in a user-mode XNU
+
+A user-mode XNU on Windows (YDK_XNU_USER) boots an installed macOS with
+kBootArgsFlagCSRBoot (src/xnu-arch/boot.c, boot-arg ydk_unauth_root=1),
+so csr_allow_all is set and csr_check() allows every flag except the
+always-enforced ones. The kernel needs that for CSR_ALLOW_APPLE_INTERNAL:
+AMFI trusts the NVRAM AMFITrustedKeys (which signs the guest's GPU bundle)
+only when csr_check(CSR_ALLOW_APPLE_INTERNAL) allows it.
+
+User space sees the same answer through csrctl(CSR_SYSCALL_CHECK). launchd
+caches it in kern.osvariant_status ("can has debugger"), and the guest then
+behaves like an Apple internal build: MobileAsset asks the internal asset
+server gdmf-staging-int.apple.com, which does not resolve outside Apple,
+so Xcode cannot download a simulator runtime (iOS 26.5 shows "Failed"),
+and Safari asks websitereview.corp.apple.com. A real Mac with SIP disabled
+by csrutil does not do this.
+
+With boot-arg ydk_user_noint=1, answer EPERM to a user space check whose
+mask has CSR_ALLOW_APPLE_INTERNAL. Kernel callers keep calling csr_check()
+directly and see no change. This cannot live in the arch layer: the check
+is in bsd/kern/kern_csr.c, which the arch layer does not replace.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-06.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/kern_csr.c
++++ b/bsd/kern/kern_csr.c
+@@ -342,6 +342,32 @@
+  * Syscall stubs
+  */
+ 
++#if defined(YDK_XNU_USER)
++/*
++ * Boot-arg ydk_user_noint=1: answer user space that CSR_ALLOW_APPLE_INTERNAL
++ * is not allowed. The arch layer boots an installed macOS with
++ * kBootArgsFlagCSRBoot, so csr_check() allows every flag, and the kernel
++ * callers that need CSR_ALLOW_APPLE_INTERNAL (AMFI's AMFITrustedKeys, apfs)
++ * keep calling csr_check() directly. User space must not see it: launchd
++ * caches it in kern.osvariant_status as "can has debugger", and MobileAsset
++ * then asks the internal asset server (gdmf-staging-int.apple.com), which
++ * does not resolve outside Apple, so Xcode cannot download a simulator.
++ */
++#include <pexpert/pexpert.h>
++
++static bool
++ydk_csr_user_noint(void)
++{
++	static int cached = -1;
++
++	if (cached < 0) {
++		int v = 0;
++		cached = (PE_parse_boot_argn("ydk_user_noint", &v, sizeof(v)) && v != 0) ? 1 : 0;
++	}
++	return cached == 1;
++}
++#endif /* YDK_XNU_USER */
++
+ int syscall_csr_check(struct csrctl_args *args);
+ int syscall_csr_get_active_config(struct csrctl_args *args);
+ 
+@@ -361,6 +387,11 @@
+ 		return error;
+ 	}
+ 
++#if defined(YDK_XNU_USER)
++	if ((mask & CSR_ALLOW_APPLE_INTERNAL) != 0 && ydk_csr_user_noint()) {
++		return EPERM;
++	}
++#endif
+ 	return csr_check(mask);
+ }
+ 

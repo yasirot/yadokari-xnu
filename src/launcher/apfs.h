@@ -1,0 +1,48 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * 読むだけの APFS の読み手 (暗号化なし)。exp/stage3/apfsr.py の、起動に要る所 (bootinfo と get) を C に移したもの。
+ * ydkmac.exe (ランチャー) が、入れた macOS を起こす前に boot.efi の役で使う。入力は信用しない (バイトを読むだけ)
+ */
+#ifndef YDK_LAUNCHER_APFS_H
+#define YDK_LAUNCHER_APFS_H
+#include <windows.h>
+#include <stdint.h>
+
+#define APFS_MAX_VOLS 100
+
+struct apfs_vol {
+	char name[257];
+	uint16_t role;
+	uint8_t uuid[16], group[16];
+	uint64_t xid, incompat, omap, root, snap_tree;
+	uint32_t root_type, snap_type;
+};
+
+struct apfs {
+	HANDLE f;
+	uint64_t off;    /* コンテナの始まりのバイトの位置 (GPT の APFS の区画) */
+	uint64_t nx_xid; /* 最新の checkpoint */
+	uint64_t nx_omap;
+	int nvols;
+	struct apfs_vol vols[APFS_MAX_VOLS];
+	char err[512];
+};
+
+/* 入れた macOS を起こすのに要る値 (apfsr.py bootinfo と同じ) */
+struct apfs_bootinfo {
+	char system[37];  /* 封印した System (役 0x0001) の UUID (ydk_rootuuid=) */
+	char group[37];   /* そのボリュームグループの UUID (= Data。ydk_bootuuid=、Preboot のフォルダの名前) */
+	char preboot[37]; /* Preboot (役 0x0010) の UUID */
+	char snap[256];   /* ルートにするスナップショット (com.apple.os.update- の xid の大きい方) */
+	char name[257];   /* System のボリュームの名前 */
+	int nsnap;
+};
+
+int apfs_open(struct apfs *a, const wchar_t *path);
+void apfs_close(struct apfs *a);
+int apfs_bootinfo(struct apfs *a, struct apfs_bootinfo *bi);
+/* ボリューム (名前か UUID) の中のファイルを outpath に写す。圧縮 (decmpfs) は扱わない。成功で 0 */
+int apfs_get(struct apfs *a, const char *vol, const char *path, const wchar_t *outpath);
+void apfs_fmt_uuid(const uint8_t *u, char *out);
+
+#endif

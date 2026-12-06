@@ -1,0 +1,160 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0035] vmm: hide the VMM flag from the Apple Account processes in a user-mode XNU
+
+A user-mode XNU on Windows (YDK_XNU_USER) runs the cpuid instruction of
+the host. Windows itself runs on Hyper-V (virtualization-based
+security), so CPUID.1:ECX[31] (VMM) is set and kern.hv_vmm_present,
+machdep.cpu.features and machdep.cpu.feature_bits say that the guest is
+a virtual machine.
+
+The macOS installer and software update depend on that: with VMM,
+BIDeviceInfoGetMacBoardID gives "VMM-x86_64", which is allowed without
+a T2 chip (internal/design/install.md). Apple Account does not: akd then
+asks AppleVirtualPlatform for a virtual machine identity (AVPIdentity),
+and the anisette provisioning fails. midStartProvisioning answers 200,
+midFinishProvisioning answers 401 ("No PTM! No TK!", AKAnisetteError
+-8008), and the Apple Account pane cannot sign in. A real Mac mini
+reports kern.hv_vmm_present 0.
+
+Hide VMM from the processes of Apple Account (akd, adid, appleaccountd,
+the AppleIDSettings extension and their neighbours) in those three
+sysctls, and keep it for every other process. The kernel itself still
+sees VMM (lock timeouts, TSC sync margin). Boot-arg ydk_vmm=0 hides it
+from every process, ydk_vmm=1 shows it to every process as before.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-05.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/dev/i386/sysctl.c
++++ b/bsd/dev/i386/sysctl.c
+@@ -43,6 +43,9 @@
+ #include <kern/kalloc.h>
+ #include <i386/pmap.h>
+ 
++#if defined(YDK_XNU_USER)
++extern boolean_t ydk_vmm_visible(void); /* bsd/kern/hvg_sysctl.c: hide VMM from the Apple Account processes */
++#endif
+ 
+ static int
+ _i386_cpu_info SYSCTL_HANDLER_ARGS
+@@ -141,7 +144,15 @@
+ 	char buf[512];
+ 
+ 	buf[0] = '\0';
++#if defined(YDK_XNU_USER)
++	uint64_t features = cpuid_features();
++	if (!ydk_vmm_visible()) {
++		features &= ~CPUID_FEATURE_VMM;
++	}
++	cpuid_get_feature_names(features, buf, sizeof(buf));
++#else
+ 	cpuid_get_feature_names(cpuid_features(), buf, sizeof(buf));
++#endif
+ 
+ 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+ }
+@@ -420,9 +431,24 @@
+     (void *)offsetof(i386_cpu_info_t, cpuid_stepping), sizeof(uint8_t),
+     i386_cpu_info, "I", "CPU stepping");
+ 
++#if defined(YDK_XNU_USER)
++static int
++cpu_feature_bits SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint64_t features = cpuid_info()->cpuid_features;
++	if (!ydk_vmm_visible()) {
++		features &= ~CPUID_FEATURE_VMM;
++	}
++	return SYSCTL_OUT(req, &features, sizeof(features));
++}
++SYSCTL_PROC(_machdep_cpu, OID_AUTO, feature_bits, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, cpu_feature_bits, "IU", "CPU features");
++#else
+ SYSCTL_PROC(_machdep_cpu, OID_AUTO, feature_bits, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
+     (void *)offsetof(i386_cpu_info_t, cpuid_features), sizeof(uint64_t),
+     i386_cpu_info, "IU", "CPU features");
++#endif
+ 
+ SYSCTL_PROC(_machdep_cpu, OID_AUTO, leaf7_feature_bits,
+     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -31,6 +31,46 @@
+ #include <kern/hvg_hypercall.h>
+ #include <stdbool.h>
+ 
++#if defined(YDK_XNU_USER)
++#include <sys/proc.h>
++#include <pexpert/pexpert.h>
++/*
++ * yadokari-xnu: the host Windows runs on Hyper-V, so CPUID.1:ECX[31] (VMM) is set and XNU says it runs in a VM.
++ * The macOS installer and software update need that (BIDeviceInfoIsVirtualMachine gives the board "VMM-x86_64",
++ * which is allowed without a T2 chip), but Apple Account then looks for an Apple virtual platform identity
++ * (AVPIdentity) and Apple refuses the anisette provisioning (midFinishProvisioning answers 401). A real Mac mini
++ * says 0, so hide VMM from the Apple Account, App Store and FairPlay processes only. Boot-arg ydk_vmm=0 hides it from every process,
++ * ydk_vmm=1 shows it to every process (as before). Hiding it from every process makes watchdogd assert (SIGILL three times, then launchd panics).
++ */
++boolean_t ydk_vmm_visible(void);
++boolean_t
++ydk_vmm_visible(void)
++{
++	static int mode = -1;
++	if (mode < 0) {
++		int v = 2;
++		if (!PE_parse_boot_argn("ydk_vmm", &v, sizeof(v))) {
++			v = 2;
++		}
++		mode = v;
++	}
++	if (mode != 2) {
++		return mode != 0;
++	}
++	static const char *const hide[] = {
++		"akd", "adid", "appleaccountd", "AppleIDSettings", "ADIUserAccountUpdater", "AuthKitUIService",
++		"accountsd", "cloudd", "cdpd", "identityservicesd", "apsd", "searchpartyuseragent", "appstoreagent", "storekitagent", "storedownloadd", "App Store", "appstorecomponentsd", "storeassetd", "storeuid", "commerce", "fairplayd", "fairplaydeviceidentityd",
++	};
++	const char *name = proc_best_name(current_proc());
++	for (unsigned i = 0; i < sizeof(hide) / sizeof(hide[0]); i++) {
++		if (strcmp(name, hide[i]) == 0) {
++			return FALSE;
++		}
++	}
++	return TRUE;
++}
++#endif
++
+ /* Translate hypercall error code to syscall error code */
+ static int
+ hv_ret_to_errno(hvg_hcall_return_t ret)
+@@ -144,6 +184,9 @@
+ #elif defined(__x86_64__)
+ 	extern boolean_t cpuid_vmm_present(void);
+ 	vmm_present = cpuid_vmm_present();
++#if defined(YDK_XNU_USER)
++	vmm_present = vmm_present && ydk_vmm_visible();
++#endif
+ #endif
+ 
+ 	vmm_present = !!vmm_present;

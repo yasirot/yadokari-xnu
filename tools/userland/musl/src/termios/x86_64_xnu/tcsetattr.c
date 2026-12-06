@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: MIT */
+/* yadokari-xnu: TCSANOW / TCSADRAIN / TCSAFLUSH は TIOCSETA / TIOCSETAW / TIOCSETAF */
+#include <termios.h>
+#include <sys/ioctl.h>
+#include <errno.h>
+
+int tcsetattr(int fd, int act, const struct termios *tio)
+{
+	if (act < 0 || act > 2) {
+		errno = EINVAL;
+		return -1;
+	}
+	return ioctl(fd, TIOCSETA + act, tio);
+}

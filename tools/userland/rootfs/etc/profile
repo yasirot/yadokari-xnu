@@ -1,0 +1,8 @@
+# yadokari-xnu: ログインの ash (init の busybox が起動する "-sh") が最初に読む
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export HOME=/root
+export TERM=xterm-256color
+[ -f /etc/hostname ] && hostname -F /etc/hostname
+export PS1='\u@\h:\w# '
+[ -f /etc/motd ] && cat /etc/motd
+cd "$HOME"

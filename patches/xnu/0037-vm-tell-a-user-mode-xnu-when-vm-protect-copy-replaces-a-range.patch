@@ -1,0 +1,75 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0037] vm: tell a user-mode xnu when vm_protect(VM_PROT_COPY) replaces a range with its own copy
+
+A user-mode XNU on Windows (YDK_XNU_USER) places the read-only parts of
+the dyld shared cache, including the slid __DATA_CONST, as large host
+views that XNU does not know about (patch 0021). Before XNU unmaps a
+range, the arch layer drops its views there, and the dropped part is
+then mapped 4 KB at a time from XNU's pages.
+
+vm_map_protect(VM_PROT_COPY) replaces a range with a copy-on-write copy
+of itself (vm_map_remap with vmf_overwrite), which unmaps the shared
+region submap there first. dyld does this to __DATA_CONST whenever it
+loads a dylib that overrides one in the shared cache (a Cryptex Safari's
+WebKit, for example) and patches the cache's references to it. The
+arch layer dropped the whole __DATA_CONST range for such processes,
+and each WebKit process then read-faulted about 19,000 pages of it one
+by one, although it wrote to only a few hundred.
+
+Right after the remap, the copy holds the same contents as before, so
+the views stay correct. Tell the arch layer about the remap, so that it
+can keep its __DATA_CONST views across the unmap inside it. A later
+write goes through a copy-on-write fault that enters a writable PTE,
+and the arch layer drops the view of that granule then.
+
+This cannot stay inside the arch layer: it only sees the pmap_remove,
+which looks the same for a copy and for a real unmap.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-06.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -5893,6 +5893,11 @@
+ 		kflags.vmkf_remap_prot_copy = true;
+ 		kflags.vmkf_tpro_enforcement_override = !vm_map_tpro_enforcement(original_map);
+ 		new_start = start;
++#if defined(YDK_XNU_USER)
++		/* yadokari-xnu: the remap below replaces the range with a copy of itself (patch 0037) */
++		extern void ydk_prot_copy_mark(pmap_t pmap, uint64_t start, uint64_t end, int on);
++		ydk_prot_copy_mark(original_map->pmap, start, end, 1);
++#endif
+ 		kr = vm_map_remap(original_map,
+ 		    vm_sanitize_wrap_addr_ref(&new_start),
+ 		    end - start,
+@@ -5904,6 +5909,9 @@
+ 		    vm_sanitize_wrap_prot_ref(&cur_prot), /* IN/OUT */
+ 		    vm_sanitize_wrap_prot_ref(&max_prot), /* IN/OUT */
+ 		    VM_INHERIT_DEFAULT);
++#if defined(YDK_XNU_USER)
++		ydk_prot_copy_mark(original_map->pmap, start, end, 0);
++#endif
+ 		if (kr != KERN_SUCCESS) {
+ 			vmlp_api_end(VM_MAP_PROTECT, kr);
+ 			return kr;

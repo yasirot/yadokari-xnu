@@ -1,0 +1,10 @@
+--- !tapi-tbd
+# yadokari-xnu: kextls のリンクに要る IOKit の書き出しの一部 (本物は共有キャッシュにある)
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit'
+current-version: 275
+exports:
+  - targets:         [ x86_64-macos ]
+    symbols:         [ _OSKextCopyLoadedKextInfo ]
+...

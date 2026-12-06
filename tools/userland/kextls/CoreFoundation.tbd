@@ -1,0 +1,14 @@
+--- !tapi-tbd
+# yadokari-xnu: kextls のリンクに要る CoreFoundation の書き出しの一部 (本物は共有キャッシュにある)
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'
+current-version: 3038.1
+exports:
+  - targets:         [ x86_64-macos ]
+    symbols:         [ _CFDictionaryGetCount, _CFDictionaryGetKeysAndValues, _CFDictionaryGetValue,
+                       _CFStringCreateWithCString, _CFStringGetCString, _CFNumberGetValue, _CFArrayGetCount,
+                       _CFArrayGetValueAtIndex, _CFArrayCreate, _CFGetTypeID, _CFStringGetTypeID,
+                       _CFNumberGetTypeID, _CFDataGetTypeID, _CFArrayGetTypeID, _CFDataGetLength,
+                       _CFDataGetBytePtr, _CFRelease, _kCFTypeArrayCallBacks ]
+...

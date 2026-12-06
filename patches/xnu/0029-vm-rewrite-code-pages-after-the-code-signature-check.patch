@@ -1,0 +1,96 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0029] vm: rewrite code pages after the code signature check
+
+Patch 0009 hands a file-backed page to the arch layer, which rewrites its
+syscall and %gs instructions in place, at the top of
+vm_fault_enter_prepare. That is before vm_fault_validate_cs, so the first
+time a page was entered executable its code signature was checked against
+the rewritten bytes and the page was tainted. Counted with patch 0030
+(ydk_csv=1) on one boot of macOS 26: about 62,000 pages hashed, 267
+tainted, all of them in dyld and the dyld shared cache (the only files
+with syscall instructions). The stand-in policy sets no CS_KILL / CS_HARD,
+so nothing acts on the taint today, but the real AppleMobileFileIntegrity
+kext sets them on platform binaries (internal/todo/plan-real-amfi.md).
+
+With YDK_XNU_USER defined, move the rewrite to just after
+vm_fault_validate_cs succeeds. The check sees the original bytes and
+marks the page validated. A validated page is not checked again unless it
+was mapped writable (vmp_wpmapped), which the host's rewrite does not set.
+With this ordering the same boot hashed about 60,000 pages and tainted 0.
+Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-04 to 2026-12-05.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -3997,21 +3997,6 @@
+ 
+ 	vm_object_lock_assert_held(object);
+ 
+-#if defined(YDK_XNU_USER)
+-	/* yadokari-xnu: rewrite syscall and %gs instructions of file code for the host (patch 0009) */
+-	{
+-		extern const struct memory_object_pager_ops vnode_pager_ops;
+-		extern void ydk_code_page_patch(ppnum_t pn, uint64_t fileoff, uint64_t filesize, struct vnode *vp);
+-		extern off_t ubc_getsize(struct vnode *);
+-		if (pmap != kernel_pmap && (*prot & VM_PROT_EXECUTE) && !object->internal &&
+-		    object->pager != MEMORY_OBJECT_NULL && object->pager->mo_pager_ops == &vnode_pager_ops) {
+-			struct vnode *ydk_vp = vnode_pager_lookup_vnode(object->pager);
+-			ydk_code_page_patch(VM_PAGE_GET_PHYS_PAGE(m), m->vmp_offset + object->paging_offset,
+-			    ydk_vp ? (uint64_t)ubc_getsize(ydk_vp) : 0, ydk_vp);
+-		}
+-	}
+-#endif
+-
+ #if KASAN
+ 	if (pmap == kernel_pmap) {
+ 		kasan_notify_address(vaddr, PAGE_SIZE);
+@@ -4099,6 +4084,26 @@
+ 	    *prot, caller_prot, fault_page_size, fault_phys_offset,
+ 	    fault_info, &is_tainted);
+ 	if (kr == KERN_SUCCESS) {
++#if defined(YDK_XNU_USER)
++		/*
++		 * yadokari-xnu: rewrite syscall and %gs instructions of file code for the host (patch 0009). Done
++		 * here, after the code signature has been checked (patch 0029): the check then sees the original
++		 * bytes, and the page keeps its validated state, so it is not checked again after the rewrite.
++		 * Rewriting first made the check hash the rewritten page and taint it (CS_KILL processes such as
++		 * cloudd died with "Text page corruption detected").
++		 */
++		{
++			extern const struct memory_object_pager_ops vnode_pager_ops;
++			extern void ydk_code_page_patch(ppnum_t pn, uint64_t fileoff, uint64_t filesize, struct vnode *vp);
++			extern off_t ubc_getsize(struct vnode *);
++			if (pmap != kernel_pmap && (*prot & VM_PROT_EXECUTE) && !object->internal &&
++			    object->pager != MEMORY_OBJECT_NULL && object->pager->mo_pager_ops == &vnode_pager_ops) {
++				struct vnode *ydk_vp = vnode_pager_lookup_vnode(object->pager);
++				ydk_code_page_patch(VM_PAGE_GET_PHYS_PAGE(m), m->vmp_offset + object->paging_offset,
++				    ydk_vp ? (uint64_t)ubc_getsize(ydk_vp) : 0, ydk_vp);
++			}
++		}
++#endif
+ 		/*
+ 		 * We either have a good page, or a tainted page that has been accepted by the process.
+ 		 * In both cases the page will be entered into the pmap.

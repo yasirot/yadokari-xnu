@@ -1,0 +1,19 @@
+#pragma once
+/* 使える版の印は、migcom のビルドでは意味が無いので消す */
+#define __OSX_AVAILABLE(...)
+#define __OSX_AVAILABLE_STARTING(...)
+#define __OSX_AVAILABLE_BUT_DEPRECATED(...)
+#define __OSX_AVAILABLE_BUT_DEPRECATED_MSG(...)
+#define __IOS_AVAILABLE(...)
+#define __IOS_PROHIBITED
+#define __TVOS_PROHIBITED
+#define __WATCHOS_PROHIBITED
+#define __API_AVAILABLE(...)
+#define __API_DEPRECATED(...)
+#define __API_DEPRECATED_WITH_REPLACEMENT(...)
+#define __API_UNAVAILABLE(...)
+#define API_AVAILABLE(...)
+#define API_DEPRECATED(...)
+#define API_UNAVAILABLE(...)
+#define __SPI_AVAILABLE(...)
+#define SPI_AVAILABLE(...)

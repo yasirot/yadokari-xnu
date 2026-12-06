@@ -1,0 +1,143 @@
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 7da5110..a0ba741 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -712,6 +712,16 @@ typedef struct {
+   uint16_t headless_mode_width;
+   // As `headless_mode_width`.
+   uint16_t headless_mode_height;
++  // (yadokari-xnu's patch) The region's memory (BAR 2), given by the host, or NULL for the
++  // library's own: `region_length` bytes, page-aligned, zeros, mapped readable and writable in
++  // this process until it exits, which the host maps into the guest and its other processes as
++  // it does the guest's RAM (on Windows a view of a pagefile-backed section the host made). A
++  // host built before this field, whose `struct_size` ends before it, gives none. Refused
++  // (RVG_ERR_INVALID_ARGUMENT): an address given with a length other than the region's size.
++  void *region_host_address;
++  // The bytes at `region_host_address`: the region's size (RVG_GRAPHICS_REGION_SIZE), or 0
++  // with no address.
++  uint64_t region_length;
+ } RvgGraphicsDeviceConfig;
+ 
+ #ifdef __cplusplus
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index f045034..ba4b4f9 100644
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -446,6 +446,16 @@ pub struct RvgGraphicsDeviceConfig {
+     pub headless_mode_width: u16,
+     /// As `headless_mode_width`.
+     pub headless_mode_height: u16,
++    /// (yadokari-xnu's patch) The region's memory (BAR 2), given by the host, or NULL for the
++    /// library's own: `region_length` bytes, page-aligned, zeros, mapped readable and writable in
++    /// this process until it exits, which the host maps into the guest and its other processes as
++    /// it does the guest's RAM (on Windows a view of a pagefile-backed section the host made). A
++    /// host built before this field, whose `struct_size` ends before it, gives none. Refused
++    /// (RVG_ERR_INVALID_ARGUMENT): an address given with a length other than the region's size.
++    pub region_host_address: *mut c_void,
++    /// The bytes at `region_host_address`: the region's size (RVG_GRAPHICS_REGION_SIZE), or 0
++    /// with no address.
++    pub region_length: u64,
+ }
+ 
+ // SAFETY: repr(C), a u32 first; pointers and u32s.
+@@ -675,6 +685,14 @@ unsafe fn create(
+         pool,
+         pool_host_memory,
+         headless_mode: Some((c.headless_mode_width, c.headless_mode_height)),
++        region_memory: match (c.region_host_address.is_null(), c.region_length) {
++            (true, 0) => None,
++            (false, len) => match usize::try_from(len) {
++                Ok(len) => Some((c.region_host_address as usize, len)),
++                Err(_) => return refuse(RVG_ERR_INVALID_ARGUMENT),
++            },
++            (true, _) => return refuse(RVG_ERR_INVALID_ARGUMENT),
++        },
+     };
+     match GraphicsDevice::with_platform(<Plat as reims_vgpu::ApiPlatform>::process(), config) {
+         Ok(d) => {
+diff --git a/crates/reims-vgpu-vulkan/src/os/windows/app_data.rs b/crates/reims-vgpu-vulkan/src/os/windows/app_data.rs
+index 1033a4d..7a7e1ec 100644
+--- a/crates/reims-vgpu-vulkan/src/os/windows/app_data.rs
++++ b/crates/reims-vgpu-vulkan/src/os/windows/app_data.rs
+@@ -18,6 +18,11 @@ const DIRECTORY: &str = "reims-vgpu";
+ /// `reims-vgpu` in the user's local application data folder; `None` where the shell names no
+ /// such folder.
+ pub(crate) fn cache_directory() -> Option<PathBuf> {
++    // (yadokari-xnu's patch) REIMS_VGPU_CACHE_DIR names the library's directory itself, where the
++    // host keeps its files on another drive than the user's profile.
++    if let Some(dir) = std::env::var_os("REIMS_VGPU_CACHE_DIR").filter(|d| !d.is_empty()) {
++        return Some(PathBuf::from(dir));
++    }
+     let mut path: windows_sys::core::PWSTR = std::ptr::null_mut();
+     // SAFETY: the folder of the process's own user (no token, no flags), into a live
+     // out-parameter the call sets to a string it allocates, freed below whatever the call returned.
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 5e359c1..3526e54 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -380,6 +380,11 @@ pub struct GraphicsConfig {
+     /// several. `None` is 1920 × 1080, as a config made before the field has. Unread where the
+     /// device has a window, whose size is its displays' mode.
+     pub headless_mode: Option<(u16, u16)>,
++    /// (yadokari-xnu's patch) The region's memory, given by the host: `(address, length)`, the
++    /// length the region's size, the memory page-aligned, zeros, mapped readable and writable in
++    /// the process until it exits; `None` for the platform's or the library's own. Given with
++    /// another length, [`Error::InvalidArgument`].
++    pub region_memory: Option<(usize, usize)>,
+ }
+ 
+ /// The architecture of the macOS guest a graphics device serves ([`GraphicsConfig::guest_arch`]).
+@@ -431,6 +436,17 @@ fn deferred_budget(features: u64, own_memory: u64) -> u64 {
+ /// 2.2 GB of it too. With it, a walk trimmed 193 MiB, and the 3D page still asked 169-203 MiB past
+ /// the card: its 462 MiB of unreferenced shapes were dirty or planes, which stay until a copy out
+ /// writes them back (job m3-max-64350).
++/// (yadokari-xnu's patch) `own_memory`, at most `REIMS_VGPU_MEMORY_BUDGET_MB` mebibytes where the
++/// environment sets it to a number above 0: a host with no page file, whose commit limit is its RAM,
++/// keeps the caches and deferred blocks ([`cache_budget`], [`deferred_budget`]) to what it can spare
++/// beside the guest's RAM.
++fn memory_budget_cap(own_memory: u64) -> u64 {
++    match std::env::var("REIMS_VGPU_MEMORY_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
++        Some(mb) if mb > 0 => own_memory.min(mb.saturating_mul(1 << 20)),
++        _ => own_memory,
++    }
++}
++
+ fn cache_budget(own_memory: u64, unified: bool) -> u64 {
+     if unified {
+         own_memory / 2
+@@ -739,9 +755,23 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+             let pool_host_memory = config.pool_host_memory;
+             let size = usize::try_from(reims_vgpu_graphics::REGION_SIZE)
+                 .map_err(|_| Error::HostResources)?;
+-            let region = (platform.graphics_region(size))
+-                .or_else(|| Region::new(size))
+-                .ok_or(Error::HostResources)?;
++            let region = match config.region_memory {
++                // (yadokari-xnu's patch) The host's memory, which it maps into the guest's other
++                // processes as it does the guest's RAM; the host keeps it mapped until it exits,
++                // so the region's holder frees nothing.
++                Some((address, length)) => {
++                    if length != size || address == 0 || address % 4096 != 0 {
++                        return Err(Error::InvalidArgument);
++                    }
++                    // SAFETY: the host's contract (`GraphicsConfig::region_memory`): page-aligned,
++                    // zeros, readable and writable, and mapped until the process exits.
++                    unsafe { Region::over(address as *mut u8, length, Box::new(())) }
++                        .ok_or(Error::InvalidArgument)?
++                }
++                None => (platform.graphics_region(size))
++                    .or_else(|| Region::new(size))
++                    .ok_or(Error::HostResources)?,
++            };
+             let region = Arc::new(region);
+             // The device the decoder drives, and its caps blob, which the guest bundle reads
+             // before it makes any queue. A host with no GPU device cannot run the lane.
+@@ -1034,7 +1064,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+             // The decoder carries out each feature the device may offer; the device's registers
+             // read the budget only where it offers the deferred blocks.
+             let offerable = features | features_16k;
+-            let own_memory = gpu_device.own_memory_budget();
++            let own_memory = memory_budget_cap(gpu_device.own_memory_budget());
+             let deferred_budget = deferred_budget(offerable, own_memory);
+             decoder.set_deferred_budget(deferred_budget);
+             // A platform that keeps pins only in its known blocks has the decoder count the

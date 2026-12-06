@@ -1,0 +1,54 @@
+#!/bin/bash
+# xcrun の代わり (Linux で XNU をビルドするため)。XNU の makedefs は /usr/bin/xcrun を決め打ちで呼ぶので、
+# tools/wsl/install-tools.sh が /usr/bin/xcrun に置く。答えるのは、道具の場所 (-find) と、偽の SDK
+# (公開ソースの部品だけで組んだもの。$YX/sdk) の場所と版だけ。それ以外は失敗にする。
+#   xcrun [-sdk 名前] -find 道具 | --find 道具
+#   xcrun [-sdk 名前] -show-sdk-path | -show-sdk-version | -show-sdk-platform-path | -show-sdk-build-version
+#   xcrun [-sdk 名前] 道具 引数...      (道具をそのまま動かす)
+YX=${YX:-/root/yx}
+LLVM=/usr/lib/llvm-21/bin
+SDK=$YX/sdk
+SDK_VERSION=26.0
+
+find_tool() {
+	case "$1" in
+	cc | clang | gcc) echo "$YX/tools/bin/darwin-clang" ;;
+	c++ | clang++ | g++) echo "$YX/tools/bin/darwin-clang++" ;;
+	mig) echo "$YX/tools/bin/mig" ;;
+	iig) echo "$YX/tools/bin/iig" ;;
+	migcom) echo "$YX/tools/libexec/migcom" ;;
+	ld) echo "$LLVM/ld64.lld" ;;
+	dsymutil) echo "$LLVM/dsymutil" ;;
+	strip | lipo | nm | otool | objdump | ar | ranlib)
+		echo "$LLVM/llvm-$1" ;;
+	libtool) echo "$LLVM/llvm-libtool-darwin" ;;
+	unifdef | cmake | ninja | python3 | git | flex | bison | perl | make)
+		command -v "$1" ;;
+	gm4 | m4) command -v m4 ;;
+	*) return 1 ;; # codesign_allocate、ctf*、docc、scan-build、nmedit など (無い)
+	esac
+}
+
+sdk=
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-sdk | --sdk) sdk=$2; shift 2 ;;
+	-v | -verbose | --verbose | -l | -log | --log | -n | -no-cache | --no-cache | -k | -kill-cache | --kill-cache) shift ;;
+	-find | --find)
+		p=$(find_tool "$2") && [ -n "$p" ] && [ -x "$p" ] && { echo "$p"; exit 0; }
+		echo "xcrun: error: unable to find utility \"$2\" (yadokari-xnu の xcrun の代わり)" >&2
+		exit 1 ;;
+	-show-sdk-path | --show-sdk-path) echo "$SDK"; exit 0 ;;
+	-show-sdk-version | --show-sdk-version) echo "$SDK_VERSION"; exit 0 ;;
+	-show-sdk-build-version | --show-sdk-build-version) echo "yadokari-xnu"; exit 0 ;;
+	-show-sdk-platform-path | --show-sdk-platform-path) echo "$YX/platforms/MacOSX.platform"; exit 0 ;;
+	-show-sdk-platform-version | --show-sdk-platform-version) echo "$SDK_VERSION"; exit 0 ;;
+	-*) echo "xcrun: error: unknown option $1 (yadokari-xnu の xcrun の代わり)" >&2; exit 1 ;;
+	*)
+		p=$(find_tool "$1") || { echo "xcrun: error: unable to find utility \"$1\"" >&2; exit 1; }
+		shift
+		exec "$p" "$@" ;;
+	esac
+done
+echo "xcrun: error: nothing to do" >&2
+exit 1

@@ -1,0 +1,98 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0033] work_interval: check the privilege the way a real Mac does
+
+work_interval_ctl in the open source release (xnu-12377.121.6) checks
+PRIV_WORK_INTERVAL (the com.apple.private.kernel.work-interval
+entitlement) for every create. AppKit creates a CA_CLIENT work interval
+(create flags 0x30000000) for its performance regulator in every app and
+aborts the app with "Failed to create performance regulator work
+interval (error 1)" when that fails. Finder, Setup Assistant and
+TextEdit on macOS 26 do not have the entitlement. With the real macOS 26
+AMFI and Sandbox kexts nothing grants the privilege to them, and Finder
+aborted as soon as it scrolled; until now the arch layer's stand-in MAC
+policy granted the privilege to every process and hid the difference.
+
+A command line tool without the entitlement on a real Mac (macOS 15.7.4,
+exp/mac-probes/wi-probe.c, calling the syscall directly) gets:
+- CA_CLIENT: created
+- DEFAULT, COREAUDIO, CA_RENDER_SERVER, and DEFAULT or COREAUDIO with
+  JOINABLE|GROUP: EPERM
+- WORK_INTERVAL_FLAG_UNRESTRICTED with both JOINABLE and GROUP (DEFAULT
+  and COREAUDIO): created
+- WORK_INTERVAL_FLAG_UNRESTRICTED without both of them (DEFAULT,
+  COREAUDIO, COREMEDIA, CA_CLIENT, DEFAULT|JOINABLE): EINVAL
+
+Do the same: skip the privilege check for the CA_CLIENT type and for
+the UNRESTRICTED flag with JOINABLE and GROUP on the types
+sys/work_interval.h allows the flag for, refuse other uses of the flag
+with EINVAL, and keep the check for everything else. When the check
+fails, builds with YDK_XNU_USER print the process name and the create
+flags (first 16 times).
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-05.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -68,7 +68,39 @@
+ 			return error;
+ 		}
+ 
+-		if ((error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
++		/*
++		 * Work intervals that need no PRIV_WORK_INTERVAL, as measured on a real Mac
++		 * (macOS 15.7.4, a command line tool without the entitlement):
++		 * - the CA_CLIENT type, which AppKit and UIKit create once per app
++		 *   (kern_work_interval_create soft-fails it for non-apps on macOS)
++		 * - WORK_INTERVAL_FLAG_UNRESTRICTED together with both JOINABLE and GROUP,
++		 *   for the types sys/work_interval.h allows it for (COREAUDIO, CA_CLIENT,
++		 *   DEFAULT); any other use of the flag is EINVAL
++		 */
++		uint32_t wi_flags = create_params.wicp_create_flags;
++		uint32_t wi_type = wi_flags & WORK_INTERVAL_TYPE_MASK;
++		if (wi_flags & WORK_INTERVAL_FLAG_UNRESTRICTED) {
++			const uint32_t wi_need = WORK_INTERVAL_FLAG_JOINABLE | WORK_INTERVAL_FLAG_GROUP;
++			if ((wi_flags & wi_need) != wi_need ||
++			    (wi_type != WORK_INTERVAL_TYPE_DEFAULT &&
++			    wi_type != WORK_INTERVAL_TYPE_COREAUDIO &&
++			    wi_type != WORK_INTERVAL_TYPE_CA_CLIENT)) {
++				return EINVAL;
++			}
++		} else if (wi_type != WORK_INTERVAL_TYPE_CA_CLIENT &&
++		    (error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
++#if defined(YDK_XNU_USER)
++			{
++				extern void proc_selfname(char *buf, int size);
++				static uint32_t ydk_wi_logged;
++				if (ydk_wi_logged++ < 16) {
++					char ydk_name[32] = "";
++					proc_selfname(ydk_name, sizeof(ydk_name));
++					printf("work_interval: %s has no PRIV_WORK_INTERVAL (create flags 0x%x)\n",
++					    ydk_name, wi_flags);
++				}
++			}
++#endif
+ 			return error;
+ 		}
+ 

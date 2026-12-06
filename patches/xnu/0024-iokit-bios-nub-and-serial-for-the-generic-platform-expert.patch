@@ -1,0 +1,84 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0024] iokit: a bios nub and the serial number for the generic platform expert
+
+A user-mode XNU on Windows has no platform kext (AppleACPIPlatform) and
+runs the generic IOPlatformExpert (patch 0005). On a Mac the platform kext
+makes the "bios" nub that AppleSMBIOS attaches to, and turns the device
+tree root's "serial-number" into IOPlatformSerialNumber. When YDK_XNU_USER
+is defined, let the generic platform expert make a "bios" nub when it
+starts, and let createSystemSerialNumberString read the root's
+serial-number as a C string. The arch layer puts the SMBIOS table and the
+serial number of the user's own Mac there (internal/design/smbios.md). The
+"top-level" property of configure() cannot be used: it removes entries
+from a collection that is already in the registry, which panics
+("Trying to change a collection in the registry"). This cannot be done in
+the arch layer alone: both are in IOKit. Builds without YDK_XNU_USER are
+unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-03.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -203,6 +203,21 @@
+ 	 * gethostuuid(2) waits forever: configd's IPConfiguration blocked its main thread, and DHCP never ran
+ 	 */
+ 	publishPlatformUUIDAndSerial();
++	/*
++	 * yadokari-xnu (patch 0024): the "bios" nub AppleSMBIOS attaches to (IONameMatch bios on an IOPlatformDevice;
++	 * AppleACPIPlatform makes it on a Mac)
++	 */
++	{
++		OSDictionary *bd = OSDictionary::withCapacity(1);
++		IOService *bios = bd != NULL ? createNub(bd) : NULL;
++		OSSafeReleaseNULL(bd);
++		if (bios != NULL) {
++			bios->setName("bios");
++			bios->attach(this);
++			bios->registerService();
++			bios->release();
++		}
++	}
+ 	/* NVRAM that survives a reboot: the arch layer's controller, backed by a host file (ydkd-xnu --nvram) */
+ 	{
+ 		extern IONVRAMController *ydk_nvram_controller(void);
+@@ -383,6 +398,18 @@
+ OSString*
+ IOPlatformExpert::createSystemSerialNumberString(OSData* myProperty)
+ {
++#if defined(YDK_XNU_USER)
++	/*
++	 * yadokari-xnu (patch 0024): the device tree root's serial-number is a C string (the arch layer puts the
++	 * serial number of the user's own Mac there). A Mac's platform kext makes IOPlatformSerialNumber from it
++	 */
++	if (myProperty != NULL && myProperty->getLength() > 1 && myProperty->getLength() <= 64) {
++		const char *s = (const char *) myProperty->getBytesNoCopy();
++		if (s[0] != 0 && strnlen(s, myProperty->getLength()) < myProperty->getLength()) {
++			return OSString::withCString(s);
++		}
++	}
++#endif
+ 	return NULL;
+ }
+ 

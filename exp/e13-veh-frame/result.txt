@@ -1,0 +1,96 @@
+CPU: Intel(R) Core(TM) Ultra 7 155H
+Windows: 10.0 build 26300
+XCR0 = 0x7、cpuid(0xd,0): 今の XCR0 の xsave の大きさ 832、全部の機能で 832、対応のマスク 0x7
+cpuid(0xd,1): eax 0xf (XSAVEOPT 1、XSAVEC 1、XGETBV1 1、XSAVES 1)、XCR0|XSS の大きさ 848、XSS で使える 0x1800
+  機能  2 AVX(YMM_H)   : 大きさ  256、標準の形の位置  576、XCR0 (利用者)
+  機能 11 CET_U        : 大きさ   16、標準の形の位置    0、XSS (監督者)
+  機能 12 CET_S        : 大きさ   24、標準の形の位置    0、XSS (監督者)
+GetEnabledXStateFeatures = 0x807: 0(x87) 1(SSE) 2(AVX(YMM_H)) 11(CET_U)
+このプロセスの CET の影のスタック: 無効
+sizeof(CONTEXT) 1232、sizeof(EXCEPTION_RECORD) 152
+
+状態 / 例外 / rsp%64 / XINUSE / マスク / 残り (実) / 残り (予) / red zone の壊れ / 一番上の書いたもの / 配置の各部 (Rsp からの距離)
+きれい (vzeroupper)   PF    24 xinuse   0x3 mask   0x3 実  280 予  280 == rz壊れ  0 上 XSAVE の見出し ctx -1816 er -552 AVX(YMM_H)[-280,+256] 確保の上端 -24
+きれい (vzeroupper)   PF    16 xinuse   0x3 mask   0x3 実  272 予  272 == rz壊れ  0 上 XSAVE の見出し ctx -1808 er -544 AVX(YMM_H)[-272,+256] 確保の上端 -16
+きれい (vzeroupper)   PF     8 xinuse   0x3 mask   0x3 実  264 予  264 == rz壊れ  0 上 XSAVE の見出し ctx -1800 er -536 AVX(YMM_H)[-264,+256] 確保の上端 -8
+きれい (vzeroupper)   PF     0 xinuse   0x3 mask   0x3 実  256 予  256 == rz壊れ  0 上 XSAVE の見出し ctx -1792 er -528 AVX(YMM_H)[-256,+256] 確保の上端 -0
+きれい (vzeroupper)   PF    56 xinuse   0x3 mask   0x3 実  312 予  312 == rz壊れ  0 上 XSAVE の見出し ctx -1848 er -584 AVX(YMM_H)[-312,+256] 確保の上端 -56
+きれい (vzeroupper)   PF    48 xinuse   0x3 mask   0x3 実  304 予  304 == rz壊れ  0 上 XSAVE の見出し ctx -1840 er -576 AVX(YMM_H)[-304,+256] 確保の上端 -48
+きれい (vzeroupper)   PF    40 xinuse   0x3 mask   0x3 実  296 予  296 == rz壊れ  0 上 XSAVE の見出し ctx -1832 er -568 AVX(YMM_H)[-296,+256] 確保の上端 -40
+きれい (vzeroupper)   PF    32 xinuse   0x3 mask   0x3 実  288 予  288 == rz壊れ  0 上 XSAVE の見出し ctx -1824 er -560 AVX(YMM_H)[-288,+256] 確保の上端 -32
+きれい (vzeroupper)   int3  24 xinuse   0x3 mask   0x3 実  280 予  280 == rz壊れ  0 上 XSAVE の見出し ctx -1816 er -552 AVX(YMM_H)[-280,+256] 確保の上端 -24
+きれい (vzeroupper)   int3  16 xinuse   0x3 mask   0x3 実  272 予  272 == rz壊れ  0 上 XSAVE の見出し ctx -1808 er -544 AVX(YMM_H)[-272,+256] 確保の上端 -16
+きれい (vzeroupper)   int3   8 xinuse   0x3 mask   0x3 実  264 予  264 == rz壊れ  0 上 XSAVE の見出し ctx -1800 er -536 AVX(YMM_H)[-264,+256] 確保の上端 -8
+きれい (vzeroupper)   int3   0 xinuse   0x3 mask   0x3 実  256 予  256 == rz壊れ  0 上 XSAVE の見出し ctx -1792 er -528 AVX(YMM_H)[-256,+256] 確保の上端 -0
+きれい (vzeroupper)   int3  56 xinuse   0x3 mask   0x3 実  312 予  312 == rz壊れ  0 上 XSAVE の見出し ctx -1848 er -584 AVX(YMM_H)[-312,+256] 確保の上端 -56
+きれい (vzeroupper)   int3  48 xinuse   0x3 mask   0x3 実  304 予  304 == rz壊れ  0 上 XSAVE の見出し ctx -1840 er -576 AVX(YMM_H)[-304,+256] 確保の上端 -48
+きれい (vzeroupper)   int3  40 xinuse   0x3 mask   0x3 実  296 予  296 == rz壊れ  0 上 XSAVE の見出し ctx -1832 er -568 AVX(YMM_H)[-296,+256] 確保の上端 -40
+きれい (vzeroupper)   int3  32 xinuse   0x3 mask   0x3 実  288 予  288 == rz壊れ  0 上 XSAVE の見出し ctx -1824 er -560 AVX(YMM_H)[-288,+256] 確保の上端 -32
+YMM を汚す            PF    24 xinuse   0x7 mask   0x7 実   24 予   24 == rz壊れ 13 上 AVX(YMM_H)     ctx -1816 er -552 AVX(YMM_H)[-280,+256] 確保の上端 -24
+YMM を汚す            PF    16 xinuse   0x7 mask   0x7 実   16 予   16 == rz壊れ 14 上 AVX(YMM_H)     ctx -1808 er -544 AVX(YMM_H)[-272,+256] 確保の上端 -16
+YMM を汚す            PF     8 xinuse   0x7 mask   0x7 実    8 予    8 == rz壊れ 15 上 AVX(YMM_H)     ctx -1800 er -536 AVX(YMM_H)[-264,+256] 確保の上端 -8
+YMM を汚す            PF     0 xinuse   0x7 mask   0x7 実    0 予    0 == rz壊れ 16 上 AVX(YMM_H)     ctx -1792 er -528 AVX(YMM_H)[-256,+256] 確保の上端 -0
+YMM を汚す            PF    56 xinuse   0x7 mask   0x7 実   56 予   56 == rz壊れ  9 上 AVX(YMM_H)     ctx -1848 er -584 AVX(YMM_H)[-312,+256] 確保の上端 -56
+YMM を汚す            PF    48 xinuse   0x7 mask   0x7 実   48 予   48 == rz壊れ 10 上 AVX(YMM_H)     ctx -1840 er -576 AVX(YMM_H)[-304,+256] 確保の上端 -48
+YMM を汚す            PF    40 xinuse   0x7 mask   0x7 実   40 予   40 == rz壊れ 11 上 AVX(YMM_H)     ctx -1832 er -568 AVX(YMM_H)[-296,+256] 確保の上端 -40
+YMM を汚す            PF    32 xinuse   0x7 mask   0x7 実   32 予   32 == rz壊れ 12 上 AVX(YMM_H)     ctx -1824 er -560 AVX(YMM_H)[-288,+256] 確保の上端 -32
+YMM を汚す            int3  24 xinuse   0x7 mask   0x7 実   24 予   24 == rz壊れ 13 上 AVX(YMM_H)     ctx -1816 er -552 AVX(YMM_H)[-280,+256] 確保の上端 -24
+YMM を汚す            int3  16 xinuse   0x7 mask   0x7 実   16 予   16 == rz壊れ 14 上 AVX(YMM_H)     ctx -1808 er -544 AVX(YMM_H)[-272,+256] 確保の上端 -16
+YMM を汚す            int3   8 xinuse   0x7 mask   0x7 実    8 予    8 == rz壊れ 15 上 AVX(YMM_H)     ctx -1800 er -536 AVX(YMM_H)[-264,+256] 確保の上端 -8
+YMM を汚す            int3   0 xinuse   0x7 mask   0x7 実    0 予    0 == rz壊れ 16 上 AVX(YMM_H)     ctx -1792 er -528 AVX(YMM_H)[-256,+256] 確保の上端 -0
+YMM を汚す            int3  56 xinuse   0x7 mask   0x7 実   56 予   56 == rz壊れ  9 上 AVX(YMM_H)     ctx -1848 er -584 AVX(YMM_H)[-312,+256] 確保の上端 -56
+YMM を汚す            int3  48 xinuse   0x7 mask   0x7 実   48 予   48 == rz壊れ 10 上 AVX(YMM_H)     ctx -1840 er -576 AVX(YMM_H)[-304,+256] 確保の上端 -48
+YMM を汚す            int3  40 xinuse   0x7 mask   0x7 実   40 予   40 == rz壊れ 11 上 AVX(YMM_H)     ctx -1832 er -568 AVX(YMM_H)[-296,+256] 確保の上端 -40
+YMM を汚す            int3  32 xinuse   0x7 mask   0x7 実   32 予   32 == rz壊れ 12 上 AVX(YMM_H)     ctx -1824 er -560 AVX(YMM_H)[-288,+256] 確保の上端 -32
+YMM を汚して vzeroupper PF    24 xinuse   0x3 mask   0x3 実  280 予  280 == rz壊れ  0 上 XSAVE の見出し ctx -1816 er -552 AVX(YMM_H)[-280,+256] 確保の上端 -24
+YMM を汚して vzeroupper PF    16 xinuse   0x3 mask   0x3 実  272 予  272 == rz壊れ  0 上 XSAVE の見出し ctx -1808 er -544 AVX(YMM_H)[-272,+256] 確保の上端 -16
+YMM を汚して vzeroupper PF     8 xinuse   0x3 mask   0x3 実  264 予  264 == rz壊れ  0 上 XSAVE の見出し ctx -1800 er -536 AVX(YMM_H)[-264,+256] 確保の上端 -8
+YMM を汚して vzeroupper PF     0 xinuse   0x3 mask   0x3 実  256 予  256 == rz壊れ  0 上 XSAVE の見出し ctx -1792 er -528 AVX(YMM_H)[-256,+256] 確保の上端 -0
+YMM を汚して vzeroupper PF    56 xinuse   0x3 mask   0x3 実  312 予  312 == rz壊れ  0 上 XSAVE の見出し ctx -1848 er -584 AVX(YMM_H)[-312,+256] 確保の上端 -56
+YMM を汚して vzeroupper PF    48 xinuse   0x3 mask   0x3 実  304 予  304 == rz壊れ  0 上 XSAVE の見出し ctx -1840 er -576 AVX(YMM_H)[-304,+256] 確保の上端 -48
+YMM を汚して vzeroupper PF    40 xinuse   0x3 mask   0x3 実  296 予  296 == rz壊れ  0 上 XSAVE の見出し ctx -1832 er -568 AVX(YMM_H)[-296,+256] 確保の上端 -40
+YMM を汚して vzeroupper PF    32 xinuse   0x3 mask   0x3 実  288 予  288 == rz壊れ  0 上 XSAVE の見出し ctx -1824 er -560 AVX(YMM_H)[-288,+256] 確保の上端 -32
+YMM を汚して vzeroupper int3  24 xinuse   0x3 mask   0x3 実  280 予  280 == rz壊れ  0 上 XSAVE の見出し ctx -1816 er -552 AVX(YMM_H)[-280,+256] 確保の上端 -24
+YMM を汚して vzeroupper int3  16 xinuse   0x3 mask   0x3 実  272 予  272 == rz壊れ  0 上 XSAVE の見出し ctx -1808 er -544 AVX(YMM_H)[-272,+256] 確保の上端 -16
+YMM を汚して vzeroupper int3   8 xinuse   0x3 mask   0x3 実  264 予  264 == rz壊れ  0 上 XSAVE の見出し ctx -1800 er -536 AVX(YMM_H)[-264,+256] 確保の上端 -8
+YMM を汚して vzeroupper int3   0 xinuse   0x3 mask   0x3 実  256 予  256 == rz壊れ  0 上 XSAVE の見出し ctx -1792 er -528 AVX(YMM_H)[-256,+256] 確保の上端 -0
+YMM を汚して vzeroupper int3  56 xinuse   0x3 mask   0x3 実  312 予  312 == rz壊れ  0 上 XSAVE の見出し ctx -1848 er -584 AVX(YMM_H)[-312,+256] 確保の上端 -56
+YMM を汚して vzeroupper int3  48 xinuse   0x3 mask   0x3 実  304 予  304 == rz壊れ  0 上 XSAVE の見出し ctx -1840 er -576 AVX(YMM_H)[-304,+256] 確保の上端 -48
+YMM を汚して vzeroupper int3  40 xinuse   0x3 mask   0x3 実  296 予  296 == rz壊れ  0 上 XSAVE の見出し ctx -1832 er -568 AVX(YMM_H)[-296,+256] 確保の上端 -40
+YMM を汚して vzeroupper int3  32 xinuse   0x3 mask   0x3 実  288 予  288 == rz壊れ  0 上 XSAVE の見出し ctx -1824 er -560 AVX(YMM_H)[-288,+256] 確保の上端 -32
+VEX.128 だけ           PF    24 xinuse   0x3 mask   0x3 実  280 予  280 == rz壊れ  0 上 XSAVE の見出し ctx -1816 er -552 AVX(YMM_H)[-280,+256] 確保の上端 -24
+VEX.128 だけ           PF    16 xinuse   0x3 mask   0x3 実  272 予  272 == rz壊れ  0 上 XSAVE の見出し ctx -1808 er -544 AVX(YMM_H)[-272,+256] 確保の上端 -16
+VEX.128 だけ           PF     8 xinuse   0x3 mask   0x3 実  264 予  264 == rz壊れ  0 上 XSAVE の見出し ctx -1800 er -536 AVX(YMM_H)[-264,+256] 確保の上端 -8
+VEX.128 だけ           PF     0 xinuse   0x3 mask   0x3 実  256 予  256 == rz壊れ  0 上 XSAVE の見出し ctx -1792 er -528 AVX(YMM_H)[-256,+256] 確保の上端 -0
+VEX.128 だけ           PF    56 xinuse   0x3 mask   0x3 実  312 予  312 == rz壊れ  0 上 XSAVE の見出し ctx -1848 er -584 AVX(YMM_H)[-312,+256] 確保の上端 -56
+VEX.128 だけ           PF    48 xinuse   0x3 mask   0x3 実  304 予  304 == rz壊れ  0 上 XSAVE の見出し ctx -1840 er -576 AVX(YMM_H)[-304,+256] 確保の上端 -48
+VEX.128 だけ           PF    40 xinuse   0x3 mask   0x3 実  296 予  296 == rz壊れ  0 上 XSAVE の見出し ctx -1832 er -568 AVX(YMM_H)[-296,+256] 確保の上端 -40
+VEX.128 だけ           PF    32 xinuse   0x3 mask   0x3 実  288 予  288 == rz壊れ  0 上 XSAVE の見出し ctx -1824 er -560 AVX(YMM_H)[-288,+256] 確保の上端 -32
+VEX.128 だけ           int3  24 xinuse   0x3 mask   0x3 実  280 予  280 == rz壊れ  0 上 XSAVE の見出し ctx -1816 er -552 AVX(YMM_H)[-280,+256] 確保の上端 -24
+VEX.128 だけ           int3  16 xinuse   0x3 mask   0x3 実  272 予  272 == rz壊れ  0 上 XSAVE の見出し ctx -1808 er -544 AVX(YMM_H)[-272,+256] 確保の上端 -16
+VEX.128 だけ           int3   8 xinuse   0x3 mask   0x3 実  264 予  264 == rz壊れ  0 上 XSAVE の見出し ctx -1800 er -536 AVX(YMM_H)[-264,+256] 確保の上端 -8
+VEX.128 だけ           int3   0 xinuse   0x3 mask   0x3 実  256 予  256 == rz壊れ  0 上 XSAVE の見出し ctx -1792 er -528 AVX(YMM_H)[-256,+256] 確保の上端 -0
+VEX.128 だけ           int3  56 xinuse   0x3 mask   0x3 実  312 予  312 == rz壊れ  0 上 XSAVE の見出し ctx -1848 er -584 AVX(YMM_H)[-312,+256] 確保の上端 -56
+VEX.128 だけ           int3  48 xinuse   0x3 mask   0x3 実  304 予  304 == rz壊れ  0 上 XSAVE の見出し ctx -1840 er -576 AVX(YMM_H)[-304,+256] 確保の上端 -48
+VEX.128 だけ           int3  40 xinuse   0x3 mask   0x3 実  296 予  296 == rz壊れ  0 上 XSAVE の見出し ctx -1832 er -568 AVX(YMM_H)[-296,+256] 確保の上端 -40
+VEX.128 だけ           int3  32 xinuse   0x3 mask   0x3 実  288 予  288 == rz壊れ  0 上 XSAVE の見出し ctx -1824 er -560 AVX(YMM_H)[-288,+256] 確保の上端 -32
+SSE だけ               PF    24 xinuse   0x3 mask   0x3 実  280 予  280 == rz壊れ  0 上 XSAVE の見出し ctx -1816 er -552 AVX(YMM_H)[-280,+256] 確保の上端 -24
+SSE だけ               PF    16 xinuse   0x3 mask   0x3 実  272 予  272 == rz壊れ  0 上 XSAVE の見出し ctx -1808 er -544 AVX(YMM_H)[-272,+256] 確保の上端 -16
+SSE だけ               PF     8 xinuse   0x3 mask   0x3 実  264 予  264 == rz壊れ  0 上 XSAVE の見出し ctx -1800 er -536 AVX(YMM_H)[-264,+256] 確保の上端 -8
+SSE だけ               PF     0 xinuse   0x3 mask   0x3 実  256 予  256 == rz壊れ  0 上 XSAVE の見出し ctx -1792 er -528 AVX(YMM_H)[-256,+256] 確保の上端 -0
+SSE だけ               PF    56 xinuse   0x3 mask   0x3 実  312 予  312 == rz壊れ  0 上 XSAVE の見出し ctx -1848 er -584 AVX(YMM_H)[-312,+256] 確保の上端 -56
+SSE だけ               PF    48 xinuse   0x3 mask   0x3 実  304 予  304 == rz壊れ  0 上 XSAVE の見出し ctx -1840 er -576 AVX(YMM_H)[-304,+256] 確保の上端 -48
+SSE だけ               PF    40 xinuse   0x3 mask   0x3 実  296 予  296 == rz壊れ  0 上 XSAVE の見出し ctx -1832 er -568 AVX(YMM_H)[-296,+256] 確保の上端 -40
+SSE だけ               PF    32 xinuse   0x3 mask   0x3 実  288 予  288 == rz壊れ  0 上 XSAVE の見出し ctx -1824 er -560 AVX(YMM_H)[-288,+256] 確保の上端 -32
+SSE だけ               int3  24 xinuse   0x3 mask   0x3 実  280 予  280 == rz壊れ  0 上 XSAVE の見出し ctx -1816 er -552 AVX(YMM_H)[-280,+256] 確保の上端 -24
+SSE だけ               int3  16 xinuse   0x3 mask   0x3 実  272 予  272 == rz壊れ  0 上 XSAVE の見出し ctx -1808 er -544 AVX(YMM_H)[-272,+256] 確保の上端 -16
+SSE だけ               int3   8 xinuse   0x3 mask   0x3 実  264 予  264 == rz壊れ  0 上 XSAVE の見出し ctx -1800 er -536 AVX(YMM_H)[-264,+256] 確保の上端 -8
+SSE だけ               int3   0 xinuse   0x3 mask   0x3 実  256 予  256 == rz壊れ  0 上 XSAVE の見出し ctx -1792 er -528 AVX(YMM_H)[-256,+256] 確保の上端 -0
+SSE だけ               int3  56 xinuse   0x3 mask   0x3 実  312 予  312 == rz壊れ  0 上 XSAVE の見出し ctx -1848 er -584 AVX(YMM_H)[-312,+256] 確保の上端 -56
+SSE だけ               int3  48 xinuse   0x3 mask   0x3 実  304 予  304 == rz壊れ  0 上 XSAVE の見出し ctx -1840 er -576 AVX(YMM_H)[-304,+256] 確保の上端 -48
+SSE だけ               int3  40 xinuse   0x3 mask   0x3 実  296 予  296 == rz壊れ  0 上 XSAVE の見出し ctx -1832 er -568 AVX(YMM_H)[-296,+256] 確保の上端 -40
+SSE だけ               int3  32 xinuse   0x3 mask   0x3 実  288 予  288 == rz壊れ  0 上 XSAVE の見出し ctx -1824 er -560 AVX(YMM_H)[-288,+256] 確保の上端 -32
+
+予と実の食い違い: 0 / 80
+bench int3: 50000 回、1 回 969 ns (ページフォルトは VirtualProtect を 2 回含む)
+bench PF: 50000 回、1 回 2644 ns (ページフォルトは VirtualProtect を 2 回含む)

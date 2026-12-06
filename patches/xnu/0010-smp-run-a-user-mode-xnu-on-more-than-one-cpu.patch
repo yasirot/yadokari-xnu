@@ -1,0 +1,101 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0010] smp: run a user-mode XNU on more than one CPU
+
+A user-mode XNU on Windows (YDK_XNU_USER) runs each CPU on a host thread.
+Interrupts (timers, inter-processor interrupts) are a virtual flag and are
+delivered cooperatively, where the flag is turned back on, when an idle
+CPU wakes up, and in the places below. Builds without YDK_XNU_USER are
+unchanged.
+
+- PE_cpu_machine_init: on a Mac the platform CPU driver (AppleACPICPU)
+  registers each CPU with an IOCPU as its cpu_id, and cpu_machine_init
+  calls back into it when the CPU starts. Here there is no CPU driver; the
+  arch layer registers the CPUs itself (ml_processor_register) without an
+  IOCPU, so there is nothing to initialize. Return instead of panicking.
+- dyn_dblmap: the first non-boot CPU's cpu_data_alloc double-maps the LDT
+  region for the KPTI trampolines. There is no double map (patch 0005:
+  doublemap_init does not run and DBLMAP is the identity), so the alias
+  would be built at address 0 and pmap_expand asserts. Use the identity
+  here too (displacement 0).
+- hw_spin_should_keep_spinning: a CPU spinning on a lock with interrupts
+  enabled would take interrupts on real hardware, so a cross-call or a
+  wake-up from the lock holder's CPU is never stuck behind the spin. Here
+  nothing interrupts the spin, so ask the arch layer on every spin
+  iteration (handle_pending_TLB_flushes, which also delivers due timers
+  and pending IPIs when interrupts are enabled).
+
+Why not only in the arch layer: these places are machine-independent code
+(IOKit, the lock spin policy) or boot code the arch layer does not
+replace (i386_init.c), with no hook to replace them.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-11-30.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -147,6 +147,12 @@
+ {
+ 	IOCPU *targetCPU = OSDynamicCast(IOCPU, (OSObject *)target);
+ 
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu: the arch layer registers CPUs without an IOCPU (there is no platform CPU driver) */
++	if (target == NULL) {
++		return;
++	}
++#endif
+ 	if (targetCPU == NULL) {
+ 		panic("%s: invalid target CPU %p", __func__, target);
+ 	}
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -1242,6 +1242,12 @@
+ 
+ 	assert((sz & PAGE_MASK) == 0);
+ 	assert(cva != 0);
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu: no double map (see DBLMAP_CHECK); the alias is the address itself */
++	if (dblmap_max == 0) {
++		return 0;
++	}
++#endif
+ 
+ 	pmap_alias(ava, cva, cva + sz, VM_PROT_READ | VM_PROT_WRITE, PMAP_EXPAND_OPTIONS_ALIASMAP);
+ 	dblmap_max += sz;
+--- a/osfmk/kern/locks.c
++++ b/osfmk/kern/locks.c
+@@ -226,9 +226,14 @@
+ 	uint64_t now;
+ 
+ #if __x86_64__
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu: nothing interrupts the spin; let the arch layer deliver what an interrupt would */
++	handle_pending_TLB_flushes();
++#else
+ 	if (!to.hwst_interruptible) {
+ 		handle_pending_TLB_flushes();
+ 	}
++#endif
+ #endif /* __x86_64__ */
+ 
+ 	if (__improbable(to.hwst_timeout == 0)) {

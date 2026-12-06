@@ -1,0 +1,11 @@
+build/
+ref/
+*.exe
+*.o
+download/
+# テスト用のアカウント (user=、pass=)。exp/stage3/after-g1.ps1 が読み、入力の口 (hostinput.c の U / P) で打つ
+.env
+__pycache__/
+mac_data/
+tests/gstramp/cache-forms.txt
+.claude/

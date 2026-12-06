@@ -1,0 +1,199 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0031] lock_rw: show who holds the rwlock counts of an ending thread (ydk_rwtrack=1)
+
+With the real Sandbox.kext loaded, a thread of the boot task dirs_cleaner
+ended with rwlock_count 6 and thread_terminate_self panicked ("possibly it
+still holds a rwlock"). The panic names the thread but not the locks, and
+nothing else in a RELEASE kernel records which acquisitions were never
+released.
+
+With YDK_XNU_USER defined and the boot-arg ydk_rwtrack=1,
+lck_rw_lock_count_inc records the lock and a short kernel backtrace in a
+small per-thread slot, lck_rw_lock_count_dec drops the newest record for
+that lock, and thread_terminate_self prints the records that are left,
+with each frame's image base (OSKextKextForAddress) and offset, with kprintf (printf did not reach the console before the panic), before it
+panics as before. The counting lives inside the lock code and the check
+inside thread.c, so it cannot sit in the arch layer. Without the boot-arg
+only the name of the ending process is added to the panic, and builds
+without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-05.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/kern/lock_rw.c
++++ b/osfmk/kern/lock_rw.c
+@@ -2623,10 +2623,127 @@
+ 	}
+ }
+ 
++#if defined(YDK_XNU_USER)
++/*
++ * yadokari-xnu: remember who took the rw-lock counts, when the boot-arg ydk_rwtrack=1 is given
++ * (internal/todo/plan-real-amfi.md, the real Sandbox.kext). A thread that ends while its rwlock_count
++ * is not zero panics in thread_terminate_self; with the boot-arg, the panic is preceded by the
++ * locks and backtraces of the counts it still holds. Each thread writes only its own slot.
++ */
++#include <kern/backtrace.h>
++extern void *OSKextKextForAddress(const void *addr);
++extern int proc_selfpid(void);
++extern void proc_selfname(char *buf, int size);
++extern void kprintf(const char *fmt, ...) __printflike(1, 2);
++TUNABLE(int, ydk_rwt_on, "ydk_rwtrack", 0);
++#define YDK_RWT_SLOTS 1024
++#define YDK_RWT_N 24
++#define YDK_RWT_BT 7
++struct ydk_rwt_ent {
++	const void *lock;
++	uintptr_t bt[YDK_RWT_BT];
++};
++struct ydk_rwt {
++	thread_t th;
++	uint32_t n;
++	struct ydk_rwt_ent e[YDK_RWT_N];
++};
++static struct ydk_rwt ydk_rwt_tab[YDK_RWT_SLOTS];
++
++static struct ydk_rwt *
++ydk_rwt_slot(thread_t th, bool create)
++{
++	uintptr_t h = (((uintptr_t)th) >> 4) * 2654435761u;
++	for (int i = 0; i < 32; i++) {
++		struct ydk_rwt *s = &ydk_rwt_tab[(h + (uintptr_t)i) % YDK_RWT_SLOTS];
++		thread_t cur = os_atomic_load(&s->th, relaxed);
++		if (cur == th) {
++			return s;
++		}
++		if (cur == THREAD_NULL && create && os_atomic_cmpxchg(&s->th, THREAD_NULL, th, relaxed)) {
++			s->n = 0;
++			return s;
++		}
++	}
++	return NULL;
++}
++
++static void __attribute__((noinline))
++ydk_rwt_note(thread_t th, const void *lock, bool inc)
++{
++	if (th != current_thread()) {
++		return;
++	}
++	struct ydk_rwt *s = ydk_rwt_slot(th, inc);
++	if (s == NULL) {
++		return;
++	}
++	if (inc) {
++		if (s->n < YDK_RWT_N) {
++			struct ydk_rwt_ent *e = &s->e[s->n];
++			e->lock = lock;
++			for (int k = 0; k < YDK_RWT_BT; k++) {
++				e->bt[k] = 0;
++			}
++			(void)backtrace(e->bt, YDK_RWT_BT, NULL, NULL);
++		}
++		s->n++;
++		return;
++	}
++	if (s->n == 0) {
++		return;
++	}
++	uint32_t m = s->n < YDK_RWT_N ? s->n : YDK_RWT_N;
++	for (int i = (int)m - 1; i >= 0; i--) {
++		if (s->e[i].lock == lock) {
++			for (uint32_t j = (uint32_t)i; j + 1 < m; j++) {
++				s->e[j] = s->e[j + 1];
++			}
++			break;
++		}
++	}
++	if (--s->n == 0) {
++		os_atomic_store(&s->th, THREAD_NULL, relaxed);
++	}
++}
++
++void ydk_rwt_dump(thread_t th);
++void
++ydk_rwt_dump(thread_t th)
++{
++	char name[32] = "";
++	proc_selfname(name, sizeof(name));
++	kprintf("ydk_rwtrack: thread %p of pid %d %s ends with rwlock_count %d%s\n", th, proc_selfpid(), name,
++	    th->rwlock_count, ydk_rwt_on > 0 ? "" : " (boot-arg ydk_rwtrack=1 shows who took them)");
++	struct ydk_rwt *s = ydk_rwt_on > 0 ? ydk_rwt_slot(th, false) : NULL;
++	if (s == NULL) {
++		return;
++	}
++	uint32_t m = s->n < YDK_RWT_N ? s->n : YDK_RWT_N;
++	for (uint32_t i = 0; i < m; i++) {
++		const void *l = s->e[i].lock;
++		kprintf("ydk_rwtrack: [%u] lock %p word %#x\n", i, l, l ? *(const volatile uint32_t *)l : 0);
++		for (int k = 0; k < YDK_RWT_BT && s->e[i].bt[k]; k++) {
++			uintptr_t a = s->e[i].bt[k];
++			uintptr_t dso = (uintptr_t)OSKextKextForAddress((const void *)a);
++			kprintf("ydk_rwtrack:     %#lx (image %#lx + %#lx)\n", (unsigned long)a, (unsigned long)dso,
++			    (unsigned long)(dso ? a - dso : 0));
++		}
++	}
++}
++#endif /* YDK_XNU_USER */
++
+ __attribute__((always_inline))
+ void
+-lck_rw_lock_count_inc(thread_t thread, const void *lock __unused)
++lck_rw_lock_count_inc(thread_t thread, const void *lock)
+ {
++#if defined(YDK_XNU_USER)
++	if (__improbable(ydk_rwt_on > 0)) {
++		ydk_rwt_note(thread, lock, true);
++	}
++#else
++	(void)lock;
++#endif
+ 	if (thread->rwlock_count++ == 0) {
+ #if MACH_ASSERT
+ 		/*
+@@ -2647,6 +2764,11 @@
+ void
+ lck_rw_lock_count_dec(thread_t thread, const void *lock)
+ {
++#if defined(YDK_XNU_USER)
++	if (__improbable(ydk_rwt_on > 0)) {
++		ydk_rwt_note(thread, lock, false);
++	}
++#endif
+ 	os_compiler_barrier();
+ 	release_assert(thread->rwlock_count-- > 0);
+ 	os_compiler_barrier();
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -691,6 +691,10 @@
+ 	assert(thread->th_work_interval_flags == TH_WORK_INTERVAL_FLAGS_NONE);
+ 	assert(thread->kern_promotion_schedpri == 0);
+ 	if (thread->rwlock_count > 0) {
++#if defined(YDK_XNU_USER)
++		extern void ydk_rwt_dump(thread_t th);
++		ydk_rwt_dump(thread);
++#endif
+ 		panic("rwlock_count is %d for thread %p, possibly it still holds a rwlock", thread->rwlock_count, thread);
+ 	}
+ 	assert(thread->priority_floor_count == 0);

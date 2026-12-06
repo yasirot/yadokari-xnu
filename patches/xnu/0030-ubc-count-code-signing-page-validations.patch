@@ -1,0 +1,87 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0030] ubc: count code-signing page validations (ydk_csv=1)
+
+Before loading the real AppleMobileFileIntegrity kext (internal/todo/plan-real-amfi.md),
+measure what code-signing page validation does today: how many code pages
+are hashed at fault time, how many come out validated, and how many come
+out tainted. Patch 0009 rewrites the syscall and %gs instructions of a code
+page in place, so a page hashed after the rewrite comes out tainted. The
+stand-in policy sets no CS_KILL / CS_HARD, so a tainted page changes
+nothing today; the real AMFI sets them on platform binaries.
+
+With YDK_XNU_USER defined and the boot-arg ydk_csv=1, cs_validate_page
+counts the results, prints the totals every 2000 validations, and prints
+the file name and offset of the first 200 tainted pages. The counting has
+to sit where the hash result is known, inside cs_validate_page, so it
+cannot live in the arch layer. Nothing changes without the boot-arg, and
+builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-05.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -6173,6 +6173,42 @@
+ 		offset_in_page += FOURK_PAGE_SIZE;
+ 	}
+ 
++#if defined(YDK_XNU_USER)
++	/*
++	 * yadokari-xnu: count code-signing page validations when the boot-arg ydk_csv=1 is given
++	 * (internal/todo/plan-real-amfi.md, stage 1): how many pages are hashed, how many come out
++	 * validated, and how many come out tainted (with the file name and offset of the first 200).
++	 * Patch 0009 rewrites syscall instructions in code pages, so a page hashed after the rewrite
++	 * comes out tainted. Nothing changes without the boot-arg.
++	 */
++	{
++		extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
++		static int ydk_csv_on = -1;
++		static unsigned long ydk_csv_n, ydk_csv_valid, ydk_csv_tainted;
++		if (ydk_csv_on < 0) {
++			int v = 0;
++			ydk_csv_on = PE_parse_boot_argn("ydk_csv", &v, sizeof(v)) ? v : 0;
++		}
++		if (ydk_csv_on) {
++			unsigned long n = __atomic_add_fetch(&ydk_csv_n, 1, __ATOMIC_RELAXED);
++			unsigned long nv = *validated_p ? __atomic_add_fetch(&ydk_csv_valid, 1, __ATOMIC_RELAXED) :
++			    __atomic_load_n(&ydk_csv_valid, __ATOMIC_RELAXED);
++			unsigned long nt = __atomic_load_n(&ydk_csv_tainted, __ATOMIC_RELAXED);
++			if (*tainted_p) {
++				nt = __atomic_add_fetch(&ydk_csv_tainted, 1, __ATOMIC_RELAXED);
++				if (nt <= 200) {
++					printf("ydk_csv: tainted #%lu %s off %#llx bits %#x validated %#x\n", nt,
++					    (vp != NULL && vp->v_name != NULL) ? vp->v_name : "?",
++					    (unsigned long long)page_offset, *tainted_p, *validated_p);
++				}
++			}
++			if ((n % 2000) == 0 || (*tainted_p && nt <= 200)) {
++				printf("ydk_csv: total %lu validated %lu tainted %lu\n", n, nv, nt);
++			}
++		}
++	}
++#endif
++
+ 	return;
+ }
+ 

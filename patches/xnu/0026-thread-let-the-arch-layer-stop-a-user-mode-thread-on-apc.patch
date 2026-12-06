@@ -1,0 +1,71 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0026] thread: let the arch layer stop a user-mode thread when it gets AST_APC
+
+thread_suspend and task_suspend set AST_APC with thread_hold and then wait
+until the thread is off its processor (thread_wait). In a user-mode XNU on
+Windows, a thread running user code is a host thread in another process;
+the XNU thread waits in the kernel, so it already looks stopped: the suspend
+returned at once, the host thread kept running, and thread_get_state read
+registers from an older trap. A conservative GC (JavaScriptCore) suspends
+threads and scans their registers this way. When YDK_XNU_USER is defined,
+thread_set_apc_ast calls ydk_thread_ast_remote after dropping the thread
+lock; the arch layer wakes the thread from its user-mode wait so it stops
+the host thread, saves the registers to the PCB and takes the AST in the
+kernel, and thread_wait then waits for that. This cannot be done in the arch
+layer alone: nothing tells it that an AST was set on another thread.
+Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-03.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/kern/thread_act.c
++++ b/osfmk/kern/thread_act.c
+@@ -1313,6 +1313,15 @@ thread_set_tsd_base(
+  *
+  * Called with the thread mutex held.
+  */
++#if defined(YDK_XNU_USER)
++/*
++ * yadokari-xnu (patch 0026): a thread in user mode waits in the kernel while a host thread runs its code, so
++ * it is not on a processor and cause_ast_check never reaches it. Let the arch layer stop the host thread and
++ * bring the thread into the kernel (its registers go to the PCB) before a suspend or a get_state goes on.
++ */
++extern void ydk_thread_ast_remote(thread_t thread);
++#endif
++
+ static void
+ thread_set_apc_ast(thread_t thread)
+ {
+@@ -1323,6 +1332,11 @@ thread_set_apc_ast(thread_t thread)
+ 	thread_unlock(thread);
+ 
+ 	splx(s);
++#if defined(YDK_XNU_USER)
++	if (thread != current_thread()) {
++		ydk_thread_ast_remote(thread);
++	}
++#endif
+ }
+ 
+ /*

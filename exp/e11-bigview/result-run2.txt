@@ -1,0 +1,292 @@
+E11: TSC 2995.2 MHz
+  big.bin はある (作り直さない)
+  開く (GENERIC_READ|GENERIC_EXECUTE) 40.1 µs、CreateFileMapping(PAGE_EXECUTE_READ) 23.5 µs
+  GENERIC_EXECUTE で開いたファイルに PAGE_EXECUTE_READ の区画        OK
+  GENERIC_READ だけで開いたファイルに PAGE_READONLY の区画         OK
+  GENERIC_READ だけで開いたファイルに PAGE_EXECUTE_READ の区画     できない (err=5)
+  ページファイルの区画 64MB                                            OK
+
+== 1. 置けるか ==
+  (ふつうのビュー 860 MB を子に置く: 58.9 µs)
+  F1 ふつうのビュー 860 MB を子の決めた番地に PAGE_EXECUTE_READ で置く OK
+  F1 中身 (頭、真ん中、終わり)                                        OK
+  (初めての実行 CreateRemoteThread〜終わり: 645.9 µs)
+  F1 ビューの中のコードを CreateRemoteThread で実行して 42        OK
+  F1 外す (UnmapViewOfFile2 0)                                                 OK
+  F2 860 MB の placeholder を作る                                            OK
+  F2 丸ごと 1 つのビューで置き換える (MEM_REPLACE_PLACEHOLDER)     OK
+  F2 中身                                                                      OK
+  F2 実行して 42                                                             OK
+  F2 外して placeholder に戻す (MEM_PRESERVE_PLACEHOLDER)                  OK
+  F2 placeholder を消す                                                       OK
+  F3 1 MB の placeholder を作り、頭の 68KB を切り出す                OK
+  F3 68KB ちょうどの placeholder に 68KB のビュー (位置 0)           OK
+  F3 中身 (17 ページ目)                                                    OK
+  F4 64KB の境でない番地 (+68KB) で 4KB を切り出す                  OK
+  F4 そこにファイルの位置 0x3000 の 4KB を置く                     OK
+  F4 中身 (3 ページ目)                                                     OK
+  F4 位置 0x3000 の 4KB を実行 (EXEC ページは 1000 なので、ここは 1000 ページ目を 4KB の位置で置き直す) OK
+  F3 外した 3 つと残りを MEM_COALESCE_PLACEHOLDERS で 1 つにまとめる OK
+  F3 まとめた後の region が 1 MB (0x100000)                               OK
+  F3' 隣り合う 2 つの placeholder を別々に作る (64KB + 64KB)         OK
+  F3' 別々に作った 2 つを MEM_COALESCE_PLACEHOLDERS でまとめる      できた
+  F5 860 MB を 64MB の塊 14 個に切って、それぞれの位置で置く  OK
+  F5 塊 0 の中のコードを実行して 42                                  OK
+  -- 保護
+  F6 PAGE_READONLY の区画 (GENERIC_READ で開いた) を PAGE_EXECUTE_READ で置く できない (err=5)
+  F6 PAGE_READONLY の区画を PAGE_READONLY で置く                          OK
+  F6 そのビューを VirtualProtectEx で PAGE_EXECUTE_READ に上げる      できない (err=87)
+  F6 PAGE_EXECUTE_READ の区画を PAGE_READONLY で置く                      OK
+  F6 そのビューの 4KB を VirtualProtectEx で PAGE_EXECUTE_READ に上げる できない (err=87)
+  F6 PAGE_EXECUTE_READ の区画を PAGE_EXECUTE_WRITECOPY で置く (64KB)      できた
+      その時の子の PrivateUsage の差 +64 KB、系のコミットの差 +0 KB (ほかの動きも入る)
+  F6 WRITECOPY のビューに WriteProcessMemory (自分だけに見える写し) OK
+  F6' 64MB のビューの中の 4KB を PAGE_NOACCESS にする                 OK
+  F6' VirtualQueryEx が protect 0x1、region 1 ページを返す               OK
+  F6' そのページを ReadProcessMemory で読む                             できない (err=299)
+  F6' 隣のページは読める                                                OK
+  F6' PAGE_EXECUTE_READ に戻す                                                OK
+  F6' PAGE_READONLY にして戻す                                              OK
+  F6' PAGE_EXECUTE_READWRITE にする                                           できない (err=87)
+  F6' PAGE_EXECUTE_WRITECOPY にする                                           できた
+  F6' PAGE_EXECUTE_READ のビューに WriteProcessMemory で書く             できない (err=998)
+  F6' 書こうとした後も中身はファイルのまま                     OK
+      その後のページ: protect 0x20 region 16379 ページ
+  F7 64MB のビューの途中 (+64KB) を UnmapViewOfFile2(PRESERVE) で外す できない (err=487)
+  F7 64MB のビューの頭の 64KB だけを VirtualFreeEx(PRESERVE) で切る できない (err=87)
+  F8 塊を外し、切り、前後を置き直し、穴に 4KB のページファイルのビュー (74.4 µs、戻り 0) OK
+  F8 穴の 4KB に書いて読める                                            OK
+  F8 穴の前と後ろのページの中身                                     OK
+      穴の残り 60KB: state 0x2000 type 0x20000 region 60 KB
+  F8 穴をふさぐ (外し、MEM_COALESCE_PLACEHOLDERS、塊を置き直す。47.9 µs、戻り 0) OK
+  F8 ふさいだ後の中身                                                    OK
+  -- 2 つの子で共有
+  F9 子 B にも 860 MB を 1 つのビューで置く                          OK
+  子 A (触れる前)                     子の PrivateUsage     2.8 MB、WorkingSet     3.7 MB、系のコミット  16750.8 MB
+  子 A が 4000 ページ読んだ後     調べた 4000 ページ: 作業セットに 4000、Shared 4000、ShareCount 1:0 2:0 3:0 4+:4000
+  子 B も同じ 4000 ページを読んだ後 (A) 調べた 4000 ページ: 作業セットに 4000、Shared 4000、ShareCount 1:0 2:0 3:0 4+:4000
+  同 (B)                                  調べた 4000 ページ: 作業セットに 4000、Shared 4000、ShareCount 1:0 2:0 3:0 4+:4000
+  子 A (4000 ページ読んだ後)       子の PrivateUsage     2.8 MB、WorkingSet    19.3 MB、系のコミット  16750.8 MB
+  F 塊 14 個を外した後、まとめて消す                               OK
+
+== 2. VirtualQueryEx の重さ (子 A の番地を親から問う。最後の行は子の中で VirtualQuery) ==
+ -- 860MB のビュー (placeholder を置き換え、PAGE_EXECUTE_READ)
+  触れ 0% 頭 [region 220160 ページ]                    中央       5.89 µs  p90       5.97 µs  n=2000
+  触れ 0% 真ん中 [region 110080 ページ]              中央       3.43 µs  p90       4.42 µs  n=2000
+  触れ 0% 終わりの 4KB [region 1 ページ]            中央       1.60 µs  p90       1.62 µs  n=2000
+  触れ 0% 頭 [子の中で VirtualQuery、region 220160 ページ] 中央       2.38 µs  p90       2.40 µs  n=2000
+  子 B の初めての読み: 1% を散らして 1 ページ 1.56 µs (ファイルが冷たければディスク)、残りを順に 1 ページ 0.94 µs
+  触れ 0% (B は全部に触れた) 頭 [region 220160 ページ] 中央       2.68 µs  p90       2.71 µs  n=2000
+  触れ 0% (B は全部に触れた) 真ん中 [region 110080 ページ] 中央       2.69 µs  p90       2.73 µs  n=2000
+  触れ 0% (B は全部に触れた) 終わりの 4KB [region 1 ページ] 中央       1.60 µs  p90       1.62 µs  n=2000
+  触れ 0% (B は全部に触れた) 頭 [子の中で VirtualQuery、region 220160 ページ] 中央       2.37 µs  p90       3.24 µs  n=2000
+  A が 1% に触れた後                 調べた 31452 ページ: 作業セットに 315、Shared 315、ShareCount 1:0 2:0 3:0 4+:315
+      (A の読み 1 ページ 1.22 µs)
+  触れ 1% 頭 [region 220160 ページ]                    中央     490.37 µs  p90     841.70 µs  n=1843
+  触れ 1% 真ん中 [region 110080 ページ]              中央     253.64 µs  p90     387.23 µs  n=2000
+  触れ 1% 終わりの 4KB [region 1 ページ]            中央       0.52 µs  p90       0.52 µs  n=2000
+  触れ 1% 頭 [子の中で VirtualQuery、region 220160 ページ] 中央     500.98 µs  p90     556.00 µs  n=1871
+  A が 50% に触れた後                調べた 31452 ページ: 作業セットに 15726、Shared 15726、ShareCount 1:0 2:0 3:0 4+:15726
+      (A の読み 1 ページ 1.56 µs)
+  触れ 50% 頭 [region 220160 ページ]                   中央    6139.61 µs  p90   10844.68 µs  n=137
+  触れ 50% 真ん中 [region 110080 ページ]             中央    2459.51 µs  p90    4622.45 µs  n=329
+  触れ 50% 終わりの 4KB [region 1 ページ]           中央       1.09 µs  p90       1.11 µs  n=2000
+  触れ 50% 頭 [子の中で VirtualQuery、region 220160 ページ] 中央    7880.16 µs  p90   10798.46 µs  n=121
+  A が 100% に触れた後               調べた 31452 ページ: 作業セットに 31452、Shared 31452、ShareCount 1:0 2:0 3:0 4+:31452
+      (A の読み 1 ページ 0.67 µs)
+  触れ 100% 頭 [region 220160 ページ]                  中央    9725.70 µs  p90   13693.13 µs  n=100
+  触れ 100% 真ん中 [region 110080 ページ]            中央    2635.11 µs  p90    5275.42 µs  n=317
+  触れ 100% 終わりの 4KB [region 1 ページ]          中央       0.83 µs  p90       0.86 µs  n=2000
+  触れ 100% 頭 [子の中で VirtualQuery、region 220160 ページ] 中央    7625.32 µs  p90   10689.36 µs  n=125
+  触れ 100%、64 ページ目を PAGE_READONLY にした後 頭 [region 64 ページ] 中央       1.90 µs  p90       2.37 µs  n=2000
+  同 真ん中 [region 110080 ページ]                    中央    2852.61 µs  p90    4880.28 µs  n=306
+  外す (触れ 100%): 29588.1 µs
+ -- 64MB のビュー (placeholder を置き換え、PAGE_EXECUTE_READ)
+  触れ 0% 頭 [region 16384 ページ]                     中央       2.40 µs  p90       2.68 µs  n=2000
+  触れ 0% 真ん中 [region 8192 ページ]                中央       2.39 µs  p90       2.46 µs  n=2000
+  触れ 0% 終わりの 4KB [region 1 ページ]            中央       2.41 µs  p90       2.86 µs  n=2000
+  触れ 0% 頭 [子の中で VirtualQuery、region 16384 ページ] 中央       1.80 µs  p90       2.06 µs  n=2000
+  A が 1% に触れた後                 調べた 16384 ページ: 作業セットに 163、Shared 163、ShareCount 1:0 2:0 3:0 4+:163
+      (A の読み 1 ページ 1.62 µs)
+  触れ 1% 頭 [region 16384 ページ]                     中央      65.15 µs  p90      97.49 µs  n=2000
+  触れ 1% 真ん中 [region 8192 ページ]                中央      34.60 µs  p90      62.43 µs  n=2000
+  触れ 1% 終わりの 4KB [region 1 ページ]            中央       0.94 µs  p90       0.95 µs  n=2000
+  触れ 1% 頭 [子の中で VirtualQuery、region 16384 ページ] 中央      63.89 µs  p90      94.29 µs  n=2000
+  A が 50% に触れた後                調べた 16384 ページ: 作業セットに 8192、Shared 8192、ShareCount 1:0 2:0 3:0 4+:8192
+      (A の読み 1 ページ 1.23 µs)
+  触れ 50% 頭 [region 16384 ページ]                    中央     376.68 µs  p90     562.09 µs  n=2000
+  触れ 50% 真ん中 [region 8192 ページ]               中央     193.82 µs  p90     332.59 µs  n=2000
+  触れ 50% 終わりの 4KB [region 1 ページ]           中央       0.94 µs  p90       1.10 µs  n=2000
+  触れ 50% 頭 [子の中で VirtualQuery、region 16384 ページ] 中央     333.22 µs  p90     752.91 µs  n=2000
+  A が 100% に触れた後               調べた 16384 ページ: 作業セットに 16384、Shared 16384、ShareCount 1:0 2:0 3:0 4+:16384
+      (A の読み 1 ページ 0.76 µs)
+  触れ 100% 頭 [region 16384 ページ]                   中央     355.79 µs  p90     661.16 µs  n=2000
+  触れ 100% 真ん中 [region 8192 ページ]              中央     151.28 µs  p90     258.54 µs  n=2000
+  触れ 100% 終わりの 4KB [region 1 ページ]          中央       0.91 µs  p90       0.91 µs  n=2000
+  触れ 100% 頭 [子の中で VirtualQuery、region 16384 ページ] 中央     348.21 µs  p90     642.75 µs  n=2000
+  触れ 100%、64 ページ目を PAGE_READONLY にした後 頭 [region 64 ページ] 中央       4.31 µs  p90       4.65 µs  n=2000
+  同 真ん中 [region 8192 ページ]                      中央     167.29 µs  p90     270.26 µs  n=2000
+  外す (触れ 100%): 3456.1 µs
+ -- 16MB のビュー (placeholder を置き換え、PAGE_EXECUTE_READ)
+  触れ 0% 頭 [region 4096 ページ]                      中央       2.45 µs  p90       4.63 µs  n=2000
+  触れ 0% 真ん中 [region 2048 ページ]                中央       2.44 µs  p90       5.42 µs  n=2000
+  触れ 0% 終わりの 4KB [region 1 ページ]            中央       2.44 µs  p90       4.89 µs  n=2000
+  触れ 0% 頭 [子の中で VirtualQuery、region 4096 ページ] 中央       1.75 µs  p90       1.78 µs  n=2000
+  A が 1% に触れた後                 調べた 4096 ページ: 作業セットに 40、Shared 40、ShareCount 1:0 2:0 3:0 4+:40
+      (A の読み 1 ページ 2.55 µs)
+  触れ 1% 頭 [region 4096 ページ]                      中央      16.55 µs  p90      19.44 µs  n=2000
+  触れ 1% 真ん中 [region 2048 ページ]                中央       8.67 µs  p90      21.90 µs  n=2000
+  触れ 1% 終わりの 4KB [region 1 ページ]            中央       0.94 µs  p90       2.40 µs  n=2000
+  触れ 1% 頭 [子の中で VirtualQuery、region 4096 ページ] 中央      15.67 µs  p90      15.92 µs  n=2000
+  A が 50% に触れた後                調べた 4096 ページ: 作業セットに 2048、Shared 2048、ShareCount 1:0 2:0 3:0 4+:2048
+      (A の読み 1 ページ 1.19 µs)
+  触れ 50% 頭 [region 4096 ページ]                     中央      87.28 µs  p90     148.78 µs  n=2000
+  触れ 50% 真ん中 [region 2048 ページ]               中央      59.90 µs  p90      84.08 µs  n=2000
+  触れ 50% 終わりの 4KB [region 1 ページ]           中央       0.95 µs  p90       1.45 µs  n=2000
+  触れ 50% 頭 [子の中で VirtualQuery、region 4096 ページ] 中央     104.78 µs  p90     195.85 µs  n=2000
+  A が 100% に触れた後               調べた 4096 ページ: 作業セットに 4096、Shared 4096、ShareCount 1:0 2:0 3:0 4+:4096
+      (A の読み 1 ページ 0.62 µs)
+  触れ 100% 頭 [region 4096 ページ]                    中央      84.71 µs  p90      93.88 µs  n=2000
+  触れ 100% 真ん中 [region 2048 ページ]              中央      35.06 µs  p90      88.18 µs  n=2000
+  触れ 100% 終わりの 4KB [region 1 ページ]          中央       0.94 µs  p90       0.94 µs  n=2000
+  触れ 100% 頭 [子の中で VirtualQuery、region 4096 ページ] 中央     128.77 µs  p90     151.22 µs  n=2000
+  外す (触れ 100%): 801.2 µs
+ -- 4MB のビュー (placeholder を置き換え、PAGE_EXECUTE_READ)
+  触れ 0% 頭 [region 1024 ページ]                      中央       2.43 µs  p90       5.35 µs  n=2000
+  触れ 0% 真ん中 [region 512 ページ]                 中央       2.41 µs  p90       2.72 µs  n=2000
+  触れ 0% 終わりの 4KB [region 1 ページ]            中央       2.42 µs  p90       2.51 µs  n=2000
+  触れ 0% 頭 [子の中で VirtualQuery、region 1024 ページ] 中央       3.35 µs  p90       3.56 µs  n=2000
+  A が 1% に触れた後                 調べた 1024 ページ: 作業セットに 10、Shared 10、ShareCount 1:0 2:0 3:0 4+:10
+      (A の読み 1 ページ 4.55 µs)
+  触れ 1% 頭 [region 1024 ページ]                      中央       9.43 µs  p90       9.73 µs  n=2000
+  触れ 1% 真ん中 [region 512 ページ]                 中央       2.74 µs  p90       5.47 µs  n=2000
+  触れ 1% 終わりの 4KB [region 1 ページ]            中央       0.94 µs  p90       1.78 µs  n=2000
+  触れ 1% 頭 [子の中で VirtualQuery、region 1024 ページ] 中央       7.80 µs  p90       8.63 µs  n=2000
+  A が 50% に触れた後                調べた 1024 ページ: 作業セットに 512、Shared 512、ShareCount 1:0 2:0 3:0 4+:512
+      (A の読み 1 ページ 1.86 µs)
+  触れ 50% 頭 [region 1024 ページ]                     中央      38.69 µs  p90      40.75 µs  n=2000
+  触れ 50% 真ん中 [region 512 ページ]                中央      20.33 µs  p90      20.89 µs  n=2000
+  触れ 50% 終わりの 4KB [region 1 ページ]           中央       0.94 µs  p90       0.95 µs  n=2000
+  触れ 50% 頭 [子の中で VirtualQuery、region 1024 ページ] 中央      37.06 µs  p90      37.38 µs  n=2000
+  A が 100% に触れた後               調べた 1024 ページ: 作業セットに 1024、Shared 1024、ShareCount 1:0 2:0 3:0 4+:1024
+      (A の読み 1 ページ 0.86 µs)
+  触れ 100% 頭 [region 1024 ページ]                    中央      34.18 µs  p90      35.94 µs  n=2000
+  触れ 100% 真ん中 [region 512 ページ]               中央      18.18 µs  p90      18.66 µs  n=2000
+  触れ 100% 終わりの 4KB [region 1 ページ]          中央       1.77 µs  p90       1.78 µs  n=2000
+  触れ 100% 頭 [子の中で VirtualQuery、region 1024 ページ] 中央      32.56 µs  p90      32.59 µs  n=2000
+  外す (触れ 100%): 252.3 µs
+ -- 64KB のビュー (placeholder を置き換え、PAGE_EXECUTE_READ)
+  触れ 0% 頭 [region 16 ページ]                        中央       4.61 µs  p90       4.65 µs  n=2000
+  触れ 0% 真ん中 [region 8 ページ]                   中央       4.59 µs  p90       4.64 µs  n=2000
+  触れ 0% 終わりの 4KB [region 1 ページ]            中央       4.59 µs  p90       4.62 µs  n=2000
+  触れ 0% 頭 [子の中で VirtualQuery、region 16 ページ] 中央       3.37 µs  p90       3.41 µs  n=2000
+  A が 100% に触れた後               調べた 16 ページ: 作業セットに 16、Shared 16、ShareCount 1:0 2:0 3:0 4+:16
+      (A の読み 1 ページ 3.50 µs)
+  触れ 100% 頭 [region 16 ページ]                      中央       2.14 µs  p90       2.16 µs  n=2000
+  触れ 100% 真ん中 [region 8 ページ]                 中央       1.92 µs  p90       1.93 µs  n=2000
+  触れ 100% 終わりの 4KB [region 1 ページ]          中央       1.77 µs  p90       1.78 µs  n=2000
+  触れ 100% 頭 [子の中で VirtualQuery、region 16 ページ] 中央       0.96 µs  p90       0.96 µs  n=2000
+  外す (触れ 100%): 46.6 µs
+ -- 4KB のビュー (placeholder を置き換え、PAGE_EXECUTE_READ)
+  触れ 0% 頭 [region 1 ページ]                         中央       4.60 µs  p90       4.64 µs  n=2000
+  触れ 0% 頭 [子の中で VirtualQuery、region 1 ページ] 中央       3.50 µs  p90       3.54 µs  n=2000
+  A が 100% に触れた後               調べた 1 ページ: 作業セットに 1、Shared 1、ShareCount 1:0 2:0 3:0 4+:1
+      (A の読み 1 ページ 19.42 µs)
+  触れ 100% 頭 [region 1 ページ]                       中央       1.79 µs  p90       1.81 µs  n=2000
+  触れ 100% 頭 [子の中で VirtualQuery、region 1 ページ] 中央       0.65 µs  p90       0.65 µs  n=2000
+  外す (触れ 100%): 31.6 µs
+ -- ふつうのビュー 860 MB (placeholder なし)
+  触れ 0% 頭 [region 220160 ページ]                    中央       4.06 µs  p90       4.31 µs  n=2000
+  触れ 0% 真ん中 [region 110080 ページ]              中央       3.83 µs  p90       7.26 µs  n=2000
+  触れ 0% 終わりの 4KB [region 1 ページ]            中央       2.54 µs  p90       2.57 µs  n=2000
+  触れ 0% 頭 [子の中で VirtualQuery、region 220160 ページ] 中央       5.17 µs  p90       5.30 µs  n=2000
+  触れ 100% 頭 [region 220160 ページ]                  中央   10577.54 µs  p90   13262.40 µs  n=94
+  触れ 100% 真ん中 [region 110080 ページ]            中央    3500.89 µs  p90    4132.15 µs  n=312
+  触れ 100% 終わりの 4KB [region 1 ページ]          中央       1.69 µs  p90       1.73 µs  n=2000
+  触れ 100% 頭 [子の中で VirtualQuery、region 220160 ページ] 中央    9542.32 µs  p90   12302.99 µs  n=100
+ -- placeholder 860 MB (置き換えていない)
+  placeholder 頭 [region 220160 ページ]                  中央       2.40 µs  p90       2.43 µs  n=2000
+  placeholder 真ん中 [region 110080 ページ]            中央       2.45 µs  p90       2.47 µs  n=2000
+  placeholder 終わりの 4KB [region 1 ページ]          中央       2.43 µs  p90       2.45 µs  n=2000
+  placeholder 頭 [子の中で VirtualQuery、region 220160 ページ] 中央       1.79 µs  p90       3.35 µs  n=2000
+ -- ページファイルの区画の 64MB のビュー (比べ)
+  触れ 0% 頭 [region 16384 ページ]                     中央       2.54 µs  p90       4.54 µs  n=2000
+  触れ 0% 真ん中 [region 8192 ページ]                中央       2.51 µs  p90       2.53 µs  n=2000
+  触れ 0% 終わりの 4KB [region 1 ページ]            中央       2.49 µs  p90       2.51 µs  n=2000
+  触れ 0% 頭 [子の中で VirtualQuery、region 16384 ページ] 中央       1.89 µs  p90       3.39 µs  n=2000
+  触れ 100% 頭 [region 16384 ページ]                   中央     281.05 µs  p90     530.85 µs  n=2000
+  触れ 100% 真ん中 [region 8192 ページ]              中央     135.91 µs  p90     151.74 µs  n=2000
+  触れ 100% 終わりの 4KB [region 1 ページ]          中央       0.94 µs  p90       0.94 µs  n=2000
+  触れ 100% 頭 [子の中で VirtualQuery、region 16384 ページ] 中央     515.68 µs  p90     557.47 µs  n=2000
+ -- 別の形: MEM_IMAGE の範囲の表 (32 項目) を二分探索
+  1 回 5.5 ns (当たり 0)
+
+== 3. 置く・外すの重さ ==
+  placeholder 860 MB を作る                               中央       1.29 µs  p90       1.35 µs  n=30
+  placeholder 860 MB を消す                               中央       5.87 µs  p90       6.39 µs  n=30
+  860 MB 1 つを placeholder に置く (触れ 0%)          中央       7.87 µs  p90       9.77 µs  n=30
+  860 MB 1 つを外す (触れ 0%)                          中央       8.72 µs  p90       9.54 µs  n=30
+  860 MB 1 つをふつうに置く (placeholder なし)     中央       6.99 µs  p90       7.28 µs  n=30
+  同 外す                                                 中央       8.77 µs  p90       9.15 µs  n=30
+  placeholder を 64MB の塊 14 個に切る (14 個の合計) 中央      87.16 µs  p90      91.77 µs  n=30
+  64MB の塊 14 個を置く (合計、触れ 0%)           中央      43.41 µs  p90      45.62 µs  n=30
+  64MB の塊 14 個を外す (合計、触れ 0%)           中央      94.37 µs  p90      96.88 µs  n=30
+  860MB の placeholder: 2 個を 1 つにまとめ、64MB を切る (1 回ずつ) 中央      10.03 µs  p90      10.72 µs  n=2000
+  4KB のビュー 1024 個の中身                                             OK
+  4KB のビュー 1024 個の真ん中を VirtualQueryEx [region 1 ページ] 中央       1.21 µs  p90       1.72 µs  n=2000
+  4MB の placeholder から 4KB を切る (1 回)           中央       8.42 µs  p90      13.03 µs  n=1023
+  ファイルの 4KB のビューを置く (1 回)          中央       2.67 µs  p90       3.22 µs  n=1024
+  ファイルの 4KB のビューを外す (1 回)          中央       5.56 µs  p90      17.89 µs  n=1024
+  4KB の placeholder 1024 個を 1 つにまとめる: 985.0 µs (OK)
+ -- 触れた後に外す
+  860 MB に全部触れた後             子の PrivateUsage     2.8 MB、WorkingSet   863.6 MB、系のコミット  12979.8 MB
+  A の読み 1 ページ (区画のページは RAM にある) 中央       1.48 µs  p90       1.58 µs  n=5
+  860 MB 1 つを外す (触れ 100%)                        中央  193568.30 µs  p90  201224.03 µs  n=5
+  外した後                             子の PrivateUsage     1.1 MB、WorkingSet     3.6 MB、系のコミット  12980.0 MB
+  64MB の塊 14 個を外す (触れ 100%、合計)         中央  146686.65 µs  p90  165816.64 µs  n=5
+ -- 塊の大きさごとに 860 MB を置く・外す (触れ 0%、合計)
+  塊 4MB (215 個): 切って置く                         中央    3981.73 µs  p90    4830.55 µs  n=10
+  塊 4MB: 外す                                            中央    3039.53 µs  p90    3098.62 µs  n=10
+  塊 16MB (54 個): 切って置く                         中央     991.28 µs  p90    1010.43 µs  n=10
+  塊 16MB: 外す                                           中央     690.88 µs  p90     699.21 µs  n=10
+  塊 64MB (14 個): 切って置く                         中央     250.04 µs  p90     265.37 µs  n=10
+  塊 64MB: 外す                                           中央     177.33 µs  p90     179.05 µs  n=10
+ -- 穴 (塊を外し、切り、前後を置き直し、4KB のページファイルのビュー) と、ふさぐ
+  塊 4MB、触れ 0%: 穴をあける                       中央      66.31 µs  p90      68.75 µs  n=30
+  塊 4MB、触れ 0%: ふさぐ                             中央      49.07 µs  p90      50.24 µs  n=30
+  塊 4MB、触れ 100%: 穴をあける                     中央    1089.07 µs  p90    1134.75 µs  n=8
+  塊 4MB、触れ 100%: ふさぐ                           中央      55.63 µs  p90      56.11 µs  n=8
+  塊 16MB、触れ 0%: 穴をあける                      中央      66.49 µs  p90      68.19 µs  n=30
+  塊 16MB、触れ 0%: ふさぐ                            中央      49.20 µs  p90      49.51 µs  n=30
+  塊 16MB、触れ 100%: 穴をあける                    中央    3954.53 µs  p90    4072.21 µs  n=8
+  塊 16MB、触れ 100%: ふさぐ                          中央      52.28 µs  p90     123.65 µs  n=8
+  塊 64MB、触れ 0%: 穴をあける                      中央      38.22 µs  p90      46.22 µs  n=30
+  塊 64MB、触れ 0%: ふさぐ                            中央      28.17 µs  p90      30.44 µs  n=30
+  塊 64MB、触れ 100%: 穴をあける                    中央    9061.82 µs  p90   12676.65 µs  n=8
+  塊 64MB、触れ 100%: ふさぐ                          中央      32.67 µs  p90      36.40 µs  n=8
+  塊 860MB、触れ 0%: 穴をあける                     中央      80.56 µs  p90      93.22 µs  n=30
+  塊 860MB、触れ 0%: ふさぐ                           中央      62.13 µs  p90      72.81 µs  n=30
+  塊 860MB、触れ 100%: 穴をあける                   中央  147250.59 µs  p90  168660.53 µs  n=8
+  塊 860MB、触れ 100%: ふさぐ                         中央      43.20 µs  p90      74.93 µs  n=8
+ -- コミット (系のコミットはほかの動きも入る)
+  置く前                                子の PrivateUsage     1.1 MB、WorkingSet     3.6 MB、系のコミット  12949.3 MB
+  860 MB を PAGE_EXECUTE_READ で置いた後 子の PrivateUsage     2.8 MB、WorkingSet     3.6 MB、系のコミット  12951.0 MB
+  全部に触れた後                    子の PrivateUsage     2.8 MB、WorkingSet   863.6 MB、系のコミット  12950.9 MB
+  外した後                             子の PrivateUsage     1.1 MB、WorkingSet     3.6 MB、系のコミット  12949.2 MB
+  860 MB を PAGE_EXECUTE_WRITECOPY で置いた後 子の PrivateUsage   862.8 MB、WorkingSet     3.6 MB、系のコミット  13810.9 MB
+
+== 4. ReadProcessMemory / WriteProcessMemory ==
+  RPM 3 バイト 4KB のビュー                           中央       0.91 µs  p90       0.92 µs  n=2000
+  RPM 3 バイト 860MB のビューの頭 (触れ 0%)       中央       0.91 µs  p90       0.91 µs  n=2000
+  RPM 4KB 860MB のビューの頭 (同じページ)         中央       1.55 µs  p90       1.58 µs  n=2000
+  RPM 3 バイト 860MB のビューの真ん中 (触れ 100%) 中央       1.12 µs  p90       1.24 µs  n=2000
+  RPM 4KB 860MB のビューの真ん中 (触れ 100%)       中央       1.92 µs  p90       2.00 µs  n=2000
+  RPM 3 バイト 860MB のビューの、子が触れていないページ (毎回別) 中央       2.57 µs  p90       3.39 µs  n=2000
+  WPM 8 バイト 860MB の RX のビューの真ん中 (触れ 100%、失敗する) 中央    2174.59 µs  p90    3785.55 µs  n=362
+  WPM 8 バイト 860MB の RX のビューの終わりの 4KB (失敗する) 中央       2.48 µs  p90       2.49 µs  n=2000
+  WPM 8 バイト 4KB の RX のビュー (失敗する)     中央       2.49 µs  p90       2.51 µs  n=2000
+  WPM 8 バイト ページファイルの 64MB の RW のビュー 中央       7.43 µs  p90       7.49 µs  n=2000
+  RPM 3 バイト ページファイルの 64MB の RW のビュー 中央       1.72 µs  p90       1.74 µs  n=2000
+  比べ: VirtualQueryEx 4KB のビュー                    中央       1.81 µs  p90       1.83 µs  n=2000
+
+失敗 0

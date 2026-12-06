@@ -1,0 +1,60 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0025] stackshot: fail instead of trapping into the debugger in user mode
+
+A stackshot on x86 enters the debugger with an int3 in the kernel
+(stackshot_trap -> DebuggerTrapWithState) and halts the other CPUs while
+it walks every task. A user-mode XNU on Windows has no kernel debugger trap:
+the int3 is an exception in the host process and ends it. launchd takes a
+stackshot for its shutdown stall report, so every shutdown from the Apple
+menu ended there before the file systems were unmounted, and any spindump
+or tailspin would end the whole system. When YDK_XNU_USER is defined, let
+stackshot_trap return KERN_NOT_SUPPORTED: callers already handle a failed
+stackshot (the syscall returns an error). This cannot be done in the arch
+layer alone: the trap is issued from kern_stackshot.c. Builds without
+YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-03.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/kern/kern_stackshot.c
++++ b/osfmk/kern/kern_stackshot.c
+@@ -1141,6 +1141,18 @@
+ {
+ 	kern_return_t   rv;
+ 
++#if defined(YDK_XNU_USER)
++	/*
++	 * yadokari-xnu (patch 0025): no debugger trap in user mode (an int3 here ends ydkd-xnu), so no stackshot.
++	 * launchd's shutdown stall report and spindump get an error and go on
++	 */
++	static bool ydk_stackshot_said;
++	if (!ydk_stackshot_said) {
++		ydk_stackshot_said = true;
++		kprintf("ydk: stackshot is not supported in user mode\n"); /* interrupts are off here: not printf */
++	}
++	return KERN_NOT_SUPPORTED;
++#endif
+ #if defined(__x86_64__)
+ 	/*
+ 	 * Since mp_rendezvous and stackshot both attempt to capture cpus then perform an

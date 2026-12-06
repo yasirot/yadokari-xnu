@@ -1,0 +1,95 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0013] prng, iokit: room for Apple's prebuilt corecrypto and AppleImage4 kexts
+
+A user-mode XNU registers its crypto table and kernel PRNG from the arch
+layer early in boot, because there is no kernel collection that brings
+corecrypto.kext in first. Apple's prebuilt corecrypto.kext (a dependency
+of apfs.kext and AppleImage4.kext) can still be loaded later as a
+booter kext; its start routine calls register_and_init_prng again and
+trips assert(!prng_ready). When YDK_XNU_USER is defined, keep the PRNG
+that is already running as the kernel's (with a log line), the same way
+register_crypto_functions already refuses a second table, but still
+initialize the kext's own context with a seed from the running PRNG:
+the kext's ccrng (ccrng_prng) generates from that context directly, and
+AppleKeyStore.kext calls it (left uninitialized, it called a NULL
+function pointer). The kext's other exported cc* functions are linked
+directly by the kexts that depend on it. Builds without YDK_XNU_USER are
+unchanged.
+
+Neither can be done in the arch layer: the PRNG registration and
+IORegistryEntry::getProperty are XNU code that the prebuilt kexts call
+directly, and the arch layer's own PRNG must be registered before any
+kext can load.
+
+AppleImage4.kext's start routine dumps its "darwin cpl0" expert
+(image4_start -> expert_dump -> _darwin_cpl0_query_property_bool) and
+asks IORegistryEntry::getProperty(const char *) for a property whose
+name is NULL; OSSymbol::withCString(NULL) then faults in strnlen. When
+YDK_XNU_USER is defined, a NULL name finds no property.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-11-30 to 2026-12-02.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -332,6 +332,24 @@
+ register_and_init_prng(struct cckprng_ctx *ctx, const struct cckprng_funcs *funcs)
+ {
+ 	assert3s(cpu_number(), ==, boot_cpu_id);
++#if defined(YDK_XNU_USER)
++	/*
++	 * yadokari-xnu (patch 0013): the arch layer registered a PRNG at boot; a corecrypto kext loaded later
++	 * (Apple's prebuilt one) registers again. Keep the running one, but still set up the kext's own
++	 * context: the kext's ccrng (ccrng_prng -> ccrng_kext_generate -> cckprng_generate on generator 0)
++	 * uses it directly (AppleKeyStore's random numbers). Seed it from the running PRNG.
++	 */
++	if (prng_ready) {
++		uint8_t seed[sizeof(kprngseed)];
++		uint64_t nonce = ml_get_timebase();
++		read_random(seed, sizeof(seed));
++		funcs->init_with_getentropy(ctx, MAX_CPUS, sizeof(seed), seed, sizeof(nonce), &nonce, entropy_provide, NULL);
++		funcs->initgen(ctx, boot_cpu_id);
++		cc_clear(sizeof(seed), seed);
++		printf("prng: already registered; keeping the running kernel PRNG, set up the kext's own context (funcs %p)\n", funcs);
++		return;
++	}
++#endif
+ 	assert(!prng_ready);
+ 
+ 	entropy_init(sizeof(entropyseed), entropyseed);
+--- a/iokit/Kernel/IORegistryEntry.cpp
++++ b/iokit/Kernel/IORegistryEntry.cpp
+@@ -835,6 +835,12 @@
+ OSObject *
+ IORegistryEntry::getProperty( const char * aKey) const
+ {
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu (patch 0013): AppleImage4.kext asks for a property with no name */
++	if (aKey == NULL) {
++		return NULL;
++	}
++#endif
+ 	const OSSymbol * tmpKey = OSSymbol::withCString( aKey );
+ 	OSObject * obj = getProperty( tmpKey );
+ 

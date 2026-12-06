@@ -1,0 +1,93 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0018] libkern: do not wait for the IOKit daemon in user mode
+
+IOKit holds a busy count on the service root from the start of matching
+until the IOKit daemon (kernelmanagerd) has sent the kernel collections
+and codeless personalities. The user-mode XNU on Windows does not boot
+from kernel collections, so Recovery's kernelmanagerd dies early and the
+busy count is never dropped; WindowServer waits forever in
+IOKitWaitQuiet and never opens the framebuffer.
+
+When YDK_XNU_USER is defined, report the IOKit daemon as unavailable
+unless the boot-arg ydk_kextd=1 is given, as XR and Bridge do for
+-restore: no busy count is taken and matching is not deferred. If the
+daemon reports in anyway, start the deferred matches instead of
+panicking, and answer its daemon-only kext requests with
+kOSKextReturnUnsupported instead of panicking. Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-11-30.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -1623,6 +1623,19 @@
+ bool
+ OSKext::iokitDaemonAvailable(void)
+ {
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu: no kernel collections, kernelmanagerd cannot finish (patch 0018) */
++	{
++		static int ydk_kextd = -1;
++		if (ydk_kextd < 0) {
++			int ydk_v = 0;
++			ydk_kextd = PE_parse_boot_argn("ydk_kextd", &ydk_v, sizeof(ydk_v)) && ydk_v;
++		}
++		if (!ydk_kextd) {
++			return false;
++		}
++	}
++#endif
+ #if XNU_TARGET_OS_XR || XNU_TARGET_OS_BRIDGE
+ 	int notused;
+ 	if (PE_parse_boot_argn("-restore", &notused, sizeof(notused))) {
+@@ -10400,7 +10413,13 @@
+ 	    predicate->isEqualTo(kKextRequestPredicateAuxKCBundleAvailable) ||
+ 	    predicate->isEqualTo(kKextRequestPredicateDaemonReady)) {
+ 		if (!iokitDaemonAvailable()) {
++#if defined(YDK_XNU_USER)
++			/* yadokari-xnu: the daemon is treated as absent (patch 0018); refuse instead of panicking */
++			result = kOSKextReturnUnsupported;
++			goto finish;
++#else
+ 			panic("Received unexpected request in environment where " kIOKitDaemonName " is unavailable");
++#endif
+ 		}
+ 		if (hostPriv == HOST_PRIV_NULL) {
+ 			OSKextLog(/* kext */ NULL,
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -1230,7 +1230,13 @@
+ {
+ #if !NO_KEXTD
+ 	if (!OSKext::iokitDaemonAvailable()) {
++#if defined(YDK_XNU_USER)
++		/* yadokari-xnu: the daemon is treated as absent (patch 0018); nothing was deferred for it */
++		startDeferredMatches();
++		return;
++#else
+ 		panic(kIOKitDaemonName " is unavailable in this environment, but it was launched");
++#endif
+ 	}
+ 	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
+ 	startDeferredMatches();

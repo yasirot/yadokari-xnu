@@ -1,0 +1,68 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0020] iokit: hand the arch layer's NVRAM controller to IODTNVRAM in user mode
+
+On an Intel Mac, AppleEFINVRAM registers itself as the IONVRAMController,
+and IODTNVRAM writes the whole NVRAM image through it whenever a variable
+changes, so variables survive a reboot. A user-mode XNU has no EFI NVRAM
+and the variables were lost at every boot (Recovery asked for the
+language again and waited 60 seconds for it).
+
+The arch layer provides a controller backed by a host file
+(src/xnu-arch/nvram_ydk.cpp, ydkd-xnu --nvram). It cannot do the
+registration itself: gIOOptionsEntry is static in IOPlatformExpert.cpp,
+and IONVRAMController is not exported to kexts on x86_64 (only
+Private.arm*.exports list it), so it cannot live in a kext either. When
+YDK_XNU_USER is defined, hand the controller to the IODTNVRAM right after
+it is published. Builds without YDK_XNU_USER are unchanged.
+
+registerNVRAMController ends with publishResource("IONVRAM"), and the
+restore daemon (ramrod) waits for that resource before it touches NVRAM
+(it gave up after 60 seconds with "timeout waiting for nvram service", and
+patchd could not store its result). Publish it here too, once the
+IODTNVRAM is ready, whether or not the host file backs it.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-11-30 to 2026-12-01.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -204,6 +204,18 @@
+ 	 * gethostuuid(2) waits forever: configd's IPConfiguration blocked its main thread, and DHCP never ran
+ 	 */
+ 	publishPlatformUUIDAndSerial();
++	/* NVRAM that survives a reboot: the arch layer's controller, backed by a host file (ydkd-xnu --nvram) */
++	{
++		extern IONVRAMController *ydk_nvram_controller(void);
++		IONVRAMController *ydkc = ydk_nvram_controller();
++		if (ydkc != NULL && gIOOptionsEntry != NULL) {
++			gIOOptionsEntry->registerNVRAMController(ydkc);
++		}
++	}
++	/* the last step of registerNVRAMController: NVRAM is ready (ramrod waits for this resource) */
++	if (gIOOptionsEntry != NULL) {
++		publishResource("IONVRAM");
++	}
+ #endif
+ 	return configure(provider);
+ }

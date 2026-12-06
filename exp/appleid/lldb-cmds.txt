@@ -1,0 +1,42 @@
+process launch --stop-at-entry
+register read rip
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+si
+register read rip
+breakpoint set -n malloc
+continue
+bt 3
+next
+next
+register read rip
+continue
+bt 3
+process kill

@@ -1,0 +1,6 @@
+# mkrootfs.py が作るシンボリックリンク (置き場所 リンクの先)
+# Apple の /bin/sh は /private/var/select/sh に書かれたシェル (/bin/bash など決まったもの) を起動する。Apple のコマンドは
+# /apple に置く (build/play、試験 dyld-child)。/apple が無ければ切れたリンクのまま
+private/var/select/sh /bin/bash
+bin/bash /apple/bash
+bin/zsh /apple/zsh

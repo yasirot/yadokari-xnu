@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  SPDX-License-Identifier: MIT
+  yadokari-xnu: Apple の launchd (pid 1) が起こす、コンソールのログインのシェル (Apple の zsh)。
+  /System/Library/LaunchDaemons に置く (ydkd-xnu の dash-dash-hostdir=/System/Library/LaunchDaemons=tools/userland/launchd)。
+  終わったら launchd が起こし直す (KeepAlive)
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.yadokari.console</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/zsh</string>
+		<string>-l</string>
+		<string>-i</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardInPath</key>
+	<string>/dev/console</string>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+	<key>WorkingDirectory</key>
+	<string>/var/root</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>/var/root</string>
+		<key>TERM</key>
+		<string>xterm-256color</string>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>USER</key>
+		<string>root</string>
+	</dict>
+</dict>
+</plist>

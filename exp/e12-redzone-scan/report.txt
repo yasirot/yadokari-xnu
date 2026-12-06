@@ -1,0 +1,74 @@
+E12 の結果: macOS 26 Recovery の共有キャッシュ (x86_64)、image 719 個 (誤り 0)
+
+## 全体
+命令のセクション 539985851 バイト、関数 1799655、命令 133771539、読めないバイト 57545
+jump table 45426 個 (6200224 バイト)。LC_DATA_IN_CODE のある image 467 個で確かめ: 見つけた表 42793 個のうち DATA_IN_CODE の中 42319、DATA_IN_CODE の表 26447 個のうち見つけたもの 26440
+スタックでないメモリを読み書きする命令 (入口から来る所): 23867008
+rsp の変化が分からない命令を持つ関数 37333、間接の jmp が解けない関数 1154
+
+## red zone を使う関数
+合計 12198 (関数の 0.7%)
+  rsp の負の変位 249、rsp から作った rbp だけ 11615、index 付きだけ (範囲が分からない) 299、rbp の下限だけ (生存に入れない) 35
+  うち site のある関数 8205、間接の jmp が解けない関数 39、入口で生きている (W で外した不正確さ) 関数 253
+  rsp-128 より下への読み書き 10、rbp の下限で red zone かもしれない読み書き 410
+
+## 守る所 (red zone が生きている所の、スタックでないメモリの読み書き)
+site 363438 (スタックでないメモリの命令の 1.5%)
+  base の種類: ほかのレジスター 326904、rip 相対 36534、gs: 0、fs: 0、syscall 0
+  解けない間接の jmp を「全部生きている」と見ると増える分 4 (上限ではない。jmp の先だけで来るコードは W が空。上限はその 39 関数のスタックでないメモリの命令 1923)
+  5 バイト未満 135305 (37.2%)。後ろの命令を足して 5 バイトにできる 133162、前か後ろで 135114、どちらもだめ 191
+  YMM が汚れているかもしれない所 (関数の中だけの粗い近似) 47508 (13.1%)。VEX.128 も含めると 64141 (17.6%)
+  red zone が生きたまま 4 KB の境をまたぐ関数 2288 (またぐ所 14299)。その関数の site 194679、site 自身がまたぐ所 2033
+  生きている間の red zone への書きと push 82681、フレーム (rsp より上) の読み書き 161653 (スタックのページが遅れて置かれる時だけ)
+
+## トランポリンの大きさと置き場所
+site ごと (18 + 命令の長さ。5 バイト未満は 5 と数える): 8685822 バイト (1 か所平均 23.9)
+生きている並びごとに 1 つ (分岐の行き先と制御の移しで切る): 85568 個、9573877 バイト。5 バイト未満の並び 390
+関数の後ろの詰め物 (終わりの命令か表の後の nop / int3 / 0): 5216864 バイト
+  塊の長さの分布: 1〜4 262000、5〜15 486457、16〜23 301、24〜31 197、32〜63 97、64〜127 52、128〜 595
+  23 バイト以上の塊の合計 127607 バイト。site を置けた数 2082 / 363438、並びを置けた数 1070 / 85568
+hostfs の置き場所 (実行できる mapping の、セクションの間の 32 バイト以上の 0 の塊): 1710766 バイト (image 712 個)。今の %gs / syscall / sidt のトランポリンが一部を使っている
+image ごとに site の分 (site ごと) が (詰め物の 23 バイト以上の塊 + 0 の塊) に収まる image 118、収まらない image 77 (その site 358102)
+並びごとなら収まる image 116 / 196
+
+## 基本の組 (/usr/lib/system/ の下、dyld、libobjc、libc++、libc++abi、CoreFoundation、Foundation): image 50 個
+site 5448 (5 バイト未満 2930、どちらもだめ 0、YMM 0、VEX 0)、site のある image 14、そのうち自分の置き場所 (詰め物 + 0 の塊) に収まる 6
+  1552   /usr/lib/system/libcorecrypto_trace.dylib                    要 37375 バイト、置き場所 2802
+  1552   /usr/lib/system/libcorecrypto.dylib                          要 37375 バイト、置き場所 2083
+  1552   /usr/lib/system/libcorecrypto_noasm.dylib                    要 37375 バイト、置き場所 2635
+  271    /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation 要 6362 バイト、置き場所 2724
+  167    /usr/lib/libc++.1.dylib                                      要 4210 バイト、置き場所 3319
+  142    /usr/lib/system/libkxld.dylib                                要 3313 バイト、置き場所 3223
+  72     /usr/lib/system/libsystem_kernel.dylib                       要 1691 バイト、置き場所 2774
+  41     /usr/lib/system/libdispatch.dylib                            要 949 バイト、置き場所 794
+  25     /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation 要 577 バイト、置き場所 2190
+  24     /usr/lib/libobjc.A.dylib                                     要 552 バイト、置き場所 5330
+  22     /usr/lib/system/libsystem_sanitizers.dylib                   要 506 バイト、置き場所 140
+  14     /usr/lib/system/libsystem_m.dylib                            要 338 バイト、置き場所 3652
+  8      /usr/lib/dyld                                                要 184 バイト、置き場所 2153
+  6      /usr/lib/system/libsystem_c.dylib                            要 139 バイト、置き場所 3506
+
+## site の多い image (上位 20)
+site   短い     短残     YMM    頁関数    rz関数   並び     要バイト     詰め物      0の塊       image (site の多い関数)
+112514 27538  10     34572  76969  1358   20630  2706345  0        1490      /System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vImage.framework/Versions/A/vImage (_vMatrixMultiply_PlanarF_4dest_vec 1005, _vMatrixMultiply_PlanarF_4dest_sse4_1 1005)
+76522  37937  2      28     28571  1851   15329  1821920  0        2581      /System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox (0x7ff8108d24e6 294, 0x7ff8108d4371 228)
+28630  12573  62     6696   12279  839    12956  683392   29       1976      /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (_CGSFillDRAM64 226, __Z19resample_horizontalItiLi3ELb1EEvPK15resample_filterj... 196)
+22884  5035   18     189    11143  644    4177   553463   0        1371      /System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libBNNS.dylib (0x7ff80cfce5ea 602, 0x7ff80ccaad6f 229)
+18888  2291   5      4866   5009   579    3238   449438   0        905       /System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libBLAS.dylib (0x7ff801027c4f 314, 0x7ff800fb73c1 239)
+17432  10333  13     0      15914  195    9286   407705   0        2892      /System/Library/Frameworks/WebKit.framework/Versions/A/Frameworks/WebCore.framework/Versions/A/WebCore (__ZN7WebCore15FormatConverter7convertENS_17GraphicsContex... 15227, _dav1d_msac_decode_subexp 107)
+16546  968    0      1000   10897  373    1060   405562   82       3549      /System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libvDSP.dylib (0x7ff80da68aa0 389, 0x7ff80d9ba5c0 257)
+6244   4076   12     0      5386   46     2211   145119   1849     1358      /System/Library/Frameworks/Network.framework/Versions/A/Network (_ZSTD_compressBlock_doubleFast_dictMatchState 1171, _ZSTD_compressBlock_fast_dictMatchState 1030)
+5622   1057   0      0      4255   78     312    140005   57       3447      /System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libvMisc.dylib (0x7ff80fb02c40 344, 0x7ff80fa3f770 333)
+5543   4810   0      0      4288   187    849    128613   0        1977      /System/Library/PrivateFrameworks/CoreAUC.framework/Versions/A/CoreAUC (0x7ff81392aa72 567, 0x7ff81391ace8 567)
+3139   2025   9      0      1145   56     1342   73384    0        1003      /System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libSparse.dylib (0x7ff80140d7c3 178, 0x7ff8013f516b 168)
+2607   971    0      0      1178   59     989    61848    0        2451      /System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libLAPACK.dylib (0x7ff80ea15773 140, 0x7ff80e9d387d 140)
+2416   469    0      0      1605   12     129    58423    0        986       /System/Library/PrivateFrameworks/AudioServerDriver.framework/Versions/A/AudioServerDriver (__ZN10RamstadSRC17processMultiFracDEPKPKfPKPfiiii 516, __ZN10RamstadSRC16processMultiIntDEPKPKfPKPfiiii 417)
+2377   803    10     0      736    99     741    56011    0        3857      /System/Library/PrivateFrameworks/TextToSpeechMauiSupport.framework/Versions/A/TextToSpeechMauiSupport (_bitrv2conj 248, _bitrv2 164)
+2128   1500   10     0      1121   60     697    49487    168      1642      /System/Library/Frameworks/OpenGL.framework/Versions/A/Libraries/libLLVMContainer.dylib (__ZN4llvm15IntervalMapImpl18adjustSiblingSizesINS0_10Bran... 170, __ZN4llvm15IntervalMapImpl18adjustSiblingSizesINS0_10Bran... 146)
+2116   1697   0      0      208    404    921    49460    0        3587      /usr/lib/libarchive.2.dylib (_datephrase 198, _relunitphrase 96)
+1998   1113   0      0      569    34     334    46389    0        699       /System/Library/Frameworks/OpenGL.framework/Versions/A/Libraries/libGLImage.dylib (__Z15glgConvertTo_16I26GLGConverter_RGB8_ARGB1555L9GLGMem... 157, __Z15glgConvertTo_16I26GLGConverter_RGB8_ARGB1555L9GLGMem... 157)
+1863   1309   18     70     624    105    933    43408    120209   2874      /System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore (_fast_write_cursor 157, _pas_page_sharing_pool_min_heap_remove 111)
+1810   1155   0      0      1358   25     779    42494    0        1140      /usr/lib/libcompression.dylib (_lzma1_chunk_decode 251, _CreateBackwardReferencesNH65 180)
+1575   1034   0      0      1335   29     686    37052    166      2776      /System/Library/PrivateFrameworks/Bootability.framework/Versions/A/Frameworks/BootabilityBrain.framework/Versions/A/BootabilityBrain (_lzma1_chunk_decode 251, _CreateBackwardReferencesNH65 180)
+
+image ごとの時間の合計 843 秒

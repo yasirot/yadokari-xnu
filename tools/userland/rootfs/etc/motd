@@ -1,0 +1,5 @@
+
+  yadokari-xnu: XNU (Darwin) を Windows のユーザーモードで動かしている
+  ルートは RAM ディスクから広げたメモリの中のファイルシステム (ramfs)
+  /bin のコマンドは busybox です。終わるには exit
+

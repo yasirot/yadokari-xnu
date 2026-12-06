@@ -1,0 +1,57 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * ydkmac.exe (yadokari-xnu のランチャー) の画面と manifest。ドライブの行は起動の時に ydkmac.c が作り、その数だけ
+ * ドライブの枠と、その下 (ネットワークの扱い、ボタン、状態、出力) を下へずらす
+ */
+#pragma code_page(65001)
+#include <windows.h>
+#include "resource.h"
+
+1 24 "ydkmac.manifest"
+
+IDD_MAIN DIALOGEX 0, 0, 330, 320
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+EXSTYLE WS_EX_APPWINDOW
+CAPTION "yadokari-xnu ランチャー"
+FONT 9, "Yu Gothic UI", 400, 0, 0x80
+BEGIN
+    GROUPBOX        "macOS", -1, 7, 4, 316, 84
+    LTEXT           "イメージ", -1, 14, 18, 40, 8
+    EDITTEXT        IDC_IMAGE, 56, 16, 212, 12, ES_AUTOHSCROLL
+    PUSHBUTTON      "参照...", IDC_IMAGE_BROWSE, 272, 15, 44, 14
+    LTEXT           "(空なら download\\macos-image.txt のイメージ)", -1, 56, 30, 212, 8
+    AUTOCHECKBOX    "Fast mode", IDC_FAST, 14, 43, 90, 10
+    AUTOCHECKBOX    "GPU を使用する", IDC_GPU, 110, 43, 90, 10
+    AUTOCHECKBOX    "自動で再起動しない", IDC_NORESTART, 206, 43, 110, 10
+    LTEXT           "正規の kext をロードする:", -1, 14, 57, 92, 8
+    AUTOCHECKBOX    "AMFI", IDC_REALAMFI, 108, 56, 44, 10
+    AUTOCHECKBOX    "Sandbox と Quarantine", IDC_REALSBX, 156, 56, 110, 10
+    AUTOCHECKBOX    "速さの記録", IDC_PERF, 268, 56, 52, 10
+    LTEXT           "CPU の数 (0 = 自動)", -1, 14, 72, 70, 8
+    EDITTEXT        IDC_CPUS, 86, 70, 30, 12, ES_NUMBER
+    LTEXT           "メモリ (MB)", -1, 130, 72, 45, 8
+    EDITTEXT        IDC_MEM, 178, 70, 40, 12, ES_NUMBER
+    AUTOCHECKBOX    "クリップボードを共有する", IDC_CLIPBOARD, 226, 71, 94, 10
+
+    GROUPBOX        "", -1, 7, 92, 316, 50
+    AUTOCHECKBOX    "共有のフォルダを使う", IDC_SHAREON, 13, 91, 100, 10
+    LTEXT           "フォルダ", IDC_SHARE_L, 14, 106, 40, 8
+    EDITTEXT        IDC_SHARE, 56, 104, 212, 12, ES_AUTOHSCROLL
+    PUSHBUTTON      "参照...", IDC_SHARE_BROWSE, 272, 103, 44, 14
+    LTEXT           "名前", IDC_SHARENAME_L, 14, 124, 40, 8
+    EDITTEXT        IDC_SHARENAME, 56, 122, 70, 12, ES_AUTOHSCROLL
+    AUTOCHECKBOX    "書ける (切ってあれば読むだけ)", IDC_SHAREWRITE, 136, 123, 150, 10
+
+    GROUPBOX        "", IDC_DRIVEGROUP, 7, 146, 316, 22
+    AUTOCHECKBOX    "ドライブを見せる (/Volumes/C など)", IDC_DRIVESON, 13, 145, 150, 10
+    LTEXT           "見せるドライブは読むだけでも、ゲストのどのプログラムからも読める", IDC_DRIVENOTE, 14, 157, 300, 8
+
+    AUTOCHECKBOX    "ネットワークのボリュームとして付ける (Finder のサイドバーに出ない)", IDC_SHARENET, 14, 172, 280, 10
+
+    DEFPUSHBUTTON   "起動", IDC_START, 7, 188, 60, 16
+    PUSHBUTTON      "システム終了", IDC_SHUTDOWN, 72, 188, 64, 16
+    PUSHBUTTON      "強制終了", IDC_KILL, 141, 188, 56, 16
+    PUSHBUTTON      "記録のフォルダ", IDC_LOGS, 202, 188, 64, 16
+    LTEXT           "", IDC_STATUS, 7, 208, 316, 10, SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS
+    EDITTEXT        IDC_OUTPUT, 7, 220, 316, 94, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL
+END

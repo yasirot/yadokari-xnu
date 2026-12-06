@@ -1,0 +1,100 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0022] vfs: let graftdmg succeed without grafting in user mode (ydk_fakegraft=1)
+
+On an installed macOS, pid 1's dyld (libignition) grafts the OS cryptex
+(Preboot's <group>/cryptex1/current/os.dmg) onto Preboot's Cryptexes/OS
+with graftdmg(2) before it looks for the shared cache, which lives only
+in the cryptex. A failed graft makes libignition reboot. apfs verifies
+the cryptex with AppleImage4, which a user-mode XNU does not have.
+
+With YDK_XNU_USER defined and the boot-arg ydk_fakegraft=1, graftdmg and
+ungraftdmg log their arguments and return 0 without doing anything. The
+cryptex's contents are copied beforehand into the graft point directory
+itself: libignition opens the graft point before the call and uses that
+directory as the cryptex's root. The check comes before the entitlement
+check so that it adds no failure modes of its own. Builds without
+YDK_XNU_USER, and boots without the boot-arg, are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-02.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -736,5 +736,33 @@
+ #define GRAFTDMG_ENTITLEMENT  "com.apple.private.vfs.graftdmg"
+
++#if defined(YDK_XNU_USER)
++/*
++ * yadokari-xnu: ydk_fakegraft=1 makes graftdmg and ungraftdmg succeed without doing anything. There is no
++ * AppleImage4 to verify a cryptex here, and pid 1's libignition reboots when the OS cryptex fails to graft.
++ * The cryptex's contents are copied into the graft point (Preboot's Cryptexes/OS) instead; libignition uses
++ * the graft point directory it opened before the call.
++ */
++static bool
++ydk_fakegraft(const char *what, int fd, user_addr_t mountdir, uint32_t type)
++{
++	static int on = -1;
++	if (on < 0) {
++		int v = 0;
++		on = (PE_parse_boot_argn("ydk_fakegraft", &v, sizeof(v)) && v) ? 1 : 0;
++	}
++	if (!on) {
++		return false;
++	}
++	char path[256] = "";
++	size_t len = 0;
++	if (mountdir != USER_ADDR_NULL && copyinstr(mountdir, path, sizeof(path), &len) != 0) {
++		strlcpy(path, "?", sizeof(path));
++	}
++	printf("ydk: %s faked: pid %d fd %d mountdir '%s' type %u\n", what, proc_getpid(current_proc()), fd, path, type);
++	return true;
++}
++#endif
++
+ /*
+  * Graft a cryptex disk image (via FD) onto the appropriate mount-point
+  * { int graftdmg(int dmg_fd, const char *mountdir, uint32_t graft_type, graftdmg_args_un *gda); }
+@@ -759,6 +787,11 @@
+ 	vnode_t parent_vp = NULLVP;
+ #endif
+
++#if defined(YDK_XNU_USER)
++	if (ydk_fakegraft("graftdmg", ua_dmgfd, ua_mountdir, ua_grafttype)) {
++		return 0;
++	}
++#endif
+ 	if (!IOTaskHasEntitlement(vfs_context_task(ctx), GRAFTDMG_ENTITLEMENT)) {
+ 		return EPERM;
+ 	}
+@@ -856,5 +889,10 @@
+ 	vfs_context_t ctx = vfs_context_current();
+
++#if defined(YDK_XNU_USER)
++	if (ydk_fakegraft("ungraftdmg", -1, ua_mountdir, 0)) {
++		return 0;
++	}
++#endif
+ 	if (!IOTaskHasEntitlement(vfs_context_task(ctx), GRAFTDMG_ENTITLEMENT)) {
+ 		return EPERM;
+ 	}

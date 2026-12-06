@@ -1,0 +1,93 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * yadokari-xnu の arch 層: クリップボード (ydkd-xnu の --clipboard。host ops 版 33 の clip_call。src/ydkd-xnu/hostclip.c)。
+ * ゲストのログインしたユーザーの agent (tools/guest/ydkclip。LaunchAgent) が sysctl で読み書きする:
+ * - kern.ydk_clip_seq (読むだけ): ホストのクリップボードの中身が Windows の側で変わるたびに増える番号
+ * - kern.ydk_clip_text: 読むとホストの今の文字 (UTF-8、改行は LF)、書くとホストのクリップボードに置く (ホストは待たない)
+ * 文字だけ、YDK_CLIP_MAX まで。どの process からも読み書きできる (Windows でコピーした物はゲストの中のどのプログラムからも
+ * 読める。internal/todo/README.md の「本物の Mac と違う所」)。中身は記録に出さない
+ */
+#include <sys/param.h>
+#include <sys/types.h>
+#include <sys/systm.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+#include <kern/kalloc.h>
+#include <kern/startup.h>
+#include <ydk_xnu/host.h>
+
+extern const struct ydk_host_ops *ydk_host;
+
+#define YDK_CLIP_MAX (1024 * 1024)
+
+static int
+sysctl_ydk_clip_seq SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint64_t need = 0;
+	int64_t seq = ydk_host->clip_call(0, NULL, 0, &need);
+	if (seq < 0) {
+		return EIO;
+	}
+	return SYSCTL_OUT(req, &seq, sizeof(seq));
+}
+
+static int
+sysctl_ydk_clip_text SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int error = 0;
+	if (req->newptr != USER_ADDR_NULL) {
+		size_t len = req->newlen;
+		if (len > YDK_CLIP_MAX) {
+			return E2BIG;
+		}
+		char *buf = kalloc_data(len + 1, Z_WAITOK | Z_ZERO);
+		if (buf == NULL) {
+			return ENOMEM;
+		}
+		error = SYSCTL_IN(req, buf, len);
+		if (error == 0 && ydk_host->clip_call(1, buf, len, NULL) < 0) {
+			error = EIO;
+		}
+		kfree_data(buf, len + 1);
+		return error;
+	}
+	/* 読む: 大きさを聞いてから写す (間に変わって伸びたら切れたまま返す。agent は番号が変われば読み直す) */
+	uint64_t need = 0;
+	if (ydk_host->clip_call(0, NULL, 0, &need) < 0) {
+		return EIO;
+	}
+	if (need == 0 || need > YDK_CLIP_MAX + 1) {
+		need = 1;
+	}
+	char *buf = kalloc_data((vm_size_t)need, Z_WAITOK | Z_ZERO);
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	uint64_t need2 = 0;
+	ydk_host->clip_call(0, buf, need, &need2);
+	error = SYSCTL_OUT(req, buf, strnlen(buf, (size_t)need) + 1);
+	kfree_data(buf, (vm_size_t)need);
+	return error;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, ydk_clip_seq, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_NOAUTO, 0, 0,
+    sysctl_ydk_clip_seq, "Q", "yadokari-xnu: host clipboard sequence");
+SYSCTL_PROC(_kern, OID_AUTO, ydk_clip_text,
+    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_NOAUTO, 0, 0,
+    sysctl_ydk_clip_text, "A", "yadokari-xnu: host clipboard text");
+
+static void
+ydk_clip_sysctl_init(void)
+{
+	if (ydk_host->version < 33 || ydk_host->clip_call == NULL) {
+		return; /* --clipboard が無い */
+	}
+	sysctl_register_oid_early(&sysctl__kern_ydk_clip_seq);
+	sysctl_register_oid_early(&sysctl__kern_ydk_clip_text);
+	kprintf("ydk: クリップボード: kern.ydk_clip_seq と kern.ydk_clip_text を置いた\n");
+}
+/* NOAUTO の sysctl は SYSCTL の段の MIDDLE で登録する決まり (macf_ydk.c と同じ) */
+STARTUP(SYSCTL, STARTUP_RANK_MIDDLE, ydk_clip_sysctl_init);

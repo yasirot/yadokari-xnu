@@ -1,0 +1,89 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0015] iokit: log IOServiceOpen when ydk_iouc is set
+
+When bringing up the macOS GUI on the user-mode XNU, there is no shell in
+multi-user boot to inspect which IOKit services WindowServer or hidd
+managed to open; the kernel only logs some failures. When YDK_XNU_USER is
+defined and the boot-arg ydk_iouc=1 is given, print every
+is_io_service_open_extended call with the caller's process name, the
+service class, the connect type, the result and the user client class.
+Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-11-30.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -422,6 +422,25 @@
+ static void
+ IOTaskRegistryCompatibilityMatching(task_t task, OSDictionary * matching)
+ {
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu: boot-arg ydk_iouc=2 also logs the matching dictionaries user space asks for (patch 0015) */
++	{
++		static int ydk_iouc_m = -1;
++		if (ydk_iouc_m < 0) {
++			int ydk_v = 0;
++			ydk_iouc_m = PE_parse_boot_argn("ydk_iouc", &ydk_v, sizeof(ydk_v)) && ydk_v >= 2;
++		}
++		if (ydk_iouc_m) {
++			char ydk_name[2 * MAXCOMLEN + 1] = "";
++			proc_selfname(ydk_name, sizeof(ydk_name));
++			OSSerialize * ydk_s = OSSerialize::withCapacity(256);
++			if (ydk_s && matching->serialize(ydk_s)) {
++				printf("ydk_iouc: %s match %.400s\n", ydk_name, ydk_s->text());
++			}
++			OSSafeReleaseNULL(ydk_s);
++		}
++	}
++#endif
+ 	matching->setObject(gIOServiceNotificationUserKey, kOSBooleanTrue);
+ 	if (!IOTaskRegistryCompatibility(task)) {
+ 		return;
+@@ -4602,6 +4621,25 @@
+ 		}
+ 	}while (false);
+ 
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu: boot-arg ydk_iouc=1 logs every IOServiceOpen (patch 0015) */
++	{
++		static int ydk_iouc = -1;
++		if (ydk_iouc < 0) {
++			int ydk_v = 0;
++			ydk_iouc = PE_parse_boot_argn("ydk_iouc", &ydk_v, sizeof(ydk_v)) && ydk_v;
++		}
++		if (ydk_iouc) {
++			char ydk_name[2 * MAXCOMLEN + 1] = "";
++			proc_selfname(ydk_name, sizeof(ydk_name));
++			IOService * ydk_svc = OSDynamicCast(IOService, _service);
++			printf("ydk_iouc: %s open %s type %u -> %#x%s%s\n", ydk_name,
++			    ydk_svc ? ydk_svc->getMetaClass()->getClassName() : "?", connect_type, res,
++			    client ? " client " : "", client ? client->getMetaClass()->getClassName() : "");
++		}
++	}
++#endif
++
+ 	*connection = client;
+ 	*result = res;
+ 
