@@ -31,7 +31,7 @@ Apple とは関係がありません。このリポジトリには Apple のバ�
 - GPU (Metal)。ゲストの Metal を Windows の Vulkan で描きます ([reims-vgpu](https://github.com/steelbrain/reims-vgpu))。
   窓の大きさに合わせて解像度が変わります
 - Safari、App Store (サインイン、無料のアプリのダウンロードと起動)、ソフトウェアアップデート
-- Xcode でアプリを組み、iPad のシミュレーターで動かせます。lldb のブレークポイントも使えます
+- Xcode でアプリを組み、iPad のシミュレーターで動かせます。lldb のブレークポイントも使えます(シュミレータの起動に10分程度かかりますが）
 - dmg から入れたアプリ (VS Code など)
 - Windows のフォルダやドライブをゲストのボリュームとして見せる (hostFS)、クリップボード (文字) の共有
 - ネットワーク (libslirp のユーザーモードの NAT)
