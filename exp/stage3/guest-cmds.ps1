@@ -5,7 +5,10 @@
 # コマンドは台本の項目の区切り (;) と、打つ道具が持たない文字を使わない。各行の後に Enter を打ち、-Wait 秒待つ (行の頭に
 # 「#秒 」と書けばその行だけ待つ秒を変える)。-Fetch は ~/ydk の中のファイルの名前 (取り出して記録のフォルダに置く)。
 # 「!」で始まる行は入力のファイルの項目をそのまま送る (⌘S は !de05b;d1f;u1f;ue05b、パスワードは !P、Return は !d1c;u1c)
-param([Parameter(Mandatory = $true)][string]$Cmds, [int]$Wait = 20, [string]$Fetch = '', [int]$MaxWait = 900, [string[]]$Extra = @(), [int]$Settle = 20)
+# -Finder (12-12): ターミナルを Spotlight でなく Finder の ⌘⇧G (/System/Applications/Utilities/Terminal.app → Return → ⌘O) で開く
+# (12-12 の夕方から ⌘Space で Terminal が起動しない。181028)。デスクトップをクリックして Finder を前に出してから打つ
+param([Parameter(Mandatory = $true)][string]$Cmds, [int]$Wait = 20, [string]$Fetch = '', [int]$MaxWait = 900, [string[]]$Extra = @(), [int]$Settle = 20,
+	[switch]$Finder)
 $FetchList = @($Fetch -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) # [string] の引数に配列を入れると 1 つの文字列に戻るので別の名前
 $ErrorActionPreference = 'Stop'
 Set-Location (Resolve-Path "$PSScriptRoot\..\..")
@@ -52,9 +55,17 @@ if ($dock) {
 	# 行くことがある。12-05)
 	Write-Host ("Dock {0:N0} 秒。{1} 秒待ってからターミナルで打つ" -f $dock, $Settle)
 	Start-Sleep $Settle
-	Send-In 'de05b;d39;u39;ue05b' 4
-	Send-In 'tTerminal' 2
-	Send-In 'd1c;u1c' 10
+	if ($Finder) {
+		Send-In 'm300,600;c' 2                   # デスクトップの左下の空いた所 (Finder を前に。右上は共有のボリュームの絵柄)
+		Send-In 'de05b;d2a;d22;u22;u2a;ue05b' 3  # ⌘⇧G (フォルダへ移動)
+		Send-In 't/System/Applications/Utilities/Terminal.app' 1
+		Send-In 'd1c;u1c' 3                      # Terminal.app を選んだ Utilities の窓
+		Send-In 'de05b;d18;u18;ue05b' 10         # ⌘O
+	} else {
+		Send-In 'de05b;d39;u39;ue05b' 4
+		Send-In 'tTerminal' 2
+		Send-In 'd1c;u1c' 10
+	}
 	foreach ($l in $lines) {
 		$w = $Wait
 		if ($l -match '^#(\d+)\s+(.*)$') { $w = [int]$Matches[1]; $l = $Matches[2] }

@@ -37,6 +37,8 @@ int32_t hostfs_read(uint32_t idx, uint64_t off, void *buf, uint64_t len);
 int hostfs_dsc_group(const uint8_t uuid[16], uint32_t *file, uint32_t max);
 uint64_t hostfs_file_size(uint32_t idx);
 const char *hostfs_file_win(uint32_t idx);
+/* files[idx] に写し (中身のある実ファイル) があるか */
+int hostfs_file_has_copy(uint32_t idx);
 uint64_t hostfs_patch_digest(uint32_t idx);
 /* 頭 4KB と大きさが同じ、組のそろった共有キャッシュのファイルの files[] の番号 (uuid に組の UUID)。無ければ -1 */
 int hostfs_dsc_find(const uint8_t *head, uint64_t size, uint8_t uuid[16]);

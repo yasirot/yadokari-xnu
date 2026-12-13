@@ -1,0 +1,118 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0041] vm: let a user-mode xnu take back host-delegated anonymous pages before object-level access
+
+A user-mode XNU on Windows (YDK_XNU_USER) can hand plain private
+anonymous memory to the host process (ydk_win_anon): the pages then
+live in Windows private memory of the host process, and XNU's VM object
+for the range has no resident page there. Accesses through the pmap
+(page faults, copyin/copyout) are routed by the arch layer, but some
+paths read or write a user range through the VM objects directly:
+vm_map_copyin (out-of-line message data, mach_vm_read, vm_copy),
+vm_map_copy_overwrite (mach_vm_write), vm_map_remap and
+vm_map_copy_extract (remap, memory entries), and vm_map_create_upl
+(IOKit memory descriptors, direct I/O). They would see zero-filled
+pages instead of the data.
+
+Call ydk_vm_user_object_access() (with a number for the call site) at the start of these functions,
+before they take any map lock, so that the arch layer can pull the
+delegated pages of the range back into the VM object first. The arch
+layer returns at once when the map has no delegated range there.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-12.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -10134,6 +10134,13 @@
+ 	unsigned int    err_line;
+ 
+ 	vmlp_api_start(VM_MAP_COPY_OVERWRITE);
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu: let the arch layer pull host-delegated anonymous pages back into the VM object first (patch 0041) */
++	{
++		extern void ydk_vm_user_object_access(vm_map_t map, uint64_t start, uint64_t size, int site);
++		ydk_vm_user_object_access(dst_map, VM_SANITIZE_UNSAFE_UNWRAP(dst_addr_u), VM_SANITIZE_UNSAFE_UNWRAP(copy_size_u), 2);
++	}
++#endif
+ 
+ 	head_size = 0;
+ 	tail_size = 0;
+@@ -11912,6 +11919,13 @@
+ 	kern_return_t   kr;
+ 
+ 	vmlp_api_start(VM_MAP_COPYIN_INTERNAL);
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu: let the arch layer pull host-delegated anonymous pages back into the VM object first (patch 0041) */
++	{
++		extern void ydk_vm_user_object_access(vm_map_t map, uint64_t start, uint64_t size, int site);
++		ydk_vm_user_object_access(src_map, VM_SANITIZE_UNSAFE_UNWRAP(src_addr_u), VM_SANITIZE_UNSAFE_UNWRAP(len_u), 1);
++	}
++#endif
+ 
+ 	if (flags & ~VM_MAP_COPYIN_ALL_FLAGS) {
+ 		vmlp_api_end(VM_MAP_COPYIN_INTERNAL, KERN_INVALID_ARGUMENT);
+@@ -12169,6 +12183,14 @@
+ 	kern_return_t   kr;
+ 	vm_prot_t required_cur_prot, required_max_prot;
+ 
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu: let the arch layer pull host-delegated anonymous pages back into the VM object first (patch 0041) */
++	{
++		extern void ydk_vm_user_object_access(vm_map_t map, uint64_t start, uint64_t size, int site);
++		ydk_vm_user_object_access(src_map, src_addr, len, 4);
++	}
++#endif
++
+ 	/* Check for copies of zero bytes. */
+ 	if (len == 0) {
+ 		*copy_result = VM_MAP_COPY_NULL;
+@@ -17030,6 +17052,13 @@
+ 	VM_MAP_ZAP_DECLARE(zap_list);
+ 
+ 	vmlp_api_start(VM_MAP_REMAP);
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu: let the arch layer pull host-delegated anonymous pages back into the VM object first (patch 0041) */
++	{
++		extern void ydk_vm_user_object_access(vm_map_t map, uint64_t start, uint64_t size, int site);
++		ydk_vm_user_object_access(src_map, VM_SANITIZE_UNSAFE_UNWRAP(memory_address_u), VM_SANITIZE_UNSAFE_UNWRAP(size_u), 3);
++	}
++#endif
+ 
+ 	if (target_map == VM_MAP_NULL || src_map == VM_MAP_NULL) {
+ 		vmlp_api_end(VM_MAP_REMAP, KERN_INVALID_ARGUMENT);
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -7523,6 +7523,13 @@
+ 	vm_object_offset_t      local_entry_offset;
+ 
+ 	vmlp_api_start(VM_MAP_CREATE_UPL);
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu: let the arch layer pull host-delegated anonymous pages back into the VM object first (patch 0041) */
++	{
++		extern void ydk_vm_user_object_access(vm_map_t map, uint64_t start, uint64_t size, int site);
++		ydk_vm_user_object_access(original_map, offset, (uint64_t)*upl_size, 5);
++	}
++#endif
+ 	VM_MAP_LOCK_CTX_DECLARE(ctx);
+ 
+ 	caller_flags = *flags;

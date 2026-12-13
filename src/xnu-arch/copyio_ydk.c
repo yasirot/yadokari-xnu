@@ -66,6 +66,7 @@
 
 extern int _bcopy(const void *, void *, vm_size_t);
 extern void bcopy_phys(addr64_t from, addr64_t to, vm_size_t bytes);
+extern int ydk_win_anon_copyio(pmap_t pm, uint64_t va, void *kbuf, uint64_t len, int write);
 
 const int copysize_limit_panic = (64 * MB);
 
@@ -150,7 +151,51 @@ copyio(int copy_type, user_addr_t user_addr, char *kernel_addr, vm_size_t nbytes
 		if (n > nbytes - done) {
 			n = nbytes - done;
 		}
-		pmap_paddr_t pa = user_pa_fault(map, va, out);
+		pmap_paddr_t pa = user_pa(vm_map_pmap(map), va, out);
+		if (pa == 0) {
+			/* ydk_win_anon=1: Windows ネイティブ委譲領域なら vm_fault せずホスト経由で直接読み書き */
+			char wtmp[64];
+			if (copy_type == COPYINSTR) {
+				vm_size_t rem = n;
+				user_addr_t cur = va;
+				int handled = 0;
+				while (rem > 0) {
+					vm_size_t ch = rem < sizeof(wtmp) ? rem : sizeof(wtmp);
+					int wr = ydk_win_anon_copyio(vm_map_pmap(map), cur, wtmp, ch, 0);
+					if (wr == 1) {
+						break;
+					}
+					handled = 1;
+					if (wr < 0) {
+						*lencopied = done;
+						return EFAULT;
+					}
+					for (vm_size_t i = 0; i < ch; i++) {
+						kaddr[done + i] = wtmp[i];
+						if (wtmp[i] == '\0') {
+							*lencopied = done + i + 1;
+							return 0;
+						}
+					}
+					done += ch;
+					cur += ch;
+					rem -= ch;
+				}
+				if (handled) {
+					continue;
+				}
+			} else {
+				int wr = ydk_win_anon_copyio(vm_map_pmap(map), va, kaddr + done, n, out ? 1 : 0);
+				if (wr == 0) {
+					done += n;
+					continue;
+				}
+				if (wr < 0) {
+					return EFAULT;
+				}
+			}
+			pa = user_pa_fault(map, va, out);
+		}
 		if (pa == 0) {
 			if (copy_type == COPYINSTR) {
 				*lencopied = done;

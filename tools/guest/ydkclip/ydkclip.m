@@ -6,14 +6,70 @@
 //   kern.ydk_clip_text  読むとホストの今の文字、書くとホストのクリップボードに置く
 // 0.3 秒ごとに、ペーストボードの changeCount とホストの番号を見る (process を起こさない。ydkproc では spawn が遅い)。
 // 自分で置いた変化は跳ばす (行ったり来たりしない)。中身は記録に出さない。
+// 外からのコマンド (12-12): ホストが YDK_GUEST_RUN=1 で起きていれば、kern.ydk_run (読むだけ。src/xnu-arch/clip_ydk.c) を
+// 0.1 秒おきに読み、ホストが頼んだコマンド (入力のファイルの項目 R) を /bin/sh -c で起こす (出力は /tmp/ydkrun.log)。
+// ログインしたユーザーの GUI のセッションの中なので open -a も通る。口が閉じていれば (EIO、古い xnu.dylib は ENOENT) 聞きに行かない
 // 組み方は build.sh (本物の Mac で。ad-hoc 署名)。入れ方は install.sh
 #import <AppKit/AppKit.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
+
+#define RUN_MAX 1024
+
+/* 1: コマンドを取った、0: 無い、-1: 口が閉じている */
+static int run_poll(char *b, size_t cap)
+{
+	size_t l = cap;
+	if (sysctlbyname("kern.ydk_run", b, &l, NULL, 0) != 0)
+		return -1;
+	b[cap - 1] = 0;
+	return b[0] != 0;
+}
+
+static void run_one(const char *cmd)
+{
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+	posix_spawn_file_actions_addopen(&fa, 1, "/tmp/ydkrun.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+	posix_spawn_file_actions_adddup2(&fa, 1, 2);
+	char *argv[] = {"/bin/sh", "-c", (char *)cmd, NULL};
+	pid_t pid = -1;
+	int e = posix_spawn(&pid, "/bin/sh", &fa, NULL, argv, environ);
+	posix_spawn_file_actions_destroy(&fa);
+	if (e)
+		fprintf(stderr, "ydkclip: 外からのコマンドを起こせない (%s)\n", strerror(e));
+	else
+		fprintf(stderr, "ydkclip: 外からのコマンドを起こした (pid %d)\n", pid);
+}
+
+static void *run_thread(void *arg)
+{
+	(void)arg;
+	char b[RUN_MAX + 64];
+	for (;;) {
+		int r = run_poll(b, sizeof b);
+		if (r < 0) {
+			fprintf(stderr, "ydkclip: 外からの口が閉じた (%s)\n", strerror(errno));
+			return NULL;
+		}
+		if (r > 0)
+			run_one(b);
+		while (waitpid(-1, NULL, WNOHANG) > 0) {
+		}
+		usleep(100 * 1000);
+	}
+}
 
 #define CLIP_MAX (1024 * 1024)
 
@@ -85,6 +141,20 @@ int main(void)
 			}
 		}
 		fprintf(stderr, "ydkclip: 始めた (ホストの番号 %lld)\n", (long long)seen_seq);
+		{
+			/* 外からのコマンドの口 (初めの 1 回の読みで、ホストは「聞きに来た」と記録する) */
+			char b[RUN_MAX + 64];
+			int r = run_poll(b, sizeof b);
+			if (r >= 0) {
+				if (r > 0)
+					run_one(b);
+				pthread_t t;
+				if (pthread_create(&t, NULL, run_thread, NULL) == 0) {
+					pthread_detach(t);
+					fprintf(stderr, "ydkclip: 外からのコマンドを受ける\n");
+				}
+			}
+		}
 		for (;;) {
 			@autoreleasepool {
 				NSInteger cc = pb.changeCount;

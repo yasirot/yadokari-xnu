@@ -10,6 +10,13 @@
  *   OpenClipboard で止まると、その CPU の timer が配られない)
  * - 大きさは HOSTCLIP_MAX (1 MiB、UTF-8 で) まで。超えたものは渡さない
  * - 中身は記録に出さない (パスワードなどをコピーすることがある)。出すのは長さだけ
+ *
+ * 外からゲストのコマンドを起こす口 (12-12。環境変数 YDK_GUEST_RUN=1 の時だけ。切ってあれば op 2 は負を返し、ydkclip は聞きに
+ * 来なくなる): 入力のファイルの項目 R<コマンド> を溜め、ゲストの ydkclip (ログインしたユーザーの LaunchAgent) が kern.ydk_run
+ * (読むだけの sysctl。clip_call の op 2) で 1 つずつ取って /bin/sh -c で起こす。台本が Spotlight からターミナルを開いて打つ道
+ * (Spotlight が壊れると転ぶ、入力ソースで記号がずれる) を通らない。ゲストの中から頼みを足す口は無い。取った時刻を入力の
+ * ファイルの横の run-ack.txt に「番号 FILETIME (UTC、100 ns)」で書く。台本は開く時間をここから測る (ydkclip が聞きに来る
+ * 間隔を測りに入れない)。ydkclip が初めて聞きに来た時は番号 0 の行 (台本はこれを見てから頼む)
  */
 #include <windows.h>
 #include <stdint.h>
@@ -30,6 +37,19 @@ static char *pending; /* ゲストから置くように頼まれた文字 (lock 
 static size_t pending_len;
 static volatile HWND win;
 static volatile LONG n_in, n_out;
+/* Win32 IME 注入用: 元のキャッシュ退避と ydkclip 読み取り完了通知 */
+static char *ime_saved;
+static size_t ime_saved_len;
+static int ime_has_saved;
+static int64_t ime_target_seq;
+static int64_t ime_delivered_seq;
+static HANDLE ime_got_ev;
+/* 外から起こすコマンドの列 (lock の下) */
+#define HOSTRUN_Q 16
+static int run_on = -1;
+static char *run_q[HOSTRUN_Q];
+static unsigned run_head, run_n;
+static volatile LONG run_id, run_seen;
 
 void hostclip_enable(void)
 {
@@ -193,10 +213,99 @@ void hostclip_start(void)
 		CloseHandle(t);
 }
 
+static int run_enabled(void)
+{
+	if (run_on < 0) {
+		const char *e = getenv("YDK_GUEST_RUN");
+		run_on = e && *e == '1';
+	}
+	return run_on && enabled;
+}
+
+/* 取った時刻を入力のファイル (YDK_INPUT_FILE) の横の run-ack.txt に書く */
+static void run_ack(long id)
+{
+	FILETIME ft;
+	GetSystemTimePreciseAsFileTime(&ft);
+	uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+	const char *in = getenv("YDK_INPUT_FILE");
+	if (!in || !*in)
+		return;
+	const char *s1 = strrchr(in, '\\'), *s2 = strrchr(in, '/');
+	const char *sl = s2 > s1 ? s2 : s1;
+	size_t dl = sl ? (size_t)(sl - in + 1) : 0;
+	char path[MAX_PATH];
+	if (dl + sizeof "run-ack.txt" > sizeof path)
+		return;
+	memcpy(path, in, dl);
+	memcpy(path + dl, "run-ack.txt", sizeof "run-ack.txt");
+	FILE *f = fopen(path, "a");
+	if (f) {
+		fprintf(f, "%ld %llu\n", id, (unsigned long long)t);
+		fclose(f);
+	}
+}
+
+void hostclip_run_push(const char *cmd)
+{
+	if (!run_enabled()) {
+		fprintf(stderr, "ydkd-xnu: run: 入力の項目 R は YDK_GUEST_RUN=1 と --clipboard の時だけ (捨てた)\n");
+		return;
+	}
+	size_t n = strlen(cmd);
+	if (n == 0 || n > HOSTRUN_MAX) {
+		fprintf(stderr, "ydkd-xnu: run: コマンドが空か長すぎる (%zu バイト。捨てた)\n", n);
+		return;
+	}
+	char *c = _strdup(cmd);
+	if (!c)
+		return;
+	AcquireSRWLockExclusive(&lock);
+	if (run_n < HOSTRUN_Q) {
+		run_q[(run_head + run_n) % HOSTRUN_Q] = c;
+		run_n++;
+		c = NULL;
+	}
+	ReleaseSRWLockExclusive(&lock);
+	if (c) {
+		fprintf(stderr, "ydkd-xnu: run: 列が一杯 (%d。捨てた)\n", HOSTRUN_Q);
+		free(c);
+	}
+}
+
 int64_t hostclip_call(uint32_t op, char *buf, uint64_t len, uint64_t *need)
 {
 	if (!enabled)
 		return -1;
+	if (op == 2) {
+		if (!run_enabled() || !buf || len < HOSTRUN_MAX + 1)
+			return -1;
+		if (InterlockedExchange(&run_seen, 1) == 0) {
+			run_ack(0);
+			fprintf(stderr, "ydkd-xnu: run: ゲストの ydkclip が聞きに来た (外からコマンドを起こせる)\n");
+		}
+		char *c = NULL;
+		AcquireSRWLockExclusive(&lock);
+		if (run_n) {
+			c = run_q[run_head];
+			run_q[run_head] = NULL;
+			run_head = (run_head + 1) % HOSTRUN_Q;
+			run_n--;
+		}
+		ReleaseSRWLockExclusive(&lock);
+		buf[0] = 0;
+		if (!c)
+			return 0;
+		size_t n = strlen(c);
+		memcpy(buf, c, n + 1);
+		free(c);
+		long id = InterlockedIncrement(&run_id);
+		run_ack(id);
+		if (need)
+			*need = n + 1;
+		fprintf(stderr, "ydkd-xnu: run: %ld を渡した (%s)\n", id, buf);
+		return id;
+	}
 	if (op == 0) {
 		AcquireSRWLockShared(&lock);
 		if (need)
@@ -206,6 +315,10 @@ int64_t hostclip_call(uint32_t op, char *buf, uint64_t len, uint64_t *need)
 			if (n)
 				memcpy(buf, cache, n);
 			buf[n] = 0;
+			if (seq == ime_target_seq && ime_got_ev) {
+				ime_delivered_seq = seq;
+				SetEvent(ime_got_ev);
+			}
 		}
 		int64_t s = seq;
 		ReleaseSRWLockShared(&lock);
@@ -232,4 +345,78 @@ int64_t hostclip_call(uint32_t op, char *buf, uint64_t len, uint64_t *need)
 		return s;
 	}
 	return -1;
+}
+
+int64_t hostclip_ime_inject(const char *utf8, size_t len, HANDLE got_ev)
+{
+	if (!enabled || !utf8 || !len || len > HOSTCLIP_MAX)
+		return -1;
+	char *dup = malloc(len + 1);
+	if (!dup)
+		return -1;
+	memcpy(dup, utf8, len);
+	dup[len] = 0;
+	int already = 0;
+	int64_t s;
+	AcquireSRWLockExclusive(&lock);
+	if (!ime_has_saved) {
+		free(ime_saved);
+		if (cache && cache_len) {
+			ime_saved = malloc(cache_len + 1);
+			if (ime_saved) {
+				memcpy(ime_saved, cache, cache_len + 1);
+				ime_saved_len = cache_len;
+			} else {
+				ime_saved_len = 0;
+			}
+		} else {
+			ime_saved = NULL;
+			ime_saved_len = 0;
+		}
+		ime_has_saved = 1;
+	}
+	if (cache && cache_len == len && memcmp(cache, dup, len) == 0 && ime_delivered_seq == seq) {
+		/* 直前に同じ文字列を ydkclip が既に取得済み: 再取得待ち不要で即 ⌘V 可能 */
+		free(dup);
+		already = 1;
+		s = seq;
+	} else {
+		free(cache);
+		cache = dup;
+		cache_len = len;
+		s = InterlockedIncrement64(&seq);
+		ime_target_seq = s;
+		ime_got_ev = got_ev;
+		if (got_ev)
+			ResetEvent(got_ev);
+	}
+	ReleaseSRWLockExclusive(&lock);
+	if (already && got_ev)
+		SetEvent(got_ev);
+	return s;
+}
+
+void hostclip_ime_restore(int64_t inject_seq)
+{
+	if (!enabled)
+		return;
+	AcquireSRWLockExclusive(&lock);
+	if (ime_has_saved && seq == inject_seq) {
+		ime_got_ev = NULL;
+		if (ime_saved && ime_saved_len &&
+		    !(cache && cache_len == ime_saved_len && memcmp(cache, ime_saved, cache_len) == 0)) {
+			free(cache);
+			cache = ime_saved;
+			cache_len = ime_saved_len;
+			ime_saved = NULL;
+			ime_saved_len = 0;
+			InterlockedIncrement64(&seq);
+		} else {
+			free(ime_saved);
+			ime_saved = NULL;
+			ime_saved_len = 0;
+		}
+		ime_has_saved = 0;
+	}
+	ReleaseSRWLockExclusive(&lock);
 }

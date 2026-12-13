@@ -73,11 +73,53 @@ sysctl_ydk_clip_text SYSCTL_HANDLER_ARGS
 	return error;
 }
 
+/*
+ * kern.ydk_run (読むだけ。12-12): ホストが外から起こすように頼んだコマンド (入力のファイルの項目 R) を 1 つ取る。取ったら消える。
+ * 無ければ空の文字列。ホストの口が閉じている (YDK_GUEST_RUN=1 でない、古い ydkd-xnu) 時は EIO で、ydkclip は聞きに来なくなる。
+ * ゲストの中から頼みを足す口は無い。取ってから入らないと消えるので、受ける大きさが足りなければ取る前に ENOMEM
+ */
+#define YDK_RUN_MAX 1024
+
+static int
+sysctl_ydk_run SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, NULL, YDK_RUN_MAX + 1); /* 大きさだけ (取らない) */
+	}
+	if (req->oldlen < YDK_RUN_MAX + 1) {
+		return ENOMEM;
+	}
+	char *buf = kalloc_data(YDK_RUN_MAX + 1, Z_WAITOK | Z_ZERO);
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	uint64_t need = 0;
+	int64_t id = ydk_host->clip_call(2, buf, YDK_RUN_MAX + 1, &need);
+	int error;
+	if (id < 0) {
+		error = EIO;
+	} else {
+		buf[YDK_RUN_MAX] = 0;
+		if (id > 0) {
+			kprintf("ydk_run: %lld を渡した\n", (long long)id);
+		}
+		error = SYSCTL_OUT(req, buf, strnlen(buf, YDK_RUN_MAX) + 1);
+	}
+	kfree_data(buf, YDK_RUN_MAX + 1);
+	return error;
+}
+
 SYSCTL_PROC(_kern, OID_AUTO, ydk_clip_seq, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_NOAUTO, 0, 0,
     sysctl_ydk_clip_seq, "Q", "yadokari-xnu: host clipboard sequence");
 SYSCTL_PROC(_kern, OID_AUTO, ydk_clip_text,
     CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_NOAUTO, 0, 0,
     sysctl_ydk_clip_text, "A", "yadokari-xnu: host clipboard text");
+SYSCTL_PROC(_kern, OID_AUTO, ydk_run, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_NOAUTO, 0, 0,
+    sysctl_ydk_run, "A", "yadokari-xnu: command the host asked to start");
 
 static void
 ydk_clip_sysctl_init(void)
@@ -87,7 +129,8 @@ ydk_clip_sysctl_init(void)
 	}
 	sysctl_register_oid_early(&sysctl__kern_ydk_clip_seq);
 	sysctl_register_oid_early(&sysctl__kern_ydk_clip_text);
-	kprintf("ydk: クリップボード: kern.ydk_clip_seq と kern.ydk_clip_text を置いた\n");
+	sysctl_register_oid_early(&sysctl__kern_ydk_run);
+	kprintf("ydk: クリップボード: kern.ydk_clip_seq、kern.ydk_clip_text と kern.ydk_run を置いた\n");
 }
 /* NOAUTO の sysctl は SYSCTL の段の MIDDLE で登録する決まり (macf_ydk.c と同じ) */
 STARTUP(SYSCTL, STARTUP_RANK_MIDDLE, ydk_clip_sysctl_init);

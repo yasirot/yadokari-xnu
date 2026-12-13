@@ -101,6 +101,10 @@ dsc_thread(void *arg, wait_result_t wr)
 				e = dsc_read(vp, buf, (int)len, (off_t)req->off);
 				vnode_put(vp);
 			}
+			if (e == 0) {
+				extern void ydk_band_mark_file(uint32_t slot, uint64_t off, uint64_t len);
+				ydk_band_mark_file(req->slot, req->off, len); /* band_ydk.c: 読み終えた band のページに揃った印 */
+			}
 			ydk_host->code_ingest(YDK_INGEST_DSC_DATA, req->slot, req->off, ydk_host_addr((unsigned long long)(uintptr_t)buf),
 			    e == 0 ? len : 0);
 			nread++;
@@ -150,6 +154,8 @@ ydk_dscfill_ref(struct vnode *vp, const void *head, off_t size)
 		refs[nrefs].vp = vp;
 		refs[nrefs].slot = (uint32_t)slot;
 		nrefs++;
+		extern void ydk_band_file(struct vnode *vp, uint32_t slot);
+		ydk_band_file(vp, (uint32_t)slot); /* band_ydk.c (起動の引数 ydk_band=1): このファイルの page-in を band に */
 	}
 	if (!thread_started) {
 		thread_started = 1;
@@ -157,11 +163,19 @@ ydk_dscfill_ref(struct vnode *vp, const void *head, off_t size)
 	}
 	lck_mtx_unlock(&ydk_dsc_mtx);
 	if (start) {
-		thread_t th;
-		if (kernel_thread_start(dsc_thread, NULL, &th) == KERN_SUCCESS) {
-			thread_deallocate(th);
-		} else {
-			printf("ydk: dscfill: スレッドを作れない\n");
+		/*
+		 * band (起動の引数 ydk_band=1) では読むスレッドを 4 本にする (12-11: 1 本で 1 粒 0.55 ms、前の起動の 3 万粒に約 16 秒かかり、
+		 * 起動の初めの fault に間に合わなかった)。ホストは頼みを同時に 8 つまで渡す (src/ydkd-xnu/dscfill.c の INFLIGHT)
+		 */
+		extern int ydk_band_enabled(void);
+		int nth = ydk_band_enabled() ? 4 : 1;
+		for (int i = 0; i < nth; i++) {
+			thread_t th;
+			if (kernel_thread_start(dsc_thread, NULL, &th) == KERN_SUCCESS) {
+				thread_deallocate(th);
+			} else {
+				printf("ydk: dscfill: スレッドを作れない\n");
+			}
 		}
 	}
 }

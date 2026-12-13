@@ -20,6 +20,12 @@
 #define MAXDISKS 8
 static struct ydk_hdisk disks[MAXDISKS];
 static HANDLE handles[MAXDISKS];
+static char *dpaths[MAXDISKS];
+
+const char *hostdisk_path(uint32_t idx)
+{
+	return idx < MAXDISKS ? dpaths[idx] : NULL;
+}
 static uint32_t ndisks;
 
 /*
@@ -42,6 +48,13 @@ static void dq_before_write(uint32_t idx, uint64_t off, uint64_t len);
 static void dq_drain(void);
 static uint8_t *rd_bits[MAXDISKS];  /* この起動で読んだ印 */
 static uint8_t *rd_old[MAXDISKS];   /* 前の記録 (先読みに使う。書く時に混ぜることがある) */
+/*
+ * YDK_DISK_RECORD=recent (12-09、todo の coldlaunch): 前の起動より古い 2 回分の記録 (<ディスク>.ydkread.1、.ydkread.2)。fresh は
+ * 直前の 1 回だけを先読みするので、直前に Safari を開かなかった起動 (iPad のシミュレーターなど) の次は、Safari の 1 回目が冷たい
+ * (1 回目の区間の disk 1,317 ms。直前が Safari を開いた起動なら 91 ms。20261209-013835 と 014054)
+ */
+#define RD_HIST 2
+static uint8_t *rd_hist[MAXDISKS][RD_HIST];
 static char rd_path[MAXDISKS][MAX_PATH * 2];
 static char disk_path[MAXDISKS][MAX_PATH * 2];
 static SRWLOCK rd_save_lock = SRWLOCK_INIT;
@@ -51,16 +64,37 @@ static size_t rd_bytes(uint32_t idx)
 	return (size_t)(((disks[idx].size + (1ull << RD_SHIFT) - 1) >> RD_SHIFT) + 7) / 8;
 }
 
+static int rd_fresh(void);
+static uint64_t rd_cap_marks(void);
+static volatile LONG64 rd_nset[MAXDISKS]; /* この起動で立てた印の数 (YDK_DISK_RECORD=fresh の上限のため) */
+
 static void rd_mark(uint32_t idx, uint64_t off, uint64_t len)
 {
 	uint8_t *b = rd_bits[idx];
 	if (!b || !len)
 		return;
+	/*
+	 * YDK_DISK_RECORD=fresh: 印は先読みの上限 (YDK_DISK_PREFETCH_MB、既定 4 GB) の数まで。重い回 (iPad のシミュレーターなど) は 1 回で
+	 * 8 GB 読み、次の起動の先読みが場所の順の頭の 4 GB だけになった (12-08)。上限までにすれば、起動して早く読んだ所が残る
+	 */
+	if (rd_fresh() >= 1 && (uint64_t)rd_nset[idx] >= rd_cap_marks())
+		return;
 	for (uint64_t k = off >> RD_SHIFT, e = (off + len - 1) >> RD_SHIFT; k <= e; k++) {
 		uint8_t m = (uint8_t)(1u << (k & 7));
-		if (!(b[k >> 3] & m))
-			__atomic_fetch_or(&b[k >> 3], m, __ATOMIC_RELAXED);
+		if (!(b[k >> 3] & m) && !(__atomic_fetch_or(&b[k >> 3], m, __ATOMIC_RELAXED) & m))
+			InterlockedIncrement64(&rd_nset[idx]);
 	}
+}
+
+/* 先読みの上限 (MB) を印の数に */
+static uint64_t rd_cap_marks(void)
+{
+	static uint64_t v;
+	if (!v) {
+		const char *e = getenv("YDK_DISK_PREFETCH_MB");
+		v = ((uint64_t)(e && atoi(e) > 0 ? atoi(e) : 4096) << 20) >> RD_SHIFT;
+	}
+	return v;
 }
 
 static uint64_t rd_count(const uint8_t *b, size_t n)
@@ -77,10 +111,85 @@ struct rd_hdr {
 	uint32_t shift, pad;
 };
 
-/* 記録を書く。この起動の印が前の記録の半分より少なければ (起動の途中で止めたなど) 前の記録と混ぜる */
+/*
+ * 記録を書く。この起動の印が前の記録の半分より少なければ (起動の途中で止めたなど) 前の記録と混ぜる。
+ * 環境変数 YDK_DISK_RECORD=fresh (12-08、todo の coldlaunch): 混ぜるのは起動して 120 秒未満の時 (途中で止めた起動) だけ。前の形は、
+ * 一度大きな起動 (iPad のシミュレーターや Xcode) があると、それより後のふつうの起動の印が毎回「半分より少ない」になって混ぜ続け、
+ * 記録が積み上がった (12-04 の 1.6 GB → 12-08 の 24.5 GB)。先読みは場所の順に上限 (4 GB) までなので、今の起動で読む所が先読み
+ * されなくなっていた
+ */
+static ULONGLONG rd_t0;
+/* 0: 前の形、1: fresh、2: recent (fresh と同じ書き方に、古い 2 回分の世代を足す) */
+static int rd_fresh(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_DISK_RECORD");
+		v = !e ? 0 : !strcmp(e, "fresh") ? 1 : !strcmp(e, "recent") ? 2 : 0;
+	}
+	return v;
+}
+
+static int rd_write(const char *path, uint64_t size, const uint8_t *bits, size_t n)
+{
+	char tmp[sizeof rd_path[0] + 8];
+	snprintf(tmp, sizeof tmp, "%s.tmp", path);
+	FILE *f = fopen(tmp, "wb");
+	if (!f)
+		return 0;
+	struct rd_hdr h = {"YDKRD1", size, RD_SHIFT, 0};
+	int ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(bits, 1, n, f) == n;
+	ok &= fclose(f) == 0;
+	if (ok)
+		ok = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+	else
+		DeleteFileA(tmp);
+	return ok;
+}
+
+static uint8_t *rd_read(const char *path, uint64_t size, size_t n)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return NULL;
+	struct rd_hdr h;
+	uint8_t *b = malloc(n);
+	if (!(b && fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "YDKRD1", 7) && h.size == size && h.shift == RD_SHIFT &&
+	      fread(b, 1, n, f) == n)) {
+		free(b);
+		b = NULL;
+	}
+	fclose(f);
+	return b;
+}
+
+/*
+ * recent: 起動して 120 秒を過ぎて初めて書く時に、世代を 1 つずらす (.ydkread.1 → .ydkread.2、起動の時に読んだ前の記録 → .ydkread.1)。
+ * 120 秒より前に止めた起動は世代をずらさず、fresh と同じく前の記録と混ぜて .ydkread に書く
+ */
+static int rd_rotated;
+static void rd_rotate(void)
+{
+	for (uint32_t i = 0; i < ndisks; i++) {
+		if (!rd_bits[i] || !rd_old[i])
+			continue;
+		char p1[sizeof rd_path[0] + 4], p2[sizeof rd_path[0] + 4];
+		snprintf(p1, sizeof p1, "%s.1", rd_path[i]);
+		snprintf(p2, sizeof p2, "%s.2", rd_path[i]);
+		DeleteFileA(p2);
+		MoveFileExA(p1, p2, MOVEFILE_REPLACE_EXISTING);
+		rd_write(p1, disks[i].size, rd_old[i], rd_bytes(i));
+	}
+}
+
 static void rd_save(void)
 {
 	AcquireSRWLockExclusive(&rd_save_lock);
+	int may_merge = !rd_fresh() || GetTickCount64() - rd_t0 < 120000;
+	if (rd_fresh() == 2 && !may_merge && !rd_rotated) {
+		rd_rotate();
+		rd_rotated = 1;
+	}
 	for (uint32_t i = 0; i < ndisks; i++) {
 		if (!rd_bits[i])
 			continue;
@@ -94,21 +203,10 @@ static void rd_save(void)
 			free(out);
 			continue;
 		}
-		if (rd_old[i] && cur < rd_count(rd_old[i], n) / 2)
+		if (may_merge && rd_old[i] && cur < rd_count(rd_old[i], n) / 2)
 			for (size_t k = 0; k < n; k++)
 				out[k] |= rd_old[i][k];
-		char tmp[sizeof rd_path[0] + 8];
-		snprintf(tmp, sizeof tmp, "%s.tmp", rd_path[i]);
-		FILE *f = fopen(tmp, "wb");
-		if (f) {
-			struct rd_hdr h = {"YDKRD1", disks[i].size, RD_SHIFT, 0};
-			int ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(out, 1, n, f) == n;
-			ok &= fclose(f) == 0;
-			if (ok)
-				MoveFileExA(tmp, rd_path[i], MOVEFILE_REPLACE_EXISTING);
-			else
-				DeleteFileA(tmp);
-		}
+		rd_write(rd_path[i], disks[i].size, out, n);
 		free(out);
 	}
 	ReleaseSRWLockExclusive(&rd_save_lock);
@@ -183,55 +281,107 @@ static DWORD WINAPI rd_prefetch(LPVOID arg)
 			break;
 		mapsz *= 4;
 	}
-	uint64_t nset = rd_count(bits, nb);
-	struct pf_item *it = rp && nset ? malloc(nset * sizeof *it) : NULL;
-	size_t n = 0;
-	if (it) {
-		uint64_t vcn = (uint64_t)rp->StartingVcn.QuadPart;
-		for (DWORD x = 0; x < rp->ExtentCount; x++) {
-			uint64_t next = (uint64_t)rp->Extents[x].NextVcn.QuadPart;
-			int64_t lcn = rp->Extents[x].Lcn.QuadPart;
-			if (lcn >= 0) {
-				uint64_t lo = vcn * csize, hi = next * csize;
-				for (uint64_t k = lo >> RD_SHIFT; (k << RD_SHIFT) < hi && n < nset; k++) {
-					uint64_t boff = k << RD_SHIFT;
-					if (boff < lo || !(bits[k >> 3] & (1u << (k & 7))))
-						continue;
-					it[n].off = boff;
-					it[n].lcn = (uint64_t)lcn + (boff - lo) / csize;
-					n++;
-				}
+	/*
+	 * 読む印の組 (順に読み、合わせて上限まで)。ふだんは前の記録 1 つ。recent で古い世代があれば、ある世代すべてに出る所 (毎回
+	 * 読む所: ログインなど) → 直前の起動だけの所 (古い世代のどれかと重なる所も) → 古い世代だけの所。
+	 * 前は 1 つ目を「2 つ以上の世代に出る所」にしていて、直近 3 回のうち 2 回がシミュレーターの時、sim と sim の重なりがその組に入って
+	 * 上限 4 GB の 3,907 MB を占め、Safari の所 (古い世代だけ) が 95 / 413 MB しか読めなかった (12-09 の 085856。Safari の 1 回目 4.87 秒)
+	 */
+	const uint8_t *cls[3] = {bits, NULL, NULL};
+	uint8_t *own[3] = {NULL, NULL, NULL};
+	int ncls = 1;
+	if (rd_fresh() == 2 && (rd_hist[idx][0] || rd_hist[idx][1])) {
+		for (int c = 0; c < 3; c++)
+			own[c] = calloc(1, nb);
+		if (own[0] && own[1] && own[2]) {
+			const uint8_t *h1 = rd_hist[idx][0], *h2 = rd_hist[idx][1];
+			for (size_t k = 0; k < nb; k++) {
+				uint8_t x0 = bits[k], x1 = h1 ? h1[k] : 0, x2 = h2 ? h2[k] : 0;
+				uint8_t all = (uint8_t)(x0 & (h1 ? x1 : 0xff) & (h2 ? x2 : 0xff));
+				own[0][k] = all;
+				own[1][k] = (uint8_t)(x0 & ~all);
+				own[2][k] = (uint8_t)((x1 | x2) & ~all & ~x0);
 			}
-			vcn = next;
+			for (int c = 0; c < 3; c++)
+				cls[c] = own[c];
+			ncls = 3;
 		}
-		qsort(it, n, sizeof *it, pf_cmp);
 	}
-	free(rp);
-	/* 場所もファイルの位置も続く所はまとめて (1MB まで) 読む */
 	const uint64_t BLK = 1ull << RD_SHIFT, RUN = 1ull << 20;
 	uint8_t *buf = VirtualAlloc(NULL, RUN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-	uint64_t done = 0, nio = 0;
-	for (size_t i = 0; buf && i < n && done < cap;) {
-		size_t j = i + 1;
-		while (j < n && (j - i) * BLK < RUN && it[j].off == it[j - 1].off + BLK &&
-		       it[j].lcn == it[j - 1].lcn + BLK / csize)
-			j++;
-		uint64_t len = (j - i) * BLK;
-		if (it[i].off + len > disks[idx].size)
-			len = disks[idx].size - it[i].off;
-		DWORD got = 0;
-		(void)disk_op(h, 0, 0, NULL, 0, buf, (DWORD)len, it[i].off, &got);
-		done += got;
-		nio++;
-		i = j;
+	uint64_t done = 0, nio = 0, nall = 0, cdone[3] = {0, 0, 0}, cset[3] = {0, 0, 0};
+	/*
+	 * 組ごとの枠。世代すべての組は上限まで。その後の残りは、直前の起動だけと古い世代だけで半分ずつ分ける (片方が
+	 * 半分より小さければ余りは相手へ)。前は順に読んで、直前の起動が重い回 (シミュレーター) の次に古い世代の組が 0 になった
+	 * (12-09 の 074316。Safari の 1 回目 4.47 秒)
+	 */
+	uint64_t budget[3] = {cap, cap, cap};
+	for (int c = 0; c < ncls; c++) {
+		cset[c] = rd_count(cls[c], nb);
+		nall += cset[c];
 	}
+	for (int c = 0; c < ncls; c++) {
+		const uint8_t *cb = cls[c];
+		uint64_t nset = cset[c];
+		if (c == 1 && ncls == 3) {
+			uint64_t rem = done < cap ? cap - done : 0, half = rem / 2;
+			uint64_t s1 = cset[1] * BLK, s2 = cset[2] * BLK;
+			budget[2] = s2 < half ? s2 : s1 < half ? rem - s1 : half;
+			budget[1] = rem - budget[2];
+		}
+		struct pf_item *it = rp && nset && done < cap && cdone[c] < budget[c] ? malloc(nset * sizeof *it) : NULL;
+		size_t n = 0;
+		if (it) {
+			uint64_t vcn = (uint64_t)rp->StartingVcn.QuadPart;
+			for (DWORD x = 0; x < rp->ExtentCount; x++) {
+				uint64_t next = (uint64_t)rp->Extents[x].NextVcn.QuadPart;
+				int64_t lcn = rp->Extents[x].Lcn.QuadPart;
+				if (lcn >= 0) {
+					uint64_t lo = vcn * csize, hi = next * csize;
+					for (uint64_t k = lo >> RD_SHIFT; (k << RD_SHIFT) < hi && n < nset; k++) {
+						uint64_t boff = k << RD_SHIFT;
+						if (boff < lo || !(cb[k >> 3] & (1u << (k & 7))))
+							continue;
+						it[n].off = boff;
+						it[n].lcn = (uint64_t)lcn + (boff - lo) / csize;
+						n++;
+					}
+				}
+				vcn = next;
+			}
+			qsort(it, n, sizeof *it, pf_cmp);
+		}
+		/* 場所もファイルの位置も続く所はまとめて (1MB まで) 読む */
+		for (size_t i = 0; buf && it && i < n && done < cap && cdone[c] < budget[c];) {
+			size_t j = i + 1;
+			while (j < n && (j - i) * BLK < RUN && it[j].off == it[j - 1].off + BLK &&
+			       it[j].lcn == it[j - 1].lcn + BLK / csize)
+				j++;
+			uint64_t len = (j - i) * BLK;
+			if (it[i].off + len > disks[idx].size)
+				len = disks[idx].size - it[i].off;
+			DWORD got = 0;
+			(void)disk_op(h, 0, 0, NULL, 0, buf, (DWORD)len, it[i].off, &got);
+			done += got;
+			cdone[c] += got;
+			nio++;
+			i = j;
+		}
+		free(it);
+	}
+	free(rp);
 	if (buf)
 		VirtualFree(buf, 0, MEM_RELEASE);
-	free(it);
+	for (int c = 0; c < 3; c++)
+		free(own[c]);
 	CloseHandle(h);
 	eprintf("ydkd-xnu: ディスク %u の先読み: 前の記録 %.0f MB のうち %.0f MB を %llu 回で %.1f 秒\n", idx,
-		(double)nset * BLK / 1048576.0, (double)done / 1048576.0, (unsigned long long)nio,
+		(double)nall * BLK / 1048576.0, (double)done / 1048576.0, (unsigned long long)nio,
 		(double)(GetTickCount64() - t0) / 1000.0);
+	if (ncls == 3)
+		eprintf("ydkd-xnu: ディスク %u の先読み (recent): 世代すべてに出る所 %.0f / %.0f MB、直前の起動だけ %.0f / %.0f MB、古い世代だけ %.0f / %.0f MB\n",
+			idx, (double)cdone[0] / 1048576.0, (double)cset[0] * BLK / 1048576.0, (double)cdone[1] / 1048576.0,
+			(double)cset[1] * BLK / 1048576.0, (double)cdone[2] / 1048576.0, (double)cset[2] * BLK / 1048576.0);
 	return 0;
 }
 
@@ -240,20 +390,19 @@ static void rd_start(uint32_t idx, const char *path)
 {
 	snprintf(disk_path[idx], sizeof disk_path[idx], "%s", path);
 	snprintf(rd_path[idx], sizeof rd_path[idx], "%s.ydkread", path);
+	if (!rd_t0)
+		rd_t0 = GetTickCount64();
 	size_t n = rd_bytes(idx);
 	rd_bits[idx] = calloc(1, n);
 	if (!rd_bits[idx])
 		return;
-	FILE *f = fopen(rd_path[idx], "rb");
-	if (f) {
-		struct rd_hdr h;
-		uint8_t *old = malloc(n);
-		if (old && fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "YDKRD1", 7) && h.size == disks[idx].size &&
-		    h.shift == RD_SHIFT && fread(old, 1, n, f) == n)
-			rd_old[idx] = old;
-		else
-			free(old);
-		fclose(f);
+	rd_old[idx] = rd_read(rd_path[idx], disks[idx].size, n);
+	if (rd_fresh() == 2) {
+		for (int g = 0; g < RD_HIST; g++) {
+			char p[sizeof rd_path[0] + 4];
+			snprintf(p, sizeof p, "%s.%d", rd_path[idx], g + 1);
+			rd_hist[idx][g] = rd_read(p, disks[idx].size, n);
+		}
 	}
 	static int saver;
 	if (!saver++)
@@ -375,6 +524,7 @@ static void slow_log(int kind, uint64_t off, uint64_t len, double ms, int others
 }
 
 /* 1 つの I/O を出して終わるまで待つ。読む / 書く / FSCTL (ioctl != 0) */
+static __thread HANDLE tls_io_ev;
 static BOOL disk_op(HANDLE h, int write, DWORD ioctl, void *in, DWORD inlen, uint8_t *p, DWORD len, uint64_t off, DWORD *got)
 {
 	OVERLAPPED ov = {0};
@@ -383,14 +533,18 @@ static BOOL disk_op(HANDLE h, int write, DWORD ioctl, void *in, DWORD inlen, uin
 	if (disk_sync)
 		return ioctl ? DeviceIoControl(h, ioctl, in, inlen, NULL, 0, got, NULL)
 			     : write ? WriteFile(h, p, len, got, &ov) : ReadFile(h, p, len, got, &ov);
-	ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
-	if (!ov.hEvent)
-		return FALSE;
+	if (!tls_io_ev) {
+		tls_io_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+		if (!tls_io_ev)
+			return FALSE;
+	} else {
+		ResetEvent(tls_io_ev);
+	}
+	ov.hEvent = tls_io_ev;
 	BOOL ok = ioctl ? DeviceIoControl(h, ioctl, in, inlen, NULL, 0, NULL, &ov)
 			: write ? WriteFile(h, p, len, NULL, &ov) : ReadFile(h, p, len, NULL, &ov);
 	if (ok || GetLastError() == ERROR_IO_PENDING)
 		ok = GetOverlappedResult(h, &ov, got, TRUE); /* 終わるまで待つ (同期で終わった時も数をここで取る) */
-	CloseHandle(ov.hEvent);
 	return ok;
 }
 /* 返した (unmap) 回数とバイト数 (終わる時に出す) */
@@ -440,6 +594,7 @@ int hostdisk_add(const char *spec, char *err, size_t errlen)
 			CloseHandle(CreateThread(NULL, 0, dq_thread, NULL, 0, NULL));
 	}
 	disks[ndisks] = (struct ydk_hdisk){(uint64_t)sz.QuadPart, (uint32_t)ro, flags};
+	dpaths[ndisks] = _strdup(path);
 	handles[ndisks++] = h;
 	/* 読んだ所の記録と先読みは書けるディスクだけ (起動のイメージなど読むだけのものは小さい) */
 	if (!ro)
@@ -488,8 +643,11 @@ int32_t hostdisk_io(uint32_t idx, uint32_t write, uint64_t off, uint64_t buf, ui
 	return ret;
 }
 
+static void aio_drain(void);
+
 void hostdisk_flush(void)
 {
+	aio_drain(); /* 非同期ディスク I/O の進行中のものを待つ */
 	dq_drain(); /* 後に回した穴開けの残り */
 	for (uint32_t i = 0; i < ndisks; i++)
 		if (!disks[i].readonly)
@@ -761,4 +919,119 @@ int hostdisk_unmap_stats(uint64_t *calls, uint64_t *bytes, uint64_t *fails)
 	*bytes = (uint64_t)unmap_bytes;
 	*fails = (uint64_t)unmap_fail;
 	return *calls || *fails;
+}
+
+/*
+ * --- 非同期ディスク I/O (版 37。ydk_disk_async=1/2) ---
+ *
+ * XNU の vCPU スレッドの上で ReadFile / WriteFile を同期で待つと、キャッシュミスや書き込みの間その CPU が
+ * 完全にブロックされ、UI や他プロセスの応答が止まる。ワーカースレッドに投げて vCPU を即解放し、完了時に
+ * mailbox を増やして CPU 0 を起こす。
+ */
+#define AIO_Q 64
+#define AIO_WORKERS 4
+struct aio_comp {
+	uint32_t tag;
+	int32_t ret;
+};
+static struct ydk_disk_req aio_q[AIO_Q];
+static uint32_t aio_qhead, aio_qtail;
+static SRWLOCK aio_qlock = SRWLOCK_INIT;
+static CONDITION_VARIABLE aio_qcv = CONDITION_VARIABLE_INIT;
+static struct aio_comp aio_c[AIO_Q];
+static uint32_t aio_chead, aio_ctail;
+static SRWLOCK aio_clock = SRWLOCK_INIT;
+static volatile int32_t aio_mb;
+static volatile LONG aio_inflight;
+static volatile LONG aio_started;
+static void (*aio_wake_fn)(void);
+
+static DWORD WINAPI aio_worker(LPVOID arg)
+{
+	(void)arg;
+	for (;;) {
+		struct ydk_disk_req r;
+		AcquireSRWLockExclusive(&aio_qlock);
+		while (aio_qhead == aio_qtail)
+			SleepConditionVariableSRW(&aio_qcv, &aio_qlock, INFINITE, 0);
+		r = aio_q[aio_qtail % AIO_Q];
+		aio_qtail++;
+		ReleaseSRWLockExclusive(&aio_qlock);
+
+		int32_t ret = hostdisk_io(r.idx, r.write & 1u, r.off, r.buf, r.len);
+
+		AcquireSRWLockExclusive(&aio_clock);
+		aio_c[aio_chead % AIO_Q].tag = r.tag;
+		aio_c[aio_chead % AIO_Q].ret = ret;
+		aio_chead++;
+		ReleaseSRWLockExclusive(&aio_clock);
+
+		InterlockedIncrement((volatile LONG *)&aio_mb);
+		if (aio_wake_fn)
+			aio_wake_fn();
+		InterlockedDecrement(&aio_inflight);
+	}
+	return 0;
+}
+
+static void aio_ensure_workers(void)
+{
+	if (InterlockedCompareExchange(&aio_started, 1, 0) == 0) {
+		for (int i = 0; i < AIO_WORKERS; i++) {
+			HANDLE th = CreateThread(NULL, 0, aio_worker, NULL, 0, NULL);
+			if (th)
+				CloseHandle(th);
+		}
+	}
+}
+
+void hostdisk_set_wake(void (*wake)(void))
+{
+	aio_wake_fn = wake;
+}
+
+volatile int32_t *hostdisk_mailbox(void)
+{
+	return &aio_mb;
+}
+
+int32_t hostdisk_io_submit(const struct ydk_disk_req *req)
+{
+	if (!req || req->idx >= ndisks || req->off > disks[req->idx].size || req->len > disks[req->idx].size - req->off ||
+	    ((req->write & 1u) && disks[req->idx].readonly))
+		return -1;
+	aio_ensure_workers();
+	AcquireSRWLockExclusive(&aio_qlock);
+	if (aio_qhead - aio_qtail >= AIO_Q - 1) {
+		ReleaseSRWLockExclusive(&aio_qlock);
+		return -2; /* キュー満杯: arch 層は同期パスにフォールバック */
+	}
+	InterlockedIncrement(&aio_inflight);
+	aio_q[aio_qhead % AIO_Q] = *req;
+	aio_qhead++;
+	ReleaseSRWLockExclusive(&aio_qlock);
+	WakeConditionVariable(&aio_qcv);
+	return 0;
+}
+
+int32_t hostdisk_io_poll(uint32_t *tag, int32_t *ret)
+{
+	AcquireSRWLockExclusive(&aio_clock);
+	if (aio_chead == aio_ctail) {
+		ReleaseSRWLockExclusive(&aio_clock);
+		return 0;
+	}
+	struct aio_comp c = aio_c[aio_ctail % AIO_Q];
+	aio_ctail++;
+	ReleaseSRWLockExclusive(&aio_clock);
+	*tag = c.tag;
+	*ret = c.ret;
+	return 1;
+}
+
+static void aio_drain(void)
+{
+	ULONGLONG t0 = GetTickCount64();
+	while (aio_inflight > 0 && GetTickCount64() - t0 < 5000)
+		Sleep(1);
 }

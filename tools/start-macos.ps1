@@ -1,6 +1,7 @@
-﻿# 入れた macOS 26 (段 3) を、ふだん使いの形で起こす。12-05 から、中身は build\ydkmac-cli.exe (src/launcher。ydkd-xnu.exe を直に
-# 起こすランチャーのコンソール版) を呼ぶだけの包み。起こし方 (イメージから起動の値を読む、AMFI の鍵の判定、kext の置き場、
-# 再起動で起こし直す) は C の 1 か所にある。前の形 (この台本と play.ps1 が組み立てる) は tools\start-macos-legacy.ps1 に残してある。
+# 入れた macOS 26 を、ふだん使いの形で起こす。起こし方 (イメージから起動の値を読む、AMFI の鍵の判定、kext の置き場、環境変数) は
+# build\ydkmac-cli.exe (src/launcher) の 1 か所にあり、12-08 からはその --print-args で環境変数と ydkd-xnu の行を出させて、この台本が
+# ydkd-xnu.exe を直に起こす (再起動で起こし直す、止めるのは自分で起こしたものだけ)。-Launcher で前の形 (ydkmac-cli start に任せる)。
+# もっと前の形 (この台本と play.ps1 が組み立てる) は tools\start-macos-legacy.ps1 に残してある。
 #   pwsh -File tools\start-macos.ps1 [-Image <ディスクのイメージ>] [-Nvram <file>] [-Cpus N] [-Mem 6144] [-NoGpu] [-Fb 1280x800]
 #                                    [-Perf] [-NoGuard] [-WithBaseSystem] [-BootArgs '<足す起動の引数>'] [-Fast] [-PrintArgs]
 # 引数は前と同じ (下の param)。ydkmac-cli の引数に直して渡す (--defaults なので、ランチャーの GUI の設定 download\launcher.ini は
@@ -12,10 +13,11 @@
 # (console-N.log、play-N.log、launcher.txt、host.tsv)。終了コードは ydkd-xnu のもの (11 = ふつうの電源断)
 [CmdletBinding()]
 param([string]$Image = '', [string]$Nvram = '', [int]$Cpus = 0, [int]$Mem = 0, [switch]$NoGpu, [string]$Fb = '1280x800',
-	[switch]$Perf, [switch]$NoGuard, [switch]$WithBaseSystem, [ValidateSet('debug', 'veh')][string]$Trap = 'debug',
+	[switch]$Perf, [switch]$NoGuard, [switch]$WithBaseSystem, [ValidateSet('debug', 'veh', 'hybrid')][string]$Trap = 'debug',
 	[string]$BootArgs = '', [switch]$Fast, [switch]$NoRestart, [switch]$NoClipboard, [switch]$RealGraft, [switch]$FakeGraft, [switch]$RealAmfi, [switch]$FakeAmfi,
 	[switch]$RealSandbox, [switch]$FakeSandbox, [string]$Share = '', [string]$ShareName = '', [switch]$ShareWrite, [switch]$ShareDrives,
-	[string]$ShareDrivesSkip = '', [string]$ShareDrivesWrite = '', [switch]$ShareLocal, [switch]$ShareNetwork, [switch]$PrintArgs)
+	[string]$ShareDrivesSkip = '', [string]$ShareDrivesWrite = '', [switch]$ShareLocal, [switch]$ShareNetwork, [switch]$PrintArgs,
+	[switch]$Launcher)
 # -RealGraft、-RealAmfi、-RealSandbox、-ShareLocal は前の呼び方のために受けるだけ (今は既定)
 $ErrorActionPreference = 'Stop'
 # 相対のパスは呼んだ所から見る (下でリポジトリの直下に移る前に解く)
@@ -68,21 +70,72 @@ $guard = $null
 if (-not $NoGuard) {
 	$guard = Start-Process pwsh -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile', '-File',
 		(Resolve-Path 'exp\stage3\hostsample.ps1').Path, '-Out', (Join-Path $log 'host.tsv'), '-StopFile', (Join-Path $log 'STOP'))
-	# 見張りが STOP を作ったら (システム終了を頼んでも止まらなかった) ydkd-xnu を止める
-	$null = Start-Job -ArgumentList (Join-Path $log 'STOP') -ScriptBlock {
-		param($sf)
-		while ($true) {
-			Start-Sleep 5
-			if (Test-Path $sf) { Get-Process ydkd-xnu -ErrorAction SilentlyContinue | Stop-Process -Force; break }
-			if (-not (Get-Process ydkmac-cli -ErrorAction SilentlyContinue)) { break }
+}
+$stop = Join-Path $log 'STOP'
+if ($Launcher) {
+	# 前の形: ydkmac-cli が起こして見る。見張りが STOP を作ったら (システム終了を頼んでも止まらなかった) ydkd-xnu を止める
+	if ($guard) {
+		$null = Start-Job -ArgumentList $stop -ScriptBlock {
+			param($sf)
+			while ($true) {
+				Start-Sleep 5
+				if (Test-Path $sf) { Get-Process ydkd-xnu -ErrorAction SilentlyContinue | Stop-Process -Force; break }
+				if (-not (Get-Process ydkmac-cli -ErrorAction SilentlyContinue)) { break }
+			}
 		}
 	}
+	Write-Host "macOS を起こす (ydkmac-cli)。記録: $log"
+	Write-Host '止める: macOS のシステム終了、または窓を閉じて「はい」'
+	& $cli start @a
+	$code = $LASTEXITCODE
+	Get-Job | Stop-Job -PassThru | Remove-Job -Force
+} else {
+	# 既定 (12-08、利用者「普通に動かしてください。ランチャーではなく」): ydkmac-cli には prepare で、起こす前に要るファイル (記録の efi の
+	# root_hash と manifest など) を作らせ、環境変数と ydkd-xnu の行を出させるだけで、起こす、待つ、止めるはこの台本が自分で行う (止めるのは自分で起こしたプロセスだけ。ランチャーは名前で ydkproc.exe を
+	# 止めて、利用者のもう 1 つの yadokari のプロセスまで止めていた)。記録はランチャーと同じ console-N.log、play-N.log と launcher.txt (台本が終了コードの行を読む)
+	# 誤りは記録のフォルダに残す (スクリプトは別の窓でこの台本を起こすので、画面の文は消える)
+	trap { "$_
+$($_.ScriptStackTrace)" | Out-File (Join-Path $log 'start-macos-error.txt'); break }
+	New-Item -ItemType Directory -Force (Join-Path $log 'efi') | Out-Null
+	$inFile = Join-Path $log 'input.txt'
+	if (-not (Test-Path $inFile)) { New-Item -ItemType File $inFile | Out-Null }
+	$n = 0
+	$quick = 0
+	while ($true) {
+		$n++
+		# ydkmac-cli はパイプには UTF-8 で書く。新しい窓の pwsh は既定でコンソールのコードページで読むので、日本語の行が化ける (12-08)。
+		# 読み方も日本語の見出しに頼らない: 字下げした「名前=値」は環境変数、ydkd-xnu.exe で始まる行が起こす行、作業のフォルダはその場所
+		$oe = [Console]::OutputEncoding
+		[Console]::OutputEncoding = [Text.Encoding]::UTF8
+		try { $o = @(& $cli prepare @a 2>&1) } finally { [Console]::OutputEncoding = $oe }
+		if ($LASTEXITCODE) { throw "ydkmac-cli prepare が失敗: $($o -join ' ')" }
+		$work = $null; $exe = $null; $argLine = $null
+		foreach ($l in $o) {
+			$s = "$l"
+			if (-not $exe -and $s -match '^\s+([A-Z][A-Z0-9_]*)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2]; continue }
+			if ($s -match '^(\S+\\ydkd-xnu\.exe) (.*)$') { $exe = $Matches[1]; $argLine = $Matches[2]; $work = Split-Path -Parent $exe }
+		}
+		if (-not $exe -or -not $work) { throw "ydkmac-cli --print-args の出力が読めない: $($o -join ' / ')" }
+		$o | Where-Object { "$_" -notmatch '^\s+YDK_|^環境変数|ydkd-xnu\.exe ' } | Add-Content (Join-Path $log 'launcher.txt')
+		$con = Join-Path $log "console-$n.log"
+		$ply = Join-Path $log "play-$n.log"
+		Write-Host "macOS を起こす ($n 回目、ydkd-xnu.exe を直に)。記録: $log"
+		Write-Host '止める: macOS のシステム終了'
+		$t0 = Get-Date
+		$p = Start-Process -FilePath $exe -ArgumentList $argLine -WorkingDirectory $work -NoNewWindow -PassThru `
+			-RedirectStandardOutput $con -RedirectStandardError $ply
+		$h = $p.Handle # 終了コードを読めるように開いておく
+		while (-not $p.WaitForExit(2000)) {
+			if (Test-Path $stop) { Write-Host '見張りが STOP を作った: ydkd-xnu を止める'; $p.Kill(); $p.WaitForExit(); break }
+		}
+		$code = $p.ExitCode
+		Add-Content (Join-Path $log 'launcher.txt') "ydkd-xnu が終わった: 終了コード $code ($n 回目、ydkd-xnu.exe を直に起こした)"
+		if ($code -ne 12 -or $NoRestart -or (Test-Path $stop)) { break }
+		$quick = if (((Get-Date) - $t0).TotalSeconds -lt 30) { $quick + 1 } else { 0 }
+		if ($quick -ge 3 -or $n -ge 10) { Write-Host "再起動がすぐ終わるのが続くので止める ($n 回)"; break }
+		Write-Host 'macOS が再起動した。起こし直す'
+	}
 }
-Write-Host "macOS を起こす (ydkmac-cli)。記録: $log"
-Write-Host '止める: macOS のシステム終了、または窓を閉じて「はい」'
-& $cli start @a
-$code = $LASTEXITCODE
-Get-Job | Stop-Job -PassThru | Remove-Job -Force
 if ($guard -and -not $guard.HasExited) { $guard | Stop-Process -Force -ErrorAction SilentlyContinue }
 $why = switch ($code) { 11 { 'macOS が電源を切った' } 6 { 'XNU の panic' } default { '' } }
 Write-Host "終わった (終了コード $code$(if ($why) { "。$why" }))。記録: $log"

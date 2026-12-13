@@ -34,6 +34,8 @@ void hostinput_ext_wheel(int dy, int dx);
 void hostinput_ext_key(uint32_t usage, int down);
 /* Reims の窓が入力を捕まえない形 (YDK_GPU_WINDOW_CAPTURE=0): このプロセスの窓が前の時、Win キーを Windows に渡さず ⌘ として送る */
 void hostinput_win_hook_start(void);
+/* Win32 IME 日本語入力ブリッジ (YDK_WIN_IME=1、既定有効): 半角/全角・変換・Alt+` で Win32 IME 入力バーを開き確定文字列を macOS へ送る */
+void hostinput_ime_start(void);
 /* 終わりに: 入力がカーネルに届くまでの度数 (main.c の host_exit) */
 void hostinput_report(void);
 

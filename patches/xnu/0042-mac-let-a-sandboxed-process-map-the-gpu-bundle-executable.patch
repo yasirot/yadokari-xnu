@@ -1,0 +1,111 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0042] mac: let a sandboxed process map the GPU bundle executable in a user-mode XNU
+
+A user-mode XNU on Windows (YDK_XNU_USER) drives the guest's GPU with
+reims-vgpu: Metal.framework loads the Metal driver bundle
+/Library/GPUBundles/reims-graphics.bundle into each process that makes a
+Metal device. Since the real Sandbox.kext became the default (boot-arg
+ydk_realsbx=1, 2026-12-05), WebKit's GPU process cannot load it: its
+sandbox profile allows reading /Library/GPUBundles but not mapping a file
+there executable (file-map-executable), so Metal finds no device, ANGLE's
+Metal display does not initialize, and Safari's WebGL fails at
+eglInitialize. In every boot since then the GPU process never opened the
+device; with the stand-in sandbox it did, and WebGL drew.
+
+On a real Mac, reims-vgpu's RgfxGate kext hooks the mac_file_check_mmap
+dispatcher to admit its bundle executable (guest/rgfxgate in
+reims-vgpu). yadokari does not use RgfxGate. This cannot live in the arch
+layer: MAC_CHECK lets any policy's refusal win (mac_error_select), so an
+arch-layer policy cannot overturn Sandbox's answer. The only place that
+can drop one policy's answer for one file is the dispatcher in
+security/mac_file.c.
+
+Keep the Sandbox policy's answer apart from the others'. When only
+Sandbox refused, the mapping asks for execute, and the arch layer says
+the file is the GPU bundle executable (ydk_mmap_sandbox_exempt in
+src/xnu-arch/macf_ydk.c: the exact path and a code signature the kernel
+accepted), allow it and clamp the max protections to the requested ones.
+Every other policy's answer (AMFI's library validation among them)
+stands. Boot-arg ydk_gpusbx=0 turns this off.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-13.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/security/mac_file.c
++++ b/security/mac_file.c
+@@ -170,6 +170,16 @@
+  * (defined in <mach/vm_prot.h>). mac_policy.h does not include any header
+  * files, so cannot use the typedef itself.
+  */
++#if defined(YDK_XNU_USER)
++#include <mach/vm_prot.h>
++/*
++ * The arch layer (src/xnu-arch/macf_ydk.c) answers whether an executable
++ * mapping that only the Sandbox policy refused is the guest's GPU bundle
++ * executable, which a sandboxed process (WebKit's GPU process) must map.
++ */
++extern int ydk_mmap_sandbox_exempt(struct fileglob *fg, uint64_t offset, int sbx_error);
++#endif
++
+ int
+ mac_file_check_mmap(struct ucred *cred, struct fileglob *fg, int prot,
+     int flags, uint64_t offset, int *maxprot)
+@@ -178,7 +188,37 @@
+ 	int maxp;
+ 
+ 	maxp = *maxprot;
++#if defined(YDK_XNU_USER)
++	/*
++	 * MAC_CHECK with the Sandbox policy's answer kept apart from the others'.
++	 * Where only Sandbox refused an executable mapping and the arch layer
++	 * says the file is the GPU bundle executable, the mapping is allowed, and
++	 * its max protections are clamped to the requested ones. Every other
++	 * policy's answer (AMFI's library validation among them) stands.
++	 */
++	int ydk_sbx = 0, ydk_others = 0;
++	error = 0;
++	MAC_POLICY_ITERATE({
++		if (mpc->mpc_ops->mpo_file_check_mmap != NULL) {
++			MAC_CHECK_CALL(file_check_mmap, mpc);
++			int __step_err = mpc->mpc_ops->mpo_file_check_mmap(cred, fg, NULL, prot, flags, offset, &maxp);
++			MAC_CHECK_RSLT(file_check_mmap, mpc);
++			error = mac_error_select(__step_err, error);
++			if (strcmp(mpc->mpc_name, "Sandbox") == 0) {
++				ydk_sbx = mac_error_select(__step_err, ydk_sbx);
++			} else {
++				ydk_others = mac_error_select(__step_err, ydk_others);
++			}
++		}
++	});
++	if (error != 0 && ydk_sbx != 0 && ydk_others == 0 && (prot & VM_PROT_EXECUTE) != 0 &&
++	    ydk_mmap_sandbox_exempt(fg, offset, ydk_sbx)) {
++		error = 0;
++		maxp &= prot;
++	}
++#else
+ 	MAC_CHECK(file_check_mmap, cred, fg, NULL, prot, flags, offset, &maxp);
++#endif
+ 	if ((maxp | *maxprot) != *maxprot) {
+ 		panic("file_check_mmap increased max protections");
+ 	}

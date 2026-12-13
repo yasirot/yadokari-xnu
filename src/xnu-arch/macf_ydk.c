@@ -281,6 +281,76 @@ ydk_file_check_mmap(kauth_cred_t cred, struct fileglob *fg, struct label *label,
 	return 0;
 }
 
+/*
+ * GPU の bundle (Reims の Metal のドライバー) の実行の形の写しを、本物の Sandbox だけが断った時に通すか (パッチ 0042 が
+ * security/mac_file.c の mac_file_check_mmap から呼ぶ。Sandbox だけが断り、ほかの方針は許し、PROT_EXEC の時だけ)。
+ *
+ * WebKit の GPU プロセスの Sandbox の決まりは /Library/GPUBundles を読むのは許すが、実行の形で写すのは許さない。本物の Mac
+ * の Reims では RgfxGate (Graft の上の kext) が mac_file_check_mmap を差し替えて通す (ref/reims-vgpu の
+ * guest/rgfxgate/src/RgfxGateHooks.cpp の wrapMmap)。yadokari は RgfxGate を使わないので、本物の Sandbox のモード (12-05 から
+ * 既定) では GPU プロセスが bundle を読み込めず、Metal の装置が 0 個になり、Safari の WebGL (ANGLE の Metal) の
+ * eglInitialize が失敗していた (12-05 の 04:42 から 12-13 まで、GPU プロセスが Reims の装置を開いた起動は 0 回)。
+ *
+ * 見分けは実行ファイルのパスの完全一致と、検められたコード署名 (cs blob) があること。Reims の cdhash は使えない (bundle は
+ * こちらの鍵で署名し直している。AMFITrustedKeys)。AMFI の library validation は別の方針の答えとしてそのまま効く。
+ * 起動の引数 ydk_gpusbx=0 で通さない (前の形)
+ */
+int ydk_mmap_sandbox_exempt(struct fileglob *fg, uint64_t offset, int sbx_error);
+int
+ydk_mmap_sandbox_exempt(struct fileglob *fg, uint64_t offset, int sbx_error)
+{
+	static const char *const paths[] = {
+		"/Library/GPUBundles/reims-graphics.bundle/Contents/MacOS/reims-graphics",
+		"/System/Volumes/Data/Library/GPUBundles/reims-graphics.bundle/Contents/MacOS/reims-graphics",
+	};
+	static int on = -1;
+	if (on < 0) {
+		int x = 1;
+		(void)PE_parse_boot_argn("ydk_gpusbx", &x, sizeof(x));
+		on = x != 0 ? 1 : 0;
+	}
+	if (!on || fg == NULL || FILEGLOB_DTYPE(fg) != DTYPE_VNODE) {
+		return 0;
+	}
+	struct vnode *vp = (struct vnode *)fg_get_data(fg);
+	if (vp == NULL || vnode_vtype(vp) != VREG) {
+		return 0;
+	}
+	char path[160];
+	int len = (int)sizeof(path);
+	if (vn_getpath(vp, path, &len) != 0) {
+		return 0;
+	}
+	int match = 0;
+	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		if (strcmp(path, paths[i]) == 0) {
+			match = 1;
+		}
+	}
+	if (!match) {
+		return 0;
+	}
+	size_t cdlen = 0;
+	const uint8_t *cd = csfg_get_cdhash(fg, offset, &cdlen);
+	static volatile SInt32 nlog;
+	char name[32] = "";
+	if (OSIncrementAtomic(&nlog) < 16) {
+		proc_selfname(name, sizeof(name));
+	}
+	if (cd == NULL || cdlen == 0) {
+		if (name[0]) {
+			kprintf("ydk_sbx: GPU の bundle の実行の写しを通さない (署名が無い。Sandbox の誤り %d): %d %s\n", sbx_error,
+			    proc_selfpid(), name);
+		}
+		return 0;
+	}
+	if (name[0]) {
+		kprintf("ydk_sbx: GPU の bundle の実行の写しを通した (Sandbox だけが断った。誤り %d): %d %s\n", sbx_error,
+		    proc_selfpid(), name);
+	}
+	return 1;
+}
+
 static struct mac_policy_ops ydk_macf_ops = {
 	.mpo_vnode_check_signature = ydk_vnode_check_signature,
 	.mpo_priv_grant = ydk_priv_grant,

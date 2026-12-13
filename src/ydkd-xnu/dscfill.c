@@ -53,8 +53,15 @@ struct queue {
 static struct queue qd, qp; /* 要る時 (と確かめ) / 先に埋める */
 static struct req *rest;    /* 確かめの段 B に回す分 */
 static size_t nrest;
-static struct req cur;
-static int cur_valid;
+/*
+ * 渡して読み終わりを待っている頼み (12-11: band ではゲストの読むスレッドを複数にするので、頼みを同時に複数渡す。前は 1 つだけ)。
+ * 枠ごとにページを書き換えて比べる場所を持つ
+ */
+#define INFLIGHT 8
+static struct req infl[INFLIGHT];
+static int infl_used[INFLIGHT];
+static LARGE_INTEGER infl_take[INFLIGHT];
+static uint8_t infl_pg[INFLIGHT][4096] __attribute__((aligned(4096)));
 static volatile int32_t sid;
 static uint8_t g_uuid[16];
 static uint32_t grp[64];
@@ -327,6 +334,25 @@ void dscfill_want(int32_t s, uint32_t g)
 static void sim_prefill(void)
 {
 	const char *path = getenv("YDK_DSCFILL_ORDER");
+	if ((!path || !*path) && shadow_is_band(sid)) {
+		/* band: 前の起動で揃った粒 (shadow_finish が書いた印) を、起動の初めにゲストに読ませる */
+		for (int t = 0; t < 500 && !shadow_band_ready(sid); t++)
+			Sleep(20);
+		uint32_t *gs = NULL;
+		size_t n = shadow_band_order(sid, &gs), q = 0;
+		AcquireSRWLockExclusive(&lk);
+		for (size_t i = 0; i < n; i++)
+			if (shadow_want(sid, gs[i])) {
+				sim_enqueue(&qp, gs[i]);
+				q++;
+			}
+		sim_req_pre += q;
+		ReleaseSRWLockExclusive(&lk);
+		free(gs);
+		eprintf("ydkd-xnu: dscfill: band: 前の起動で揃った粒 %zu 個のうち %zu 個 (%.1f MB) を先に読ませる\n", n, q, (double)q * 64.0 / 1024.0);
+		kick();
+		return;
+	}
 	if (!path || !*path)
 		return;
 	FILE *f = fopen(path, "rb");
@@ -366,6 +392,13 @@ void dscfill_status(const char *label)
 		(unsigned long long)uproc_sim_pages(), (unsigned long long)uproc_sim_holes(),
 		(unsigned long long)shadow_sim_same_unfilled(), (unsigned long long)shadow_arch_stat(sid, 17),
 		(double)shadow_arch_stat(sid, 18) / 1e6);
+	if (shadow_is_band(sid)) {
+		extern void uproc_sim_why(uint64_t out[4]);
+		uint64_t w[4];
+		uproc_sim_why(w);
+		eprintf("ydkd-xnu: dscfill [band %s]: 4KB で置いたページの訳: 書き換えのある粒 %llu、表がまだ %llu、単位が無い %llu、ページが揃って"
+			"いない %llu\n", label, (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3]);
+	}
 	ReleaseSRWLockShared(&lk);
 }
 
@@ -490,13 +523,17 @@ static int64_t next(struct ydk_dscfill_req *out)
 	AcquireSRWLockExclusive(&lk);
 	int r = 0;
 	struct queue *q = qd.head < qd.n ? &qd : qp.head < qp.n ? &qp : NULL;
-	if (q && (mode == 2 || ph.running)) {
-		cur = q->a[q->head++];
-		cur_valid = 1;
-		out->slot = cur.fi;
-		out->len = cur.len;
-		out->off = cur.off;
-		QueryPerformanceCounter(&ph.t_take);
+	int slot = -1;
+	for (int i = 0; i < INFLIGHT && slot < 0; i++)
+		if (!infl_used[i])
+			slot = i;
+	if (q && slot >= 0 && (mode == 2 || ph.running)) {
+		infl[slot] = q->a[q->head++];
+		infl_used[slot] = 1;
+		out->slot = infl[slot].fi;
+		out->len = infl[slot].len;
+		out->off = infl[slot].off;
+		QueryPerformanceCounter(&infl_take[slot]);
 		r = 1;
 	}
 	ReleaseSRWLockExclusive(&lk);
@@ -505,18 +542,21 @@ static int64_t next(struct ydk_dscfill_req *out)
 
 static int64_t data(uint32_t fi, uint64_t off, const uint8_t *buf, uint64_t len)
 {
-	static uint8_t pg[4096] __attribute__((aligned(4096)));
 	/* 頼みと合うかを見て取り出す (錠は短く)。読みに掛かった時間もここで */
 	AcquireSRWLockExclusive(&lk);
-	if (!cur_valid || cur.fi != fi || cur.off != off) {
+	int slot = -1;
+	for (int i = 0; i < INFLIGHT && slot < 0; i++)
+		if (infl_used[i] && infl[i].fi == fi && infl[i].off == off)
+			slot = i;
+	if (slot < 0) {
 		ReleaseSRWLockExclusive(&lk);
 		return -1;
 	}
-	cur_valid = 0;
-	struct req c = cur;
-	double ms = ms_since(ph.t_take);
+	struct req c = infl[slot];
+	double ms = ms_since(infl_take[slot]);
 	ReleaseSRWLockExclusive(&lk);
-	/* page_patch に通して影と比べる (錠の外。読むスレッドは 1 本なので pg は 1 つでよい) */
+	/* page_patch に通して影と比べる (錠の外。枠ごとの場所を使い、終わってから枠を空ける) */
+	uint8_t *pg = infl_pg[slot];
 	uint64_t same = 0, diff = 0, patched = 0, prepatched = 0, miss = 0, outside = 0;
 	if (len) {
 		uint64_t fsize = hostfs_file_size(fi);
@@ -533,7 +573,10 @@ static int64_t data(uint32_t fi, uint64_t off, const uint8_t *buf, uint64_t len)
 				miss++;
 			uint32_t at = 0;
 			/* sparse: 比べる相手 (丸ごとの影) は無い。書き換え漏れ (-2) の無いページだけ影のファイルに書く */
-			int sm = sparse ? (pr == -2 ? 0 : shadow_fill_write(sid, c.foff + k, pg, n) == 0 ? 1 : -1) : shadow_cmp(sid, c.foff + k, pg, n, &at);
+			/* band: 読んだページは band に入り、arch 層が揃った印を付ける (書く所も比べる相手も無い) */
+			int sm = shadow_is_band(sid) ? 1
+				 : sparse ? (pr == -2 ? 0 : shadow_fill_write(sid, c.foff + k, pg, n) == 0 ? 1 : -1)
+					  : shadow_cmp(sid, c.foff + k, pg, n, &at);
 			if (sm < 0) {
 				outside++;
 			} else if (sm) {
@@ -551,6 +594,7 @@ static int64_t data(uint32_t fi, uint64_t off, const uint8_t *buf, uint64_t len)
 	if (mode == 2 && ok)
 		shadow_set_filled(sid, c.g); /* 埋まった: 次の ushadow_sync からビューに入る */
 	AcquireSRWLockExclusive(&lk);
+	infl_used[slot] = 0;
 	ph.blocks++;
 	ph.sum_ms += ms;
 	if (ms > ph.max_ms)

@@ -42,6 +42,13 @@ ydk_code_page_patch(uint32_t pn, uint64_t fileoff, uint64_t filesize, struct vno
 		return; /* hostFS のファイルは書き換えない (Windows のファイルに書き戻されうる。macf_ydk.c が実行の形の写しを断る) */
 	}
 	int32_t r = ydk_host->page_patch(YDK_PHYSMAP_BASE + ((uint64_t)pn << 12), fileoff, filesize);
+	if (r >= 0) {
+		extern volatile int ydk_band_active;
+		extern void ydk_band_rewritten(uint64_t pa);
+		if (ydk_band_active != 0) {
+			ydk_band_rewritten((uint64_t)pn << 12); /* band_ydk.c: このページは書き換え済み (実行してよい中身) */
+		}
+	}
 	if (r == -2 && vp) {
 		uint64_t key = filesize ^ (fileoff << 20);
 		for (unsigned i = 0; i < ydk_nmiss && i < YDK_MISS_LOG; i++) {

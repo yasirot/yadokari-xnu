@@ -958,12 +958,13 @@ enum { HC_WRITE, HC_TLS_SET, HC_HALT, HC_ADDR2SYM, HC_KMAP, HC_KUNMAP, HC_KPROTE
        HC_UPROC_CREATE, HC_UPROC_DESTROY, HC_UMAP, HC_UUNMAP, HC_UPROTECT, HC_URUN, HC_UPOLL, HC_UTAKE, HC_UTHREAD_EXIT, HC_CONS_GETC,
        HC_UTC_TIME, HC_USTOP, HC_HFILE_READ, HC_UFREE, HC_UBUSY, HC_DISK_IO, HC_PAGE_PATCH, HC_CPU_START, HC_CPU_WAKE,
        HC_CODE_INGEST, HC_NET_SEND, HC_NVRAM_IO, HC_DISK_UNMAP, HC_SHADOW_OPEN, HC_SHADOW_SAME, HC_USHADOW_SYNC, HC_SMC_IO,
-       HC_UGETREGS, HC_GPU_CFG, HC_SHARE_CALL, HC_CLIP_CALL, HC_UDBG_SITE, HC_BLOB_GET, HC_BLOB_PUT, HC_COUNT };
+       HC_UGETREGS, HC_GPU_CFG, HC_SHARE_CALL, HC_CLIP_CALL, HC_UDBG_SITE, HC_BLOB_GET, HC_BLOB_PUT, HC_SHADOW_BAND,
+       HC_DISK_IO_SUBMIT, HC_DISK_IO_POLL, HC_WIN_ANON, HC_COUNT };
 static const char *const hc_names[HC_COUNT] = {"write", "tls_set", "halt", "addr2sym", "kmap", "kunmap", "kprotect",
 	"idle_wait", "uproc_create", "uproc_destroy", "umap", "uunmap", "uprotect", "urun", "upoll", "utake", "uthread_exit",
 	"cons_getc", "utc_time", "ustop", "hfile_read", "ufree", "ubusy", "disk_io", "page_patch", "cpu_start", "cpu_wake",
 	"code_ingest", "net_send", "nvram_io", "disk_unmap", "shadow_open", "shadow_same", "ushadow_sync", "smc_io", "ugetregs", "gpu_cfg",
-	"share_call", "clip_call", "udbg_site", "blob_get", "blob_put"};
+	"share_call", "clip_call", "udbg_site", "blob_get", "blob_put", "shadow_band", "disk_io_submit", "disk_io_poll", "win_anon"};
 
 /* --nvram=ファイル: 再起動しても消えない NVRAM の像 (版 22) */
 static const char *nvram_path;
@@ -1331,8 +1332,9 @@ static void host_dispatch(void *p)
 	case HC_UFREE:
 	case HC_UBUSY:
 	case HC_UGETREGS:
+	case HC_WIN_ANON:
 		/* CPU のスレッドは CPU ごとの区間 (uproc.c の rd_sync)、ほかは共有の錠。upoll は全部の ydkproc を見るので 0 */
-		how = uproc_read_enter(cpu, h->op == HC_UPOLL ? 0 : (int32_t)h->a);
+		how = uproc_read_enter(cpu, h->op == HC_UPOLL ? 0 : (int32_t)(uint32_t)h->a);
 		locked = 1;
 		break;
 	}
@@ -1641,6 +1643,18 @@ static void host_dispatch_body(struct host_call *h)
 	case HC_BLOB_PUT:
 		h->ret = hostfs_blob_put((const char *)(uintptr_t)h->a, (const void *)(uintptr_t)h->b, h->c);
 		break;
+	case HC_SHADOW_BAND:
+		h->ret = shadow_band((int32_t)(uint32_t)h->a, h->b, h->c, (uint32_t)(h->a >> 32), h->d);
+		break;
+	case HC_DISK_IO_SUBMIT:
+		h->ret = (int64_t)hostdisk_io_submit((const struct ydk_disk_req *)(uintptr_t)h->a);
+		break;
+	case HC_DISK_IO_POLL:
+		h->ret = (int64_t)hostdisk_io_poll((uint32_t *)(uintptr_t)h->a, (int32_t *)(uintptr_t)h->b);
+		break;
+	case HC_WIN_ANON:
+		h->ret = (int64_t)uproc_win_anon((uint32_t)(h->a >> 32), (int32_t)(uint32_t)h->a, h->b, h->c, h->d);
+		break;
 	case HC_CLIP_CALL:
 		h->ret = hostclip_call((uint32_t)h->a, (char *)(uintptr_t)h->b, h->c, (uint64_t *)(uintptr_t)h->d);
 		break;
@@ -1880,6 +1894,12 @@ static int32_t YDK_SYSV host_shadow_same(int32_t sid, uint64_t addr, uint64_t pa
 	return (int32_t)host_call(HC_SHADOW_SAME, (uint64_t)(uint32_t)sid, addr, page, 0);
 }
 
+/* 版 36 (band) */
+static int32_t YDK_SYSV host_shadow_band(int32_t sid, uint64_t gpa, uint64_t valid, uint32_t ngran, uint64_t maps)
+{
+	return (int32_t)host_call5(HC_SHADOW_BAND, (uint64_t)(uint32_t)sid | ((uint64_t)ngran << 32), gpa, valid, maps, 0);
+}
+
 static int32_t YDK_SYSV host_ushadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va, uint64_t size, uint8_t *holes)
 {
 	return (int32_t)host_call5(HC_USHADOW_SYNC, (uint64_t)(uint32_t)upid | ((uint64_t)(uint32_t)sid << 32), slide, va, size,
@@ -1896,6 +1916,23 @@ static int32_t YDK_SYSV host_disk_unmap(uint32_t idx, uint64_t off, uint64_t len
 static int32_t YDK_SYSV host_disk_io(uint32_t idx, uint32_t write, uint64_t off, uint64_t buf, uint64_t len)
 {
 	return (int32_t)host_call5(HC_DISK_IO, idx, write, off, buf, len);
+}
+
+/* 非同期ディスク I/O (版 37。hostdisk.c) */
+static int32_t YDK_SYSV host_disk_io_submit(const struct ydk_disk_req *req)
+{
+	return (int32_t)host_call(HC_DISK_IO_SUBMIT, (uint64_t)(uintptr_t)req, 0, 0, 0);
+}
+
+static int32_t YDK_SYSV host_disk_io_poll(uint32_t *tag, int32_t *ret)
+{
+	return (int32_t)host_call(HC_DISK_IO_POLL, (uint64_t)(uintptr_t)tag, (uint64_t)(uintptr_t)ret, 0, 0);
+}
+
+/* 無名メモリの Windows ネイティブ委譲 (版 38。uproc.c) */
+static int32_t YDK_SYSV host_win_anon(uint32_t op, int32_t upid, uint64_t va, uint64_t size, uint64_t arg)
+{
+	return (int32_t)host_call(HC_WIN_ANON, (uint64_t)(uint32_t)upid | ((uint64_t)op << 32), va, size, arg);
 }
 
 static int32_t YDK_SYSV host_hfile_read(uint32_t idx, uint64_t off, void *buf, uint64_t len)
@@ -2007,6 +2044,184 @@ static unsigned prof_count[PROF_MAX], prof_total;
 static volatile LONG prof_on;
 static char prof_opname[HC_COUNT][24];
 
+/*
+ * YDK_PROFILE=mark (12-08、todo の coldlaunch): 区切りの印 (perf_mark) ごとに、前の印からの見本だけを多い順に出して消す。見本は
+ * 番地のまま輪に溜め (止めている間は記号を引かない)、出す時に引く。呼んだ所も 1 段: 取り決めの中なら取り決めを呼んだ XNU の関数
+ * (入った時の枠の上で、call の直後の番地を探す。panic_dump_cpus と同じ)、XNU の中なら [rbp+8] (枠を作らない関数では 2 段上)
+ */
+#define PROF_CHAIN 12
+struct prof_ev {
+	uint64_t ip, caller;
+	uint64_t chain[PROF_CHAIN]; /* 呼んだ所の鎖 (XNU と kext の番地だけ。0 で終わり) */
+	int16_t op;
+	uint16_t cpu;
+};
+#define PROF_RING (1u << 20)
+static struct prof_ev *prof_ring;
+static volatile LONG prof_w;
+static LONG prof_r;
+static int prof_mark_mode;
+
+/* 見本の番地を「関数」か「kext:名前」にする (出す時だけ。kext は見出しを探すので重い。同じ番地は覚える) */
+static const char *prof_group(uint64_t ip, char *buf, size_t n)
+{
+	uint64_t off = 0;
+	const char *fn = kload_addr2sym(&img, (const void *)ip, &off);
+	if (fn)
+		return fn;
+	if (!in_kext_code((const uint8_t *)ip))
+		return "?";
+	/* kext の名前は 4KB のページごとに覚える (describe_ip は見出しを探してページを戻るので重い) */
+	static struct {
+		uint64_t page;
+		char name[64];
+	} kc[4096];
+	uint64_t pg = ip >> 12;
+	unsigned h = (unsigned)(pg * 2654435761u) & 4095;
+	if (kc[h].page != pg) {
+		char d[200];
+		describe_ip((const uint8_t *)ip, d, sizeof d);
+		char *at = strchr(d, '@');
+		if (at)
+			*at = 0;
+		kc[h].page = pg;
+		snprintf(kc[h].name, sizeof kc[h].name, "%s", d);
+	}
+	snprintf(buf, n, "%s", kc[h].name);
+	return buf;
+}
+
+static void prof_mark_dump(const char *label)
+{
+	if (!prof_mark_mode || !prof_ring)
+		return;
+	LONG w = prof_w;
+	if ((uint32_t)(w - prof_r) > PROF_RING)
+		prof_r = w - PROF_RING;
+	/* 名前の表 (区間ごとに作り直す) */
+	enum { NMAX = 4096, PMAX = 8192 };
+	static char names[NMAX][96];
+	static unsigned ncount[NMAX];
+	static int pa[PMAX], pb[PMAX];
+	static unsigned pcount[PMAX];
+	static int *sidx; /* 見本ごとの頭の名前の番号 (鎖を出すため。-1 は数えない) */
+	if (!sidx)
+		sidx = malloc(sizeof *sidx * PROF_RING);
+	if (!sidx)
+		return;
+	int nn = 0, np = 0;
+	unsigned total = 0, idle = 0;
+	LONG r0 = prof_r;
+	for (LONG i = prof_r; i != w; i++) {
+		const struct prof_ev *e = &prof_ring[(uint32_t)i & (PROF_RING - 1)];
+		sidx[(uint32_t)i & (PROF_RING - 1)] = -1;
+		total++;
+		if (e->op == HC_IDLE_WAIT || e->op == HC_HALT) {
+			idle++;
+			continue;
+		}
+		char b1[96], b2[96];
+		const char *a = e->op >= 0 && e->op < HC_COUNT ? prof_opname[e->op] : prof_group(e->ip, b1, sizeof b1);
+		const char *c = e->caller ? prof_group(e->caller, b2, sizeof b2) : "-";
+		int ia = -1, ic = -1;
+		for (int k = 0; k < nn && (ia < 0 || ic < 0); k++) {
+			if (ia < 0 && !strcmp(names[k], a))
+				ia = k;
+			if (ic < 0 && !strcmp(names[k], c))
+				ic = k;
+		}
+		if (ia < 0 && nn < NMAX) {
+			snprintf(names[nn], sizeof names[nn], "%s", a);
+			ncount[nn] = 0;
+			ia = nn++;
+		}
+		if (ic < 0 && nn < NMAX) {
+			snprintf(names[nn], sizeof names[nn], "%s", c);
+			ncount[nn] = 0;
+			ic = nn++;
+		}
+		if (ia < 0 || ic < 0)
+			continue;
+		sidx[(uint32_t)i & (PROF_RING - 1)] = ia;
+		ncount[ia]++;
+		int k;
+		for (k = 0; k < np && !(pa[k] == ia && pb[k] == ic); k++)
+			;
+		if (k == np && np < PMAX) {
+			pa[np] = ia;
+			pb[np] = ic;
+			pcount[np++] = 0;
+		}
+		if (k < np)
+			pcount[k]++;
+	}
+	prof_r = w;
+	unsigned busy = total - idle;
+	eprintf("ydkd-xnu: prof-mark %s: 見本 %u (CPU %u 個、止まって待つ %u、働く %u)\n", label, total, ncpus, idle, busy);
+	if (!busy)
+		return;
+	int toplist[8], ntop = 0;
+	for (int t = 0; t < 40; t++) {
+		int best = -1;
+		for (int k = 0; k < nn; k++)
+			if (ncount[k] && (best < 0 || ncount[k] > ncount[best]))
+				best = k;
+		if (best < 0)
+			break;
+		eprintf("ydkd-xnu: prof-mark %s:   %5.1f%% %6u %s\n", label, 100.0 * ncount[best] / busy, ncount[best], names[best]);
+		if (ntop < 8)
+			toplist[ntop++] = best;
+		ncount[best] = 0;
+	}
+	/* 多い頭 8 つの、呼んだ所の鎖 (4 段) の多い順 */
+	enum { CMAX = 2048 };
+	static char chains[CMAX][1100];
+	static unsigned ccount[CMAX];
+	for (int t = 0; t < ntop; t++) {
+		int nc = 0;
+		for (LONG i = r0; i != w; i++) {
+			uint32_t s = (uint32_t)i & (PROF_RING - 1);
+			if (sidx[s] != toplist[t])
+				continue;
+			const struct prof_ev *e = &prof_ring[s];
+			char key[1100] = "", b[96];
+			size_t kl = 0;
+			for (int j = 0; j < PROF_CHAIN && e->chain[j] && kl < sizeof key - 100; j++)
+				kl += (size_t)snprintf(key + kl, sizeof key - kl, "%s%s", j ? " < " : "", prof_group(e->chain[j], b, sizeof b));
+			int k;
+			for (k = 0; k < nc && strcmp(chains[k], key); k++)
+				;
+			if (k == nc && nc < CMAX) {
+				snprintf(chains[nc], sizeof chains[nc], "%s", key);
+				ccount[nc++] = 0;
+			}
+			if (k < nc)
+				ccount[k]++;
+		}
+		for (int q = 0; q < 6; q++) {
+			int best = -1;
+			for (int k = 0; k < nc; k++)
+				if (ccount[k] && (best < 0 || ccount[k] > ccount[best]))
+					best = k;
+			if (best < 0)
+				break;
+			eprintf("ydkd-xnu: prof-chain %s: %s %6u < %s\n", label, names[toplist[t]], ccount[best], chains[best]);
+			ccount[best] = 0;
+		}
+	}
+	for (int t = 0; t < 40; t++) {
+		int best = -1;
+		for (int k = 0; k < np; k++)
+			if (pcount[k] && (best < 0 || pcount[k] > pcount[best]))
+				best = k;
+		if (best < 0)
+			break;
+		eprintf("ydkd-xnu: prof-mark %s:   %5.1f%% %6u %s <- %s\n", label, 100.0 * pcount[best] / busy, pcount[best], names[pa[best]],
+			names[pb[best]]);
+		pcount[best] = 0;
+	}
+}
+
 /* CPU ごとに 1 ms ごと (高分解能のタイマー) に止めて rip を見る。ホストの中は「host:取り決めの名前」 */
 static DWORD WINAPI prof_thread(void *arg)
 {
@@ -2026,9 +2241,50 @@ static DWORD WINAPI prof_thread(void *arg)
 			HANDLE th = hcpu[cpu].thread;
 			if (!th || SuspendThread(th) == (DWORD)-1)
 				continue;
-			CONTEXT c = {.ContextFlags = CONTEXT_CONTROL};
+			CONTEXT c = {.ContextFlags = prof_mark_mode ? CONTEXT_CONTROL | CONTEXT_INTEGER : CONTEXT_CONTROL};
 			BOOL ok = GetThreadContext(th, &c);
 			int op = hcpu[cpu].cur_op;
+			if (ok && prof_mark_mode) {
+				/* 止めている間に呼んだ所を 1 段だけ拾う (戻した後はスタックが変わる) */
+				uint64_t caller = 0;
+				if (op >= 0) {
+					if (op != HC_IDLE_WAIT && op != HC_HALT) {
+						uint64_t gfp = hcpu[cpu].guest_fp;
+						if (readable((const void *)(uintptr_t)gfp, 8 * 34)) {
+							const uint64_t *q = (const uint64_t *)(uintptr_t)gfp;
+							for (int i = 2; i < 34 && !caller; i++)
+								if (in_xnu_code((const uint8_t *)(uintptr_t)q[i]) && looks_like_ret((const uint8_t *)(uintptr_t)q[i]))
+									caller = q[i];
+						}
+					}
+				} else if (readable((const void *)(uintptr_t)c.Rbp, 16)) {
+					caller = ((const uint64_t *)(uintptr_t)c.Rbp)[1];
+					if (!in_xnu_code((const uint8_t *)(uintptr_t)caller))
+						caller = 0;
+				}
+				/* 鎖: 取り決めの中は入った時の枠から、XNU の中は rbp から。ホストの枠 (取り決めの入口) は 3 つまで飛ばす */
+				uint64_t chain[PROF_CHAIN] = {0};
+				int nch = 0, unknown = 0;
+				const uint64_t *fp = (const uint64_t *)(uintptr_t)(op >= 0 ? hcpu[cpu].guest_fp : c.Rbp);
+				if (!(op == HC_IDLE_WAIT || op == HC_HALT))
+					for (int i = 0; i < 16 && nch < PROF_CHAIN && fp && readable(fp, 16); i++) {
+						if (in_xnu_code((const uint8_t *)(uintptr_t)fp[1]))
+							chain[nch++] = fp[1];
+						else if (++unknown > 3)
+							break;
+						if (fp[0] <= (uint64_t)(uintptr_t)fp)
+							break;
+						fp = (const uint64_t *)(uintptr_t)fp[0];
+					}
+				ResumeThread(th);
+				struct prof_ev *e = &prof_ring[((uint32_t)InterlockedIncrement(&prof_w) - 1) & (PROF_RING - 1)];
+				e->ip = c.Rip;
+				e->caller = caller;
+				memcpy(e->chain, chain, sizeof chain);
+				e->op = (int16_t)op;
+				e->cpu = (uint16_t)cpu;
+				continue;
+			}
 			ResumeThread(th);
 			if (!ok)
 				continue;
@@ -2166,6 +2422,7 @@ void perf_mark(const char *label)
 		up = (double)(b.QuadPart - a.QuadPart) / 1e7;
 	}
 	eprintf("ydkd-xnu: perf-mark %s: 起動から %.2f 秒\n", label, up);
+	prof_mark_dump(label); /* YDK_PROFILE=mark: 前の印からの rip の見本 */
 	if (ydk_perf) {
 		perf_snap((unsigned)up);
 		uproc_names_mark(label); /* 名前ごとの積み上げ (区間の重さをプロセスに分ける) */
@@ -2794,6 +3051,7 @@ int main(int argc, char **argv)
 		.shadow_enabled = shadow_enabled() ? 1u : 0u,
 		.shadow_open = host_shadow_open,
 		.shadow_same = host_shadow_same,
+	.shadow_band = host_shadow_band,
 		.ushadow_sync = host_ushadow_sync,
 		.ncpus = ncpus,
 		.cpu_start = host_cpu_start,
@@ -2812,9 +3070,15 @@ int main(int argc, char **argv)
 		.udbg_site = host_udbg_site,
 		.blob_get = host_blob_get,
 		.blob_put = host_blob_put,
+		.disk_mailbox = hostdisk_mailbox(),
+		.disk_io_submit = host_disk_io_submit,
+		.disk_io_poll = host_disk_io_poll,
+		.win_anon = host_win_anon,
 	};
 	hostinput_init(input_wake);
+	hostdisk_set_wake(input_wake);
 	hostclip_start();
+	hostinput_ime_start();
 	hostfb_info(&ops.fb_pa, &ops.fb_width, &ops.fb_height, &ops.fb_rowbytes);
 	ops.trap_debug = (uint32_t)uproc_trap_debug();
 	if (hostnet_start(input_wake)) {
@@ -2847,7 +3111,12 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	if (getenv("YDK_PROFILE")) {
-		veh_prof_enabled = 1;
+		/* YDK_PROFILE=mark: 区切りの印ごとに区間の分を出す (prof_mark_dump)。それ以外は終わりにまとめて (前の形) */
+		if (!strcmp(getenv("YDK_PROFILE"), "mark")) {
+			prof_ring = VirtualAlloc(NULL, sizeof *prof_ring * PROF_RING, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+			prof_mark_mode = prof_ring != NULL;
+		}
+		veh_prof_enabled = !prof_mark_mode;
 		prof_on = 1;
 		atexit(prof_dump);
 		CloseHandle(CreateThread(NULL, 0, prof_thread, NULL, 0, NULL));

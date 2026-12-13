@@ -23,6 +23,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hostfs.h"
+#include "hostdisk.h"
+#include "physmem.h"
+#include "../xnu-arch/include/ydk_xnu/window.h"
+#include "../launcher/apfs.h"
 #include "perf.h"
 #include "shadow.h"
 #include "elog.h"
@@ -88,11 +92,49 @@ static struct shadow {
 	/* YDK_DSCFILL=sim: desc の粒の番号ごとの「埋まった」「頼んだ」の印 (本体の mapping だけ。__DATA_CONST はいつも埋まった) */
 	volatile LONG *sim_filled, *sim_wanted;
 	HANDLE wfile; /* YDK_DSCFILL=sparse: 影のファイルに埋めた粒を書く口 */
+	int direct;   /* YDK_DSCDIRECT=1: 影のファイルを作らず、ディスクのイメージの section を直に map する (下の direct_prepare) */
+	/* 版 36 (YDK_DSCBAND=1): 影のファイルを作らず、arch 層が band に page-in させたページを置く (下の shadow_band) */
+	int band;
+	const volatile uint64_t *band_gpa;
+	const volatile uint16_t *band_valid;
+	uint32_t band_ngran;
+	uint8_t *band_patch; /* 粒ごと: 書き換えがある (書き換えの要るページが全部書き換え済みになるまでビューにしない) */
+	uint16_t *band_need; /* 粒ごと: 書き換えの要るページ */
+	/*
+	 * 書き換えのある粒の写し (12-11): band で揃ったら、その 64KB を RAM の section (ページファイル裏付け) に写して書き換えを当て、そこを
+	 * ビューにする。全体の約 2% (macOS で 1,708 粒、最大 107 MB) で、ディスクには書かない。粒ごとの写しの番号 + 1 (0 は書き換えなし)
+	 */
+	HANDLE band_pc_sec;
+	uint8_t *band_pc_view;
+	uint32_t *band_pc_slot;
+	volatile LONG *band_pc_ready;
+	SRWLOCK band_pc_lock;
+	/* 粒を初めて使った順 (ビューに置いたか 4KB で置いた時。次の起動でこの順に先に読ませる。BootCache の playlist と同じ考え) */
+	volatile LONG *band_used;
+	uint32_t *band_ord;
+	volatile LONG band_nord;
+	uint32_t grp[64];
+	int ngrp;
 } sh[MAX_SHADOWS];
 static int nsh;
 static SRWLOCK sh_lock = SRWLOCK_INIT;
 static char sh_dir[MAX_PATH * 2];
 static int sh_enabled;
+
+static int direct_on(void);
+static void direct_scan(void);
+static void band_order_save(struct shadow *s);
+static int band_pc_make(struct shadow *s, uint32_t g);
+static int band_pc_is(const struct shadow *s, uint32_t g);
+static int band_on(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_DSCBAND");
+		v = e && *e == '1';
+	}
+	return v;
+}
 
 int shadow_init(const char *dir)
 {
@@ -120,6 +162,8 @@ int shadow_init(const char *dir)
 	}
 	sh_enabled = 1;
 	eprintf("ydkd-xnu: 共有キャッシュのビューを使う (影の置き場所 %s。YDK_DSCVIEW=0 で使わない)\n", sh_dir);
+	/* 直の map (YDK_DSCDIRECT=1) と、写しの無いシミュレーターのキャッシュの影をイメージから埋める (image_fill) ために、いつも引く (十数 ms) */
+	direct_scan();
 	return 1;
 }
 
@@ -156,9 +200,30 @@ static int write_file(HANDLE h, uint64_t off, const void *buf, DWORD len)
  * 組のヘッダーから影にする mapping を決め、見出しを作る。0 か -1。影にするのは、書き込めない (maxProt に書き込みが無い)、
  * slide info の無い、64KB の境から始まる mapping
  */
+/*
+ * 12-11 (simshadow): iOS シミュレーターのキャッシュ (dyld_sim_shared_cache_*) は、ゲストの process が普通の私的な mmap で貼り、
+ * 書ける mapping も写しの中身のまま見える (カーネルがスライドを当てない。dyld_sim が自分で書く)。環境変数 YDK_SIMSHADOW_RW=1 の時、
+ * その書ける mapping (64KB の境から始まるもの) も読むだけで影に入れる。見出しの file の欄の SH_FILE_RAW の印で覚える
+ * (見出しの形は変えない。macOS のキャッシュの影は前のまま)
+ */
+#define SH_FILE_RAW 0x10000u
+#define SH_FILE_IDX(f) ((f) & 0xffffu)
+/* 1: 64KB の境から始まる書ける mapping (__DATA_CONST)、2: __DATA も (頭の端数を除いて) */
+static int sim_rw_on(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_SIMSHADOW_RW");
+		v = e && (*e == '1' || *e == '2') ? *e - '0' : 0;
+	}
+	return v;
+}
+
 static int plan(struct shadow *s, const uint32_t *grp, int ngrp)
 {
 	struct shadow_hdr *h = &s->hdr;
+	const char *w0 = ngrp > 0 ? hostfs_file_win(grp[0]) : "";
+	int sim_rw = sim_rw_on() && strstr(w0, "dyld_sim_shared_cache") != NULL;
 	memset(h, 0, sizeof *h);
 	memcpy(h->magic, SHADOW_MAGIC, 8);
 	h->version = SHADOW_VERSION;
@@ -190,17 +255,37 @@ static int plan(struct shadow *s, const uint32_t *grp, int ngrp)
 					return -1;
 				slide_size = ms[4];
 			}
-			if ((maxp & 2) || slide_size || (m[0] & (GRAN - 1)) || m[1] < GRAN)
+			int raw = 0;
+			if ((maxp & 2) || slide_size) {
+				/* シミュレーターのキャッシュの書ける mapping は、読むだけで入れる (上の sim_rw_on) */
+				if (!sim_rw)
+					continue;
+				raw = 1;
+			}
+			uint64_t addr = m[0], size = m[1], coff = m[2];
+			if (raw && sim_rw_on() >= 2 && (addr & (GRAN - 1))) {
+				/*
+				 * 12-11: 書ける mapping の 2 つ目 (__DATA) は 64KB の境から始まらない。最初の 64KB の境から後ろを入れる (頭の端数は
+				 * 影にしない)。101805 の数えで __DATA の読みの fault は 57 万回
+				 */
+				uint64_t skip = GRAN - (addr & (GRAN - 1));
+				if (size <= skip + GRAN)
+					continue;
+				addr += skip;
+				size -= skip;
+				coff += skip;
+			}
+			if ((addr & (GRAN - 1)) || size < GRAN)
 				continue;
 			if (h->nmaps == YDK_SHADOW_MAXMAPS)
 				break;
 			uint32_t i = h->nmaps++;
-			h->maps[i].addr = m[0];
-			h->maps[i].size = (m[1] + 0xfff) & ~0xfffull;
+			h->maps[i].addr = addr;
+			h->maps[i].size = (size + 0xfff) & ~0xfffull;
 			h->maps[i].foff = foff;
-			h->maps[i].cache_off = m[2];
-			h->maps[i].file = (uint32_t)g;
-			h->maps[i].prot = initp & 7;
+			h->maps[i].cache_off = coff;
+			h->maps[i].file = (uint32_t)g | (raw ? SH_FILE_RAW : 0);
+			h->maps[i].prot = raw ? YDK_PROT_READ : initp & 7;
 			foff = (foff + h->maps[i].size + GRAN - 1) & ~(GRAN - 1);
 			dg = (dg ^ m[0]) * 0x100000001b3ull;
 			dg = (dg ^ m[1]) * 0x100000001b3ull;
@@ -228,6 +313,7 @@ static void make_desc(struct shadow *s)
 		m->size = sz;
 		m->prot = s->hdr.maps[i].prot;
 		m->gbase = g;
+		m->flags = (s->hdr.maps[i].file & SH_FILE_RAW) ? YDK_SHADOW_MAP_RAW : 0;
 		g += (uint32_t)(sz >> YDK_SHADOW_GRAN_SHIFT);
 	}
 	/* 版 26: スライドを当てた __DATA_CONST (別のファイル) と見本 */
@@ -290,7 +376,7 @@ static int build(struct shadow *s, const uint32_t *grp, const char *path)
 		const struct shadow_hdr *h = &s->hdr;
 		for (uint64_t o = 0; r == 0 && o < h->maps[i].size; o += blk) {
 			DWORD len = (DWORD)(h->maps[i].size - o < blk ? h->maps[i].size - o : blk);
-			if (hostfs_read(grp[h->maps[i].file], h->maps[i].cache_off + o, buf, len) < 0 ||
+			if (hostfs_read(grp[SH_FILE_IDX(h->maps[i].file)], h->maps[i].cache_off + o, buf, len) < 0 ||
 			    write_file(f, h->maps[i].foff + o, buf, len) < 0)
 				r = -1;
 		}
@@ -417,38 +503,47 @@ int shadow_fill_write(int32_t sid, uint64_t foff, const void *p, uint64_t len)
 	return write_file(s->wfile, foff, p, (DWORD)len);
 }
 
+/* 疎な影の埋まった粒の印を <影>.filled に書く (影の中身を書き出してから) */
+static void filled_save(struct shadow *s)
+{
+	FlushFileBuffers(s->wfile);
+	char path[MAX_PATH * 2 + 64], fp[MAX_PATH * 2 + 80], tmp[MAX_PATH * 2 + 96];
+	path_of(s, path, sizeof path);
+	snprintf(fp, sizeof fp, "%s.filled", path);
+	snprintf(tmp, sizeof tmp, "%s.tmp", fp);
+	uint32_t ng = s->desc.ngran, nw = (ng + 31) / 32, n = 0;
+	struct filled_hdr fh = {.digest = s->hdr.digest, .total = s->hdr.total, .ngran = ng};
+	memcpy(fh.magic, FILLED_MAGIC, 8);
+	HANDLE h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+	int ok = h != INVALID_HANDLE_VALUE && write_file(h, 0, &fh, sizeof fh) == 0;
+	for (uint32_t k = 0; ok && k < nw; k++) {
+		uint32_t w = (uint32_t)s->sim_filled[k];
+		n += (uint32_t)__builtin_popcount(w);
+		ok = write_file(h, sizeof fh + (uint64_t)k * 4, &w, 4) == 0;
+	}
+	if (h != INVALID_HANDLE_VALUE)
+		CloseHandle(h);
+	if (!ok || !MoveFileExA(tmp, fp, MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileA(tmp);
+		eprintf("ydkd-xnu: 疎な影の印を書けない: %s\n", fp);
+		return;
+	}
+	eprintf("ydkd-xnu: 疎な影: 埋まった粒 %u (%.1f MB) / %u を残した\n", n, (double)n * 64.0 / 1024.0, ng);
+}
+
 /* 埋めた粒の印を残す (ydkd-xnu が終わる前。影の中身を書き出してから印を書く) */
 void shadow_finish(void)
 {
+	for (int i = 0; i < nsh; i++)
+		if (sh[i].state == 2 && sh[i].band)
+			band_order_save(&sh[i]);
 	if (!shadow_sparse_on())
 		return;
 	for (int i = 0; i < nsh; i++) {
 		struct shadow *s = &sh[i];
 		if (s->state != 2 || !s->wfile || !s->sim_filled)
 			continue;
-		FlushFileBuffers(s->wfile);
-		char path[MAX_PATH * 2 + 64], fp[MAX_PATH * 2 + 80], tmp[MAX_PATH * 2 + 96];
-		path_of(s, path, sizeof path);
-		snprintf(fp, sizeof fp, "%s.filled", path);
-		snprintf(tmp, sizeof tmp, "%s.tmp", fp);
-		uint32_t ng = s->desc.ngran, nw = (ng + 31) / 32, n = 0;
-		struct filled_hdr fh = {.digest = s->hdr.digest, .total = s->hdr.total, .ngran = ng};
-		memcpy(fh.magic, FILLED_MAGIC, 8);
-		HANDLE h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-		int ok = h != INVALID_HANDLE_VALUE && write_file(h, 0, &fh, sizeof fh) == 0;
-		for (uint32_t k = 0; ok && k < nw; k++) {
-			uint32_t w = (uint32_t)s->sim_filled[k];
-			n += (uint32_t)__builtin_popcount(w);
-			ok = write_file(h, sizeof fh + (uint64_t)k * 4, &w, 4) == 0;
-		}
-		if (h != INVALID_HANDLE_VALUE)
-			CloseHandle(h);
-		if (!ok || !MoveFileExA(tmp, fp, MOVEFILE_REPLACE_EXISTING)) {
-			DeleteFileA(tmp);
-			eprintf("ydkd-xnu: 疎な影の印を書けない: %s\n", fp);
-			continue;
-		}
-		eprintf("ydkd-xnu: 疎な影: 埋まった粒 %u (%.1f MB) / %u を残した\n", n, (double)n * 64.0 / 1024.0, ng);
+		filled_save(s);
 	}
 }
 static int open_view(struct shadow *s, const char *path)
@@ -738,6 +833,541 @@ static void dc_prepare(struct shadow *s, const uint32_t *grp, int ngrp)
 		(unsigned long long)s->dc.slide, s->ndcheck);
 }
 
+/*
+ * 12-11 (YDK_DSCDIRECT=1、internal/design/shared-translation.md の 3.4): iOS シミュレーターのキャッシュは、ゲストのディスクのイメージ
+ * (--disk) の Data のボリュームに、圧縮なしで置いてある。影のファイルを作らず、イメージの section を直に map する。
+ * - 起動の時にイメージの中のキャッシュのファイルを APFS の読み手 (src/launcher/apfs.c) で引いておき (direct_scan)、組のファイルを
+ *   大きさと頭 (0x200) で探す。mapping ごとにまるごと入る extent のイメージの中の位置を見出しの foff にする。入る extent が無い
+ *   mapping は使わない
+ * - 使う前に、section のビューで頭をもう 1 度比べる (起動の後にゲストがキャッシュを作り直した時など)
+ * - 書き換え (hostfs_has_patch) のある粒は埋まっていない粒にして、どの process にもビューで見せない (XNU が書き換えたページを
+ *   4KB で map する。YDK_DSCFILL=sim / sparse の決まり)。埋めさせる頼み (shadow_want) は出さない
+ * - ゲストの書き込みは hostdisk.c が buffered で書くので、同じファイルの section のビューと食い違わない (Windows の cache manager)
+ */
+static int direct_on(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_DSCDIRECT");
+		v = e && *e == '1';
+	}
+	return v;
+}
+
+#define DIRECT_MAXF 16
+#define DIRECT_MAXX 8
+static uint64_t direct_oldfoff[YDK_SHADOW_MAXMAPS]; /* 影のファイルの中の位置 (YDK_DSCDIRECT_CHECK で前の影と比べるため) */
+
+/* 先読みの範囲 (direct_prepare か direct_scan が書き、裏のスレッドが読む) */
+typedef struct {
+	PVOID VirtualAddress;
+	SIZE_T NumberOfBytes;
+} mrange_t;
+#define DIRECT_PF_MAX 64
+static mrange_t direct_pf[DIRECT_PF_MAX];
+static uint32_t direct_pf_n;
+static int direct_pf_started;
+
+/* イメージの section (直の map のビューと先読みが共に使う。ydkd-xnu が終わるまで開いたまま) */
+static HANDLE dimg_file = INVALID_HANDLE_VALUE, dimg_sec;
+static const uint8_t *dimg_view;
+static uint64_t dimg_size;
+static char dimg_path[MAX_PATH * 2];
+
+static int direct_open_image(const char *img)
+{
+	if (dimg_view)
+		return strcmp(dimg_path, img) ? -1 : 0;
+	HANDLE f = CreateFileA(img, GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+			       FILE_ATTRIBUTE_NORMAL, NULL);
+	LARGE_INTEGER isz = {0};
+	HANDLE sec = f != INVALID_HANDLE_VALUE && GetFileSizeEx(f, &isz) ? CreateFileMappingA(f, NULL, PAGE_EXECUTE_READ, 0, 0, NULL) : NULL;
+	const uint8_t *view = sec ? MapViewOfFile(sec, FILE_MAP_READ, 0, 0, 0) : NULL;
+	if (!view) {
+		if (sec)
+			CloseHandle(sec);
+		if (f != INVALID_HANDLE_VALUE)
+			CloseHandle(f);
+		return -1;
+	}
+	dimg_file = f;
+	dimg_sec = sec;
+	dimg_size = (uint64_t)isz.QuadPart;
+	snprintf(dimg_path, sizeof dimg_path, "%s", img);
+	dimg_view = view;
+	return 0;
+}
+static DWORD WINAPI direct_pf_thread(void *arg);
+
+/*
+ * PrefetchVirtualMemory (Windows 8 から。ビルドの _WIN32_WINNT が低いので名前で引く)。I/O の優先度を下げてから頼む
+ * (ydkproc の初めての触りの読みを先に通す)
+ */
+static DWORD WINAPI direct_pf_thread(void *arg)
+{
+	(void)arg;
+	typedef BOOL(WINAPI * prefetch_fn)(HANDLE, ULONG_PTR, mrange_t *, ULONG);
+	prefetch_fn pf = (prefetch_fn)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory");
+	if (!pf)
+		return 0;
+	SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+	uint64_t total = 0;
+	for (uint32_t i = 0; i < direct_pf_n; i++)
+		total += direct_pf[i].NumberOfBytes;
+	ULONGLONG t0 = GetTickCount64();
+	BOOL ok = pf(GetCurrentProcess(), direct_pf_n, direct_pf, 0);
+	eprintf("ydkd-xnu: 共有キャッシュの直の map: %.0f MB を先読みした (%s、%llu ms)\n", (double)total / 1048576.0, ok ? "受けた" : "失敗",
+		(unsigned long long)(GetTickCount64() - t0));
+	SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+	return 0;
+}
+
+/*
+ * 起動の時 (ゲストがディスクを書き始める前) に、イメージの中のシミュレーターのキャッシュのファイルを引いておく。ゲストが動いている間は
+ * APFS の木が書き換わっていて、途中の状態を読んでしまう (12-11 の試しで omap の節が書きかけだった)。
+ * /Library/Developer/CoreSimulator/Caches/dyld/<macOS の版>/<ランタイム>/dyld_sim_shared_cache_*
+ */
+#define DSCAN_MAX 64
+static struct {
+	uint32_t disk;
+	uint64_t size;
+	int nex;
+	struct apfs_extent ex[DIRECT_MAXX];
+	uint8_t hd[0x200];
+} dscan[DSCAN_MAX];
+static int ndscan;
+static struct apfs dscan_a;
+static uint32_t dscan_disk;
+static char dscan_path[1024];
+
+static void dscan_file(const char *name, void *ctx)
+{
+	(void)ctx;
+	size_t l = strlen(name);
+	if (strncmp(name, "dyld_sim_shared_cache_", 22) || (l > 4 && !strcmp(name + l - 4, ".map")) || (l > 6 && !strcmp(name + l - 6, ".atlas")) ||
+	    ndscan == DSCAN_MAX)
+		return;
+	char p[1280];
+	snprintf(p, sizeof p, "%s/%s", dscan_path, name);
+	struct apfs_extent ex[DIRECT_MAXX];
+	int n = 0;
+	uint64_t sz = 0;
+	if (apfs_file_extents(&dscan_a, 0x40, p, ex, DIRECT_MAXX, &n, &sz) < 0)
+		return;
+	for (int x = 0; x < n; x++) {
+		if (ex[x].la != 0 || !ex[x].off)
+			continue;
+		LARGE_INTEGER o;
+		o.QuadPart = (LONGLONG)ex[x].off;
+		DWORD got = 0;
+		OVERLAPPED ov = {.Offset = o.LowPart, .OffsetHigh = (DWORD)o.HighPart};
+		if (!ReadFile(dscan_a.f, dscan[ndscan].hd, sizeof dscan[ndscan].hd, &got, &ov) || got != sizeof dscan[ndscan].hd)
+			return;
+		dscan[ndscan].disk = dscan_disk;
+		dscan[ndscan].size = sz;
+		dscan[ndscan].nex = n;
+		memcpy(dscan[ndscan].ex, ex, sizeof ex);
+		ndscan++;
+		return;
+	}
+}
+
+static char dscan_sub[32][256];
+static int ndscan_sub;
+static void dscan_dir(const char *name, void *ctx)
+{
+	(void)ctx;
+	if (ndscan_sub < 32 && name[0] != '.')
+		snprintf(dscan_sub[ndscan_sub++], sizeof dscan_sub[0], "%s", name);
+}
+
+static void direct_scan(void)
+{
+	ULONGLONG t0 = GetTickCount64();
+	const char *img;
+	for (uint32_t d = 0; (img = hostdisk_path(d)) != NULL; d++) {
+		wchar_t w[MAX_PATH * 2];
+		if (!MultiByteToWideChar(CP_ACP, 0, img, -1, w, MAX_PATH * 2) || apfs_open(&dscan_a, w) < 0)
+			continue;
+		dscan_disk = d;
+		const char *top = "/Library/Developer/CoreSimulator/Caches/dyld";
+		ndscan_sub = 0;
+		apfs_dir(&dscan_a, 0x40, top, dscan_dir, NULL);
+		char vers[32][256];
+		int nv = ndscan_sub;
+		memcpy(vers, dscan_sub, sizeof vers);
+		for (int v = 0; v < nv; v++) {
+			char p1[600];
+			snprintf(p1, sizeof p1, "%s/%s", top, vers[v]);
+			ndscan_sub = 0;
+			apfs_dir(&dscan_a, 0x40, p1, dscan_dir, NULL);
+			for (int r = 0; r < ndscan_sub; r++) {
+				snprintf(dscan_path, sizeof dscan_path, "%s/%s", p1, dscan_sub[r]);
+				apfs_dir(&dscan_a, 0x40, dscan_path, dscan_file, NULL);
+			}
+		}
+		apfs_close(&dscan_a);
+	}
+	eprintf("ydkd-xnu: 共有キャッシュの直の map: イメージの中のシミュレーターのキャッシュのファイル %d 個 (%llu ms)\n", ndscan,
+		(unsigned long long)(GetTickCount64() - t0));
+	/*
+	 * 前の起動でシミュレーターのキャッシュを直に map したなら (印 dscdirect.used)、今から裏で先読みする (同じ section のビューで。
+	 * macOS の起動の間に読み終える見込み)。使わなかった起動の後は読まない
+	 */
+	const char *pf = getenv("YDK_DSCDIRECT_PREFETCH");
+	char used = 0;
+	if (!direct_on() || ndscan == 0 || (pf && *pf == '0') || hostfs_blob_get("dscdirect.used", &used, 1) != 1 || used != '1')
+		return;
+	hostfs_blob_put("dscdirect.used", "0", 1); /* 印は 1 回で消す (この起動で使えば direct_prepare がまた付ける) */
+	if (direct_open_image(hostdisk_path(dscan[0].disk)) < 0)
+		return;
+	uint32_t n = 0;
+	for (int i = 0; i < ndscan; i++)
+		for (int x = 0; x < dscan[i].nex && n < DIRECT_PF_MAX; x++)
+			if (dscan[i].disk == dscan[0].disk && dscan[i].ex[x].off && dscan[i].ex[x].off + dscan[i].ex[x].len <= dimg_size) {
+				direct_pf[n].VirtualAddress = (void *)(dimg_view + dscan[i].ex[x].off);
+				direct_pf[n++].NumberOfBytes = (SIZE_T)dscan[i].ex[x].len;
+			}
+	direct_pf_n = n;
+	direct_pf_started = 1;
+	HANDLE th = CreateThread(NULL, 0, direct_pf_thread, NULL, 0, NULL);
+	if (th)
+		CloseHandle(th);
+}
+static int direct_prepare(struct shadow *s, const uint32_t *grp, int n)
+{
+	if (!shadow_sim_on()) {
+		eprintf("ydkd-xnu: 共有キャッシュの直の map: YDK_DSCFILL=sim か sparse の時だけ使う。影のファイルで動く\n");
+		return -1;
+	}
+	if (n <= 0 || n > DIRECT_MAXF)
+		return -1;
+	/* 組のファイルを、起動の時に引いたファイル (direct_scan) から大きさと頭 (0x200) で探す */
+	static struct apfs_extent ex[DIRECT_MAXF][DIRECT_MAXX];
+	int nex[DIRECT_MAXF];
+	const char *img = NULL;
+	for (int k = 0; k < n; k++) {
+		uint8_t hd[0x200];
+		int hit = -1;
+		if (hostfs_read(grp[k], 0, hd, sizeof hd) >= 0)
+			for (int i = 0; i < ndscan && hit < 0; i++)
+				if (dscan[i].size == hostfs_file_size(grp[k]) && !memcmp(dscan[i].hd, hd, sizeof hd) &&
+				    (!img || !strcmp(img, hostdisk_path(dscan[i].disk))))
+					hit = i;
+		if (hit < 0) {
+			eprintf("ydkd-xnu: 共有キャッシュの直の map: 組の %d 番目のファイルがイメージの中に見つからない。影のファイルで動く\n", k);
+			return -1;
+		}
+		img = hostdisk_path(dscan[hit].disk);
+		memcpy(ex[k], dscan[hit].ex, sizeof ex[k]);
+		nex[k] = dscan[hit].nex;
+	}
+	int ok = direct_open_image(img) == 0;
+	HANDLE f = dimg_file, sec = dimg_sec;
+	const uint8_t *view = dimg_view;
+	LARGE_INTEGER isz;
+	isz.QuadPart = (LONGLONG)dimg_size;
+	/* 頭をゲストのファイルの見出し (hostfs の写しか見出しのファイル) と比べる */
+	for (int k = 0; ok && k < n; k++) {
+		uint8_t hd[0x200];
+		ok = 0;
+		for (int x = 0; x < nex[k]; x++)
+			if (ex[k][x].la == 0 && ex[k][x].off && ex[k][x].off + sizeof hd <= (uint64_t)isz.QuadPart)
+				ok = hostfs_read(grp[k], 0, hd, sizeof hd) >= 0 && !memcmp(view + ex[k][x].off, hd, sizeof hd);
+		if (!ok)
+			eprintf("ydkd-xnu: 共有キャッシュの直の map: 組の %d 番目のファイルの頭がイメージの中身と合わない。影のファイルで動く\n", k);
+	}
+	uint32_t j = 0, dropped = 0;
+	for (uint32_t i = 0; ok && i < s->hdr.nmaps; i++) {
+		int k = (int)SH_FILE_IDX(s->hdr.maps[i].file);
+		uint64_t co = s->hdr.maps[i].cache_off, sz = s->hdr.maps[i].size, fo = 0;
+		for (int x = 0; k < n && x < nex[k] && !fo; x++)
+			if (ex[k][x].off && ex[k][x].la <= co && co + sz <= ex[k][x].la + ex[k][x].len &&
+			    ex[k][x].off + (co - ex[k][x].la) + sz <= (uint64_t)isz.QuadPart)
+				fo = ex[k][x].off + (co - ex[k][x].la);
+		if (!fo) {
+			dropped++;
+			continue;
+		}
+		direct_oldfoff[j] = s->hdr.maps[i].foff;
+		s->hdr.maps[j] = s->hdr.maps[i];
+		s->hdr.maps[j++].foff = fo;
+	}
+	if (!ok || !j)
+		return -1; /* イメージの section は開いたまま (起動の時の先読みと共に使う) */
+	s->hdr.nmaps = j;
+	s->hdr.total = (uint64_t)isz.QuadPart;
+	s->file = f;
+	s->section = sec;
+	s->view = view;
+	s->view_size = (uint64_t)isz.QuadPart;
+	s->direct = 1;
+	eprintf("ydkd-xnu: 共有キャッシュの直の map: %s の中の %d 個のファイル、mapping %u 個 (extent に入らず使わない %u 個)\n", img, n, j,
+		dropped);
+	/* 次の ydkd-xnu の起動で、起動の時から先読みする印 (direct_scan) */
+	hostfs_blob_put("dscdirect.used", "1", 1);
+	/*
+	 * 先読み: target.img は疎なファイルで、section を作り直すと ydkproc の初めての触りが 1 page 7〜11 µs のディスクの読みになる (12-11 に
+	 * 測った。Windows の cache に残らない。疎でない shadow file は 0.8 µs)。同じ section の中なら 2 度目から 0.8 µs なので、mapping の全体を
+	 * この section のビューで PrefetchVirtualMemory に読ませる。起動の時に先読みを始めていれば (direct_scan) 重ねない。
+	 * YDK_DSCDIRECT_PREFETCH=0 で止める
+	 */
+	const char *pf = getenv("YDK_DSCDIRECT_PREFETCH");
+	if (!(pf && *pf == '0') && !direct_pf_started) {
+		direct_pf_started = 1;
+		direct_pf_n = j;
+		for (uint32_t i = 0; i < j; i++) {
+			direct_pf[i].VirtualAddress = (void *)(view + s->hdr.maps[i].foff);
+			direct_pf[i].NumberOfBytes = (SIZE_T)s->hdr.maps[i].size;
+		}
+		/* 裏のスレッドで (PrefetchVirtualMemory は読み終わるまで戻らないことがある。12-11 の試しで 11 秒) */
+		HANDLE th = CreateThread(NULL, 0, direct_pf_thread, NULL, 0, NULL);
+		if (th)
+			CloseHandle(th);
+	}
+	return 0;
+}
+
+/* 書き換えの無い粒を「埋まった」にする (直の map。sim_filled を作った後) */
+static void direct_fill(struct shadow *s, const uint32_t *grp)
+{
+	uint32_t holes = 0, filled = 0;
+	for (uint32_t i = 0; i < s->desc.nmaps; i++) {
+		const struct ydk_shadow_map *m = &s->desc.maps[i];
+		if (m->flags & YDK_SHADOW_MAP_DC)
+			continue;
+		for (uint32_t j = 0; j < s->hdr.nmaps; j++) {
+			if (s->hdr.maps[j].addr != m->addr)
+				continue;
+			uint32_t fi = grp[SH_FILE_IDX(s->hdr.maps[j].file)], ng = (uint32_t)(m->size >> YDK_SHADOW_GRAN_SHIFT);
+			for (uint32_t k = 0; k < ng; k++) {
+				uint32_t g = m->gbase + k;
+				if (hostfs_has_patch(fi, s->hdr.maps[j].cache_off + ((uint64_t)k << YDK_SHADOW_GRAN_SHIFT), GRAN)) {
+					holes++;
+					continue;
+				}
+				s->sim_filled[g >> 5] |= (LONG)(1u << (g & 31));
+				filled++;
+			}
+			break;
+		}
+	}
+	eprintf("ydkd-xnu: 共有キャッシュの直の map: 粒 %u を map する、書き換えのある粒 %u は XNU のページで\n", filled, holes);
+	/* YDK_DSCDIRECT_CHECK=前の影のファイル: map する粒が前の影 (書き換えを当てた写し) とバイト単位で同じかを 1 度だけ確かめる */
+	const char *chk = getenv("YDK_DSCDIRECT_CHECK");
+	HANDLE cf = chk && *chk ? CreateFileA(chk, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL)
+				: INVALID_HANDLE_VALUE;
+	HANDLE cs = cf != INVALID_HANDLE_VALUE ? CreateFileMappingA(cf, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+	const uint8_t *cv = cs ? MapViewOfFile(cs, FILE_MAP_READ, 0, 0, 0) : NULL;
+	if (!cv)
+		return;
+	LARGE_INTEGER csz = {0};
+	GetFileSizeEx(cf, &csz);
+	uint64_t same = 0, diff = 0;
+	for (uint32_t i = 0; i < s->desc.nmaps; i++) {
+		const struct ydk_shadow_map *m = &s->desc.maps[i];
+		for (uint32_t j = 0; !(m->flags & YDK_SHADOW_MAP_DC) && j < s->hdr.nmaps; j++) {
+			if (s->hdr.maps[j].addr != m->addr)
+				continue;
+			for (uint32_t k = 0; k < (uint32_t)(m->size >> YDK_SHADOW_GRAN_SHIFT); k++) {
+				uint32_t g = m->gbase + k;
+				uint64_t o = (uint64_t)k << YDK_SHADOW_GRAN_SHIFT;
+				if (!((s->sim_filled[g >> 5] >> (g & 31)) & 1) || direct_oldfoff[j] + o + GRAN > (uint64_t)csz.QuadPart)
+					continue;
+				if (!memcmp(s->view + s->hdr.maps[j].foff + o, cv + direct_oldfoff[j] + o, GRAN))
+					same++;
+				else if (diff++ < 8)
+					eprintf("ydkd-xnu: 共有キャッシュの直の map の確かめ: 違う粒 %u (mapping %u の %#llx)\n", g, j, (unsigned long long)o);
+			}
+			break;
+		}
+	}
+	eprintf("ydkd-xnu: 共有キャッシュの直の map の確かめ: 前の影と同じ粒 %llu、違う粒 %llu\n", (unsigned long long)same,
+		(unsigned long long)diff);
+	UnmapViewOfFile(cv);
+	CloseHandle(cs);
+	CloseHandle(cf);
+}
+
+/*
+ * 12-11: 写しの無いシミュレーターのキャッシュの組の疎な影を、イメージ (target.img) の中のファイルの extent から埋める (image_fill)。
+ * 写しは消してあるので、見出しが変わる (YDK_SIMSHADOW_RW=1 で書ける mapping を足す、Xcode の更新など) と、前は空の疎な影に置き換わって
+ * 影なしに戻っていた (todo の dscupdate)。直の map (YDK_DSCDIRECT=1) で同じ中身を見せる試しは、target.img の section のビューを置く・外す
+ * のが 1 回 61.6 / 265.6 µs (影のファイルは 2.1 / 1.9 µs) と重く、書ける mapping を入れると iPad の起動が 42.3 秒になった (222234)。
+ * 中身は、ファイルを起動の時に引いた extent (direct_scan) から mapping ごとに 8 MB ずつ読んで影に書く。書き換えのある粒 (rtpatch の
+ * 書き換えの当たる所) と extent に入らない粒は埋めない (穴。XNU のページで)。埋めたら <影>.filled を書く。
+ * 環境変数 YDK_SHADOW_IMAGE_CHECK=<前の影のファイル> で、同じ番地の mapping の埋めた粒を前の影とバイト単位で比べる
+ */
+static int dscan_find(uint32_t fi)
+{
+	uint8_t hd[0x200];
+	if (hostfs_read(fi, 0, hd, sizeof hd) < 0)
+		return -1;
+	for (int i = 0; i < ndscan; i++)
+		if (dscan[i].size == hostfs_file_size(fi) && !memcmp(dscan[i].hd, hd, sizeof hd))
+			return i;
+	return -1;
+}
+
+/* ファイルの中の [fo, fo + len) のイメージの中の位置 (1 つの extent に入らなければ 0) */
+static uint64_t dscan_off(int i, uint64_t fo, uint64_t len)
+{
+	for (int x = 0; x < dscan[i].nex; x++) {
+		const struct apfs_extent *e = &dscan[i].ex[x];
+		if (e->off && e->la <= fo && fo + len <= e->la + e->len)
+			return e->off + (fo - e->la);
+	}
+	return 0;
+}
+
+static void image_check(struct shadow *s, const char *old, const char *path)
+{
+	HANDLE f = CreateFileA(old, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+	HANDLE nf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+	struct shadow_hdr *oh = malloc(sizeof *oh);
+	uint8_t *a = malloc(GRAN), *b = malloc(GRAN);
+	uint64_t same = 0, diff = 0, nomap = 0;
+	if (f == INVALID_HANDLE_VALUE || nf == INVALID_HANDLE_VALUE || !oh || !a || !b || read_file(f, 0, oh, sizeof *oh) < 0 ||
+	    memcmp(oh->magic, SHADOW_MAGIC, 8)) {
+		eprintf("ydkd-xnu: 影をイメージから埋めた確かめ: 前の影か今の影を読めない: %s\n", old);
+		goto out;
+	}
+	for (uint32_t i = 0; i < s->desc.nmaps; i++) {
+		const struct ydk_shadow_map *m = &s->desc.maps[i];
+		uint32_t j, o;
+		for (j = 0; j < s->hdr.nmaps && s->hdr.maps[j].addr != m->addr; j++)
+			;
+		for (o = 0; o < oh->nmaps && oh->maps[o].addr != m->addr; o++)
+			;
+		if ((m->flags & YDK_SHADOW_MAP_DC) || j == s->hdr.nmaps)
+			continue;
+		uint32_t ng = (uint32_t)(m->size >> YDK_SHADOW_GRAN_SHIFT);
+		if (o == oh->nmaps) {
+			nomap += ng; /* 前の影に無い mapping (YDK_SIMSHADOW_RW=1 で足した書ける mapping) */
+			continue;
+		}
+		for (uint32_t q = 0; q < ng; q++) {
+			uint32_t g = m->gbase + q;
+			uint64_t off = (uint64_t)q << YDK_SHADOW_GRAN_SHIFT;
+			if (!((s->sim_filled[g >> 5] >> (g & 31)) & 1) || off + GRAN > (oh->maps[o].size & ~(GRAN - 1)))
+				continue;
+			if (read_file(nf, s->hdr.maps[j].foff + off, a, (DWORD)GRAN) < 0 || read_file(f, oh->maps[o].foff + off, b, (DWORD)GRAN) < 0)
+				goto out;
+			if (!memcmp(a, b, GRAN))
+				same++;
+			else if (diff++ < 8)
+				eprintf("ydkd-xnu: 影をイメージから埋めた確かめ: 違う粒 %u (mapping %#llx の %#llx)\n", g, (unsigned long long)m->addr,
+					(unsigned long long)off);
+		}
+	}
+	eprintf("ydkd-xnu: 影をイメージから埋めた確かめ: 前の影と同じ粒 %llu、違う粒 %llu、前の影に無い mapping の粒 %llu\n", (unsigned long long)same,
+		(unsigned long long)diff, (unsigned long long)nomap);
+out:
+	free(oh);
+	free(a);
+	free(b);
+	if (f != INVALID_HANDLE_VALUE)
+		CloseHandle(f);
+	if (nf != INVALID_HANDLE_VALUE)
+		CloseHandle(nf);
+}
+
+static uint32_t image_fill(struct shadow *s, const uint32_t *grp, int n, const char *path)
+{
+	if (ndscan == 0 || !s->wfile || !s->sim_filled || n <= 0 || n > 64)
+		return 0;
+	int idx[64];
+	for (int k = 0; k < n; k++) {
+		idx[k] = dscan_find(grp[k]);
+		if (idx[k] < 0 || dscan[idx[k]].disk != dscan[idx[0]].disk) {
+			eprintf("ydkd-xnu: 影をイメージから埋める: 組の %d 番目のファイルがイメージの中に見つからない\n", k);
+			return 0;
+		}
+	}
+	const char *img = hostdisk_path(dscan[idx[0]].disk);
+	HANDLE f = CreateFileA(img, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+			       FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+	const DWORD blk = 8u << 20;
+	uint8_t *buf = malloc(blk);
+	if (f == INVALID_HANDLE_VALUE || !buf) {
+		eprintf("ydkd-xnu: 影をイメージから埋める: %s を開けない\n", img);
+		free(buf);
+		if (f != INVALID_HANDLE_VALUE)
+			CloseHandle(f);
+		return 0;
+	}
+	ULONGLONG t0 = GetTickCount64();
+	uint32_t filled = 0, patched = 0, missing = 0;
+	uint64_t bytes = 0;
+	int err = 0;
+	for (uint32_t i = 0; i < s->desc.nmaps && !err; i++) {
+		const struct ydk_shadow_map *m = &s->desc.maps[i];
+		uint32_t j;
+		for (j = 0; j < s->hdr.nmaps && s->hdr.maps[j].addr != m->addr; j++)
+			;
+		if ((m->flags & YDK_SHADOW_MAP_DC) || j == s->hdr.nmaps)
+			continue;
+		int k = (int)SH_FILE_IDX(s->hdr.maps[j].file);
+		if (k >= n)
+			continue;
+		uint64_t co = s->hdr.maps[j].cache_off, fo = s->hdr.maps[j].foff, sz = m->size;
+		for (uint64_t o = 0; o < sz && !err; o += blk) {
+			DWORD len = (DWORD)(sz - o < blk ? sz - o : blk);
+			/* 8 MB を 64KB の粒ごとに読む (粒が 1 つの extent に入らなければ 4KB ずつ。入らないページがあれば埋めない) */
+			uint8_t ok[128];
+			for (DWORD p = 0; p < len; p += (DWORD)GRAN) {
+				uint64_t io = dscan_off(idx[k], co + o + p, GRAN);
+				ok[p >> YDK_SHADOW_GRAN_SHIFT] = 1;
+				if (io) {
+					if (read_file(f, io, buf + p, (DWORD)GRAN) < 0)
+						ok[p >> YDK_SHADOW_GRAN_SHIFT] = 0;
+					continue;
+				}
+				for (DWORD q = 0; q < GRAN; q += 4096) {
+					uint64_t io4 = dscan_off(idx[k], co + o + p + q, 4096);
+					if (!io4 || read_file(f, io4, buf + p + q, 4096) < 0) {
+						ok[p >> YDK_SHADOW_GRAN_SHIFT] = 0;
+						break;
+					}
+				}
+			}
+			if (write_file(s->wfile, fo + o, buf, len) < 0) {
+				err = 1;
+				break;
+			}
+			bytes += len;
+			for (DWORD p = 0; p < len; p += (DWORD)GRAN) {
+				uint32_t g = m->gbase + (uint32_t)((o + p) >> YDK_SHADOW_GRAN_SHIFT);
+				if (!ok[p >> YDK_SHADOW_GRAN_SHIFT]) {
+					missing++;
+					continue;
+				}
+				if (hostfs_has_patch(grp[k], co + o + p, GRAN)) {
+					patched++;
+					continue;
+				}
+				s->sim_filled[g >> 5] |= (LONG)(1u << (g & 31));
+				filled++;
+			}
+		}
+	}
+	free(buf);
+	CloseHandle(f);
+	eprintf("ydkd-xnu: 影をイメージから埋めた: %s の中の %d 個のファイルから %.1f MB、埋めた粒 %u、書き換えのある粒 %u と extent に入らない粒 %u は"
+		"埋めない (XNU のページで)、%llu ms%s\n",
+		img, n, (double)bytes / 1048576.0, filled, patched, missing, (unsigned long long)(GetTickCount64() - t0), err ? "。書けずに止めた" : "");
+	if (err) {
+		for (uint32_t w = 0; w < (s->desc.ngran + 31) / 32; w++)
+			s->sim_filled[w] = 0;
+		return 0;
+	}
+	filled_save(s);
+	const char *chk = getenv("YDK_SHADOW_IMAGE_CHECK");
+	if (chk && *chk)
+		image_check(s, chk, path);
+	return filled;
+}
+
 static DWORD WINAPI build_thread(void *arg)
 {
 	struct shadow *s = arg;
@@ -748,18 +1378,54 @@ static DWORD WINAPI build_thread(void *arg)
 	ULONGLONG t0 = GetTickCount64();
 	int r = n > 0 ? plan(s, grp, n) : -1;
 	int reused = 0;
-	if (r == 0) {
+	s->ngrp = n > 0 ? (n < 64 ? n : 64) : 0;
+	memcpy(s->grp, grp, sizeof(uint32_t) * (size_t)s->ngrp);
+	int sim_group = n > 0 && strstr(hostfs_file_win(grp[0]), "dyld_sim_shared_cache") != NULL;
+	if (r == 0 && direct_on() && sim_group && direct_prepare(s, grp, n) == 0)
+		snprintf(path, sizeof path, "%s (直の map)", hostdisk_path(0) ? hostdisk_path(0) : "");
+	if (r == 0 && !sim_group && band_on()) {
+		/* band: 影のファイルを作らない。arch 層が shadow_band で表を渡すまでは、全部の粒が埋まっていない (XNU のページで) */
+		struct physmem_range pr[1];
+		if (physmem_ram_ranges(pr, 1) >= 1 && pr[0].section) {
+			s->band = 1;
+			s->section = (HANDLE)pr[0].section;
+			snprintf(path, sizeof path, "band (ゲストの物理メモリ)");
+		} else {
+			eprintf("ydkd-xnu: 共有キャッシュの band: 物理メモリのセクションが分からない。影のファイルで動く\n");
+		}
+	}
+	if (r == 0 && !s->direct && !s->band) {
 		s->hdr.complete = 1;
 		reused = valid(path, &s->hdr);
 		s->hdr.complete = 0;
 		if (!reused) {
 			clean_stale(path);
+			/*
+			 * 疎な影 (YDK_DSCFILL=sparse) でも、組の全部のファイルに写しがあれば写しから丸ごと作る (12-11、simshadow)。
+			 * iPad のキャッシュはゲストが共有領域として貼らないので、dscfill (共有領域の vnode から読ませる) で埋まらない。
+			 * 丸ごとの影は疎でないので、sparse_open が全部埋まっているとみなす
+			 */
+			/* シミュレーターのキャッシュの組だけ (macOS の組は前のとおり疎な影。OS の更新の後に 5〜6 GB を丸ごと作らない。advisor、12-11) */
+			int all_copies = n > 0 && strstr(hostfs_file_win(grp[0]), "dyld_sim_shared_cache") != NULL;
+			for (int k = 0; k < n; k++)
+				all_copies &= hostfs_file_has_copy(grp[k]);
+			int sparse = shadow_sparse_on() && !all_copies;
 			eprintf("ydkd-xnu: 共有キャッシュの影を作る: %s (mapping %u 個、%.1f MB%s)\n", path, s->hdr.nmaps,
-				(double)s->hdr.total / 1048576.0, shadow_sparse_on() ? "、疎なファイル。中身はゲストが埋める" : "");
-			r = shadow_sparse_on() ? sparse_create(s, path) : build(s, grp, path);
+				(double)s->hdr.total / 1048576.0,
+				sparse ? "、疎なファイル。中身はゲストが埋める" : shadow_sparse_on() ? "、写しがあるので写しから丸ごと" : "");
+			r = sparse ? sparse_create(s, path) : build(s, grp, path);
+			if (r == 0 && !sparse) {
+				/*
+				 * 丸ごと作った影に、前の影の「埋まった粒」の印を残さない (12-11: 印が残ると sparse_open がそれを読み、全部を
+				 * 埋まっていない粒 (穴) とみなした)
+				 */
+				char fpath[MAX_PATH * 2 + 16];
+				snprintf(fpath, sizeof fpath, "%s.filled", path);
+				DeleteFileA(fpath);
+			}
 		}
 	}
-	if (r == 0)
+	if (r == 0 && !s->direct && !s->band)
 		r = open_view(s, path);
 	if (r == 0)
 		dc_prepare(s, grp, n);
@@ -771,8 +1437,19 @@ static DWORD WINAPI build_thread(void *arg)
 		size_t w = (s->desc.ngran + 31) / 32 + 1;
 		s->sim_filled = calloc(w, sizeof(LONG));
 		s->sim_wanted = calloc(w, sizeof(LONG));
-		if (shadow_sparse_on() && s->sim_filled)
+		if (s->direct && s->sim_filled)
+			direct_fill(s, grp);
+		else if (s->band)
+			; /* 埋まったかは arch 層の表 (shadow_filled) */
+		else if (shadow_sparse_on() && s->sim_filled) {
 			sparse_open(s, path); /* 書く口と、前の起動で埋めた粒の印 */
+			/* シミュレーターのキャッシュの組で 1 粒も埋まっていなければ、イメージの中のファイルから埋める (上の image_fill) */
+			uint32_t nf = 0;
+			for (uint32_t w = 0; w < (s->desc.ngran + 31) / 32; w++)
+				nf += (uint32_t)__builtin_popcount((uint32_t)s->sim_filled[w]);
+			if (sim_group && nf == 0)
+				image_fill(s, grp, n, path);
+		}
 	}
 	if (r == 0 && shadow_ws_on()) {
 		/* 状態を 2 にする (下の InterlockedExchange) 前に置く。読む側は get で 2 を見てから使う */
@@ -853,8 +1530,71 @@ static struct shadow *get(int32_t sid)
  * スライド前の番地 addr の、影のファイルの中の位置。影の外なら UINT64_MAX。prot に保護、sec にその区画、view に
  * ydkd-xnu の中のビュー (版 26: __DATA_CONST は別のファイル)
  */
+/*
+ * band: 番地の物理番地 (band でない、まだ表が無いなら UINT64_MAX)。sec を聞かれたらそのセクションの中の位置を返す。view を聞かれたら
+ * physmap (ydkd-xnu の中のゲストの物理メモリ) と物理番地を返す
+ */
+static uint64_t band_locate(struct shadow *s, uint64_t addr, uint32_t *prot, HANDLE *sec, const uint8_t **view, uint64_t *vsize)
+{
+	if (!s->band_gpa)
+		return UINT64_MAX;
+	for (uint32_t i = 0; i < s->desc.nmaps; i++) {
+		const struct ydk_shadow_map *m = &s->desc.maps[i];
+		if (addr < m->addr || addr >= m->addr + m->size || (m->flags & YDK_SHADOW_MAP_DC))
+			continue;
+		uint32_t g = m->gbase + (uint32_t)((addr - m->addr) >> YDK_SHADOW_GRAN_SHIFT);
+		if (band_pc_is(s, g)) {
+			/* 書き換えのある粒: RAM の写し (書き換え済み) */
+			uint64_t o = ((uint64_t)(s->band_pc_slot[g] - 1) << YDK_SHADOW_GRAN_SHIFT) + ((addr - m->addr) & (GRAN - 1));
+			if (prot)
+				*prot = m->prot;
+			if (view) {
+				*view = s->band_pc_view;
+				*vsize = (uint64_t)s->band_pc_slot[g] << YDK_SHADOW_GRAN_SHIFT;
+			}
+			if (sec)
+				*sec = s->band_pc_sec;
+			return o;
+		}
+		uint64_t gpa = g < s->band_ngran ? s->band_gpa[g] : 0;
+		if (!gpa)
+			return UINT64_MAX;
+		uint64_t pa = gpa + ((addr - m->addr) & (GRAN - 1));
+		if (prot)
+			*prot = m->prot;
+		if (view) {
+			*view = (const uint8_t *)(uintptr_t)YDK_PHYSMAP_BASE;
+			*vsize = physmem_size();
+		}
+		if (sec) {
+			static struct physmem_range pr[1024];
+			static int npr = -1;
+			if (npr < 0)
+				npr = physmem_ram_ranges(pr, 1024);
+			for (int k = 0; k < npr; k++)
+				if (pa >= pr[k].pa && pa < pr[k].pa + pr[k].size) {
+					*sec = (HANDLE)pr[k].section;
+					return pa - pr[k].pa;
+				}
+			return UINT64_MAX;
+		}
+		return pa;
+	}
+	return UINT64_MAX;
+}
+
 static uint64_t locate(struct shadow *s, uint64_t addr, uint32_t *prot, HANDLE *sec, const uint8_t **view, uint64_t *vsize)
 {
+	/*
+	 * band: 本体の mapping は band で引く。__DATA_CONST (別のファイルの影) は下の dc の表で引く (12-11: 前は band で引けずに
+	 * shadow_same が「違う」と答え、arch 層が __DATA_CONST の影を切って、その読みが全部 XNU まで来ていた)
+	 */
+	if (s->band) {
+		uint64_t r = band_locate(s, addr, prot, sec, view, vsize);
+		if (r != UINT64_MAX)
+			return r;
+		goto dc;
+	}
 	for (uint32_t i = 0; i < s->hdr.nmaps; i++) {
 		if (addr >= s->hdr.maps[i].addr && addr < s->hdr.maps[i].addr + s->hdr.maps[i].size) {
 			if (prot)
@@ -866,6 +1606,7 @@ static uint64_t locate(struct shadow *s, uint64_t addr, uint32_t *prot, HANDLE *
 			return s->hdr.maps[i].foff + (addr - s->hdr.maps[i].addr);
 		}
 	}
+dc:
 	for (uint32_t i = 0; s->dc_on && i < s->dc.nmaps; i++) {
 		if (addr >= s->dc.maps[i].addr && addr < s->dc.maps[i].addr + s->dc.maps[i].size) {
 			if (prot)
@@ -933,7 +1674,7 @@ int shadow_src(int32_t sid, uint64_t foff, uint32_t *g, uint64_t *cache_off, uin
 	for (uint32_t i = 0; s && i < s->hdr.nmaps; i++) {
 		const struct shadow_hdr *h = &s->hdr;
 		if (foff >= h->maps[i].foff && foff < h->maps[i].foff + h->maps[i].size) {
-			*g = h->maps[i].file;
+			*g = SH_FILE_IDX(h->maps[i].file);
 			*cache_off = h->maps[i].cache_off + (foff - h->maps[i].foff);
 			*left = h->maps[i].foff + h->maps[i].size - foff;
 			return 0;
@@ -981,9 +1722,290 @@ static int gran_map(const struct shadow *s, uint32_t g)
 	return -1;
 }
 
+/* desc の mapping i の中身のファイル (hostfs の番号 = DSC_REF の番号) とその中の位置。band に入れないなら 0 */
+static int desc_src(const struct shadow *s, uint32_t i, uint32_t *file, uint64_t *cache_off)
+{
+	const struct ydk_shadow_map *m = &s->desc.maps[i];
+	if (m->flags & (YDK_SHADOW_MAP_DC | YDK_SHADOW_MAP_RAW))
+		return 0;
+	for (uint32_t j = 0; j < s->hdr.nmaps; j++)
+		if (s->hdr.maps[j].addr == m->addr && SH_FILE_IDX(s->hdr.maps[j].file) < (uint32_t)s->ngrp) {
+			*file = s->grp[SH_FILE_IDX(s->hdr.maps[j].file)];
+			*cache_off = s->hdr.maps[j].cache_off;
+			return 1;
+		}
+	return 0;
+}
+
+int32_t shadow_band(int32_t sid, uint64_t gpa, uint64_t valid, uint32_t ngran, uint64_t maps)
+{
+	struct shadow *s = get(sid);
+	if (!s || !s->band || ngran != s->desc.ngran || !gpa || !valid || !maps)
+		return -1;
+	uint64_t *mo = (uint64_t *)(uintptr_t)maps;
+	for (uint32_t i = 0; i < s->desc.nmaps; i++) {
+		uint32_t f = 0;
+		uint64_t co = 0;
+		int ok = desc_src(s, i, &f, &co);
+		mo[2 * i] = ok ? f : UINT64_MAX;
+		mo[2 * i + 1] = ok ? co : 0;
+	}
+	if (!s->band_patch) {
+		uint8_t *p = calloc(ngran + 1, 1);
+		s->band_need = calloc(ngran + 1, sizeof(uint16_t));
+		uint32_t np = 0;
+		for (uint32_t i = 0; p && s->band_need && i < s->desc.nmaps; i++) {
+			const struct ydk_shadow_map *m = &s->desc.maps[i];
+			uint32_t f = 0;
+			uint64_t co = 0;
+			if (!desc_src(s, i, &f, &co))
+				continue;
+			for (uint32_t k = 0; k < (uint32_t)(m->size >> YDK_SHADOW_GRAN_SHIFT); k++) {
+				uint64_t o = co + ((uint64_t)k << YDK_SHADOW_GRAN_SHIFT);
+				if (!hostfs_has_patch(f, o, GRAN))
+					continue;
+				p[m->gbase + k] = 1;
+				np++;
+				/* 書き換えの要るページ (この粒をビューにするには、arch 層がそのページを書き換え済みにしている要がある) */
+				for (uint32_t pg = 0; pg < 16; pg++)
+					if (hostfs_has_patch(f, o + (uint64_t)pg * 4096, 4096))
+						s->band_need[m->gbase + k] |= (uint16_t)(1u << pg);
+			}
+		}
+		s->band_patch = p;
+		eprintf("ydkd-xnu: 共有キャッシュの band: 粒 %u のうち書き換えのある粒 %u は XNU のページで\n", ngran, np);
+	}
+	if (!s->band_ord) {
+		s->band_used = calloc((ngran + 31) / 32 + 1, sizeof(LONG));
+		s->band_ord = calloc(ngran + 1, sizeof(uint32_t));
+	}
+	/* 書き換えのある粒の写しの置き場 (YDK_DSCBAND_PATCHCOPY=0 で使わない) */
+	const char *pce = getenv("YDK_DSCBAND_PATCHCOPY");
+	if (!s->band_pc_slot && s->band_patch && !(pce && *pce == '0')) {
+		uint32_t np = 0;
+		uint32_t *slot = calloc(ngran + 1, sizeof(uint32_t));
+		for (uint32_t g = 0; slot && g < ngran; g++)
+			if (s->band_patch[g])
+				slot[g] = ++np;
+		uint64_t sz = (uint64_t)np << YDK_SHADOW_GRAN_SHIFT;
+		HANDLE sec = np ? CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL) : NULL;
+		uint8_t *v = sec ? MapViewOfFile(sec, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, 0) : NULL;
+		if (v) {
+			InitializeSRWLock(&s->band_pc_lock);
+			s->band_pc_ready = calloc((ngran + 31) / 32 + 1, sizeof(LONG));
+			s->band_pc_sec = sec;
+			s->band_pc_view = v;
+			MemoryBarrier();
+			s->band_pc_slot = slot;
+			eprintf("ydkd-xnu: 共有キャッシュの band: 書き換えのある粒 %u 個の写しの置き場 (%.0f MB、触った分だけ RAM)\n", np,
+				(double)sz / 1048576.0);
+		} else {
+			free(slot);
+			if (sec)
+				CloseHandle(sec);
+		}
+	}
+	/* valid の 3 つ目の ngran 個: 書き換えの要るページの印を arch 層に渡す (ydk_band_ready が穴の粒を置き直してよいかを見る) */
+	if (s->band_need)
+		memcpy((uint16_t *)(uintptr_t)valid + 2 * (size_t)ngran, s->band_need, (size_t)ngran * sizeof(uint16_t));
+	s->band_valid = (const volatile uint16_t *)(uintptr_t)valid;
+	s->band_ngran = ngran;
+	MemoryBarrier();
+	s->band_gpa = (const volatile uint64_t *)(uintptr_t)gpa;
+	return 0;
+}
+
+/*
+ * 書き換えのある粒 g の RAM の写しを作る (揃った band の 64KB を写し、ページごとに書き換えを当てる)。できていれば 1。
+ * band のページの中には XNU が実行の時にもう書き換えたものもある (hostfs_page_patch は元の中身でないページには当てない)。
+ * 書き換えの表に無い syscall の形 (-2) があれば作らない (穴のまま、XNU のページで)
+ */
+static int band_pc_make(struct shadow *s, uint32_t g)
+{
+	LONG bit = (LONG)(1u << (g & 31));
+	if (s->band_pc_ready[g >> 5] & bit)
+		return 1;
+	uint32_t f = 0;
+	uint64_t co = 0;
+	int ok = 0;
+	for (uint32_t i = 0; i < s->desc.nmaps && !ok; i++) {
+		const struct ydk_shadow_map *m = &s->desc.maps[i];
+		if (g < m->gbase || g >= m->gbase + (uint32_t)(m->size >> YDK_SHADOW_GRAN_SHIFT) || !desc_src(s, i, &f, &co))
+			continue;
+		co += (uint64_t)(g - m->gbase) << YDK_SHADOW_GRAN_SHIFT;
+		ok = 1;
+	}
+	if (!ok)
+		return 0;
+	AcquireSRWLockExclusive(&s->band_pc_lock);
+	int r = (s->band_pc_ready[g >> 5] & bit) != 0;
+	if (!r) {
+		uint8_t *dst = s->band_pc_view + ((uint64_t)(s->band_pc_slot[g] - 1) << YDK_SHADOW_GRAN_SHIFT);
+		memcpy(dst, (const void *)(uintptr_t)(YDK_PHYSMAP_BASE + s->band_gpa[g]), GRAN);
+		uint64_t fsize = hostfs_file_size(f);
+		int bad = 0;
+		for (uint32_t p = 0; p < 16; p++)
+			bad |= hostfs_page_patch((uint64_t)(uintptr_t)(dst + (uint64_t)p * 4096), co + (uint64_t)p * 4096, fsize) == -2;
+		if (!bad) {
+			InterlockedOr(&s->band_pc_ready[g >> 5], bit);
+			r = 1;
+		}
+	}
+	ReleaseSRWLockExclusive(&s->band_pc_lock);
+	return r;
+}
+
+/* 粒 g が書き換えのある粒の RAM の写しでビューにするものか */
+static int band_pc_is(const struct shadow *s, uint32_t g)
+{
+	return s->band_pc_slot && g < s->band_ngran && s->band_pc_slot[g] && (s->band_pc_ready[g >> 5] & (LONG)(1u << (g & 31)));
+}
+
+int shadow_band_why(int32_t sid, uint32_t g)
+{
+	struct shadow *s = get(sid);
+	if (!s || !s->band)
+		return 0;
+	if (!s->band_gpa || g >= s->band_ngran)
+		return 2;
+	if (s->band_patch && s->band_patch[g])
+		return 1;
+	if (!s->band_gpa[g])
+		return 3;
+	return s->band_valid[g] == 0xffff ? 5 : 4;
+}
+
+int shadow_is_band(int32_t sid)
+{
+	struct shadow *s = get(sid);
+	return s && s->band;
+}
+
+int shadow_band_ready(int32_t sid)
+{
+	struct shadow *s = get(sid);
+	return s && s->band && s->band_gpa != NULL;
+}
+
+/* 前の起動で揃った粒の並び (blob dscband-<UUID>.order。shadow_finish が書く)。数を返し、*out は呼び手が free */
+static void band_order_name(const struct shadow *s, char *nm, size_t n)
+{
+	char u[33];
+	hex16(u, s->uuid);
+	u[16] = 0; /* blob の名前は 32 文字まで (hostfs.c の blob_path) */
+	snprintf(nm, n, "dscband-%s.order", u);
+}
+
+size_t shadow_band_order(int32_t sid, uint32_t **out)
+{
+	struct shadow *s = get(sid);
+	*out = NULL;
+	if (!s || !s->band)
+		return 0;
+	char nm[96];
+	band_order_name(s, nm, sizeof nm);
+	size_t cap = (size_t)s->desc.ngran * 4;
+	uint32_t *g = malloc(cap + 4);
+	int64_t r = g ? hostfs_blob_get(nm, g, cap) : -1;
+	if (r <= 0) {
+		free(g);
+		return 0;
+	}
+	*out = g;
+	return (size_t)r / 4;
+}
+
+/* uproc.c から: 粒 [g0, g0 + n) をこの process で使った (ビューに置いた、4KB で置いた)。システムで初めてなら順に覚える */
+void shadow_band_use(int32_t sid, uint32_t g0, uint32_t n)
+{
+	struct shadow *s = get(sid);
+	if (!s || !s->band || !s->band_used || !s->band_ord)
+		return;
+	for (uint32_t g = g0; g < g0 + n && g < s->band_ngran; g++) {
+		LONG bit = (LONG)(1u << (g & 31));
+		if (s->band_used[g >> 5] & bit)
+			continue;
+		if (InterlockedOr(&s->band_used[g >> 5], bit) & bit)
+			continue;
+		LONG i = InterlockedIncrement(&s->band_nord) - 1;
+		if ((uint32_t)i < s->band_ngran)
+			s->band_ord[i] = g;
+	}
+}
+
+static void band_order_save(struct shadow *s)
+{
+	if (!s->band || !s->band_gpa || !s->band_valid)
+		return;
+	uint32_t *g = malloc((size_t)s->band_ngran * 4 + 4);
+	uint8_t *seen = calloc(s->band_ngran + 1, 1);
+	size_t n = 0;
+	/*
+	 * 初めて使った順に、使った粒を全部 (揃っていなくても、書き換えがあっても) 先に並べ、使った順に入らなかった揃った粒を後ろに足す。
+	 * 前は揃った粒だけで、揃わなかった粒をいつまでも読ませず、その粒が起動の間ずっと揃わなかった (201256)
+	 */
+	uint32_t nord = s->band_ord ? (uint32_t)s->band_nord : 0;
+	for (uint32_t k = 0; g && seen && k < nord && k < s->band_ngran; k++) {
+		uint32_t i = s->band_ord[k];
+		if (i < s->band_ngran && !seen[i]) {
+			g[n++] = i;
+			seen[i] = 1;
+		}
+	}
+	for (uint32_t i = 0; g && seen && i < s->band_ngran; i++)
+		if (!seen[i] && s->band_gpa[i] && s->band_valid[i] == 0xffff) {
+			g[n++] = i;
+			seen[i] = 1;
+		}
+	/*
+	 * 前の一覧の残りを後ろに足す (12-11: 前の 1 回の起動の分だけにすると、シミュレーターを使わなかった起動の次では、その分が抜けて
+	 * iPad の起動が 29.8 → 36.5 秒になった。影のファイルはすべての起動の分を足し合わせて持っていた)。band の置き場 (3 GB = 4.8 万粒) まで
+	 */
+	uint32_t *prev = NULL;
+	size_t np = g && seen ? shadow_band_order((int32_t)(s - sh) + 1, &prev) : 0;
+	const size_t cap = 48000;
+	for (size_t k = 0; k < np && n < cap; k++)
+		if (prev[k] < s->band_ngran && !seen[prev[k]]) {
+			g[n++] = prev[k];
+			seen[prev[k]] = 1;
+		}
+	free(prev);
+	free(seen);
+	if (n > cap)
+		n = cap;
+	char nm[96];
+	band_order_name(s, nm, sizeof nm);
+	if (g && n && hostfs_blob_put(nm, g, n * 4) == 0)
+		eprintf("ydkd-xnu: 共有キャッシュの band: 揃った粒 %zu 個 (%.1f MB) を次の起動のために残した\n", n, (double)n * 64.0 / 1024.0);
+	free(g);
+}
+
+int shadow_break(int32_t sid, uint32_t g)
+{
+	struct shadow *s = get(sid);
+	if (!s || !s->band || !s->band_gpa || g == 0 || g >= s->band_ngran)
+		return 0;
+	/* 書き換えのある粒の写しは別のセクションなので、その前後でビューを分ける */
+	if (band_pc_is(s, g) || band_pc_is(s, g - 1))
+		return 1;
+	return s->band_gpa[g] != s->band_gpa[g - 1] + GRAN;
+}
+
 int shadow_filled(int32_t sid, uint32_t g)
 {
 	struct shadow *s = get(sid);
+	if (s && s->band) {
+		if (!s->band_gpa || g >= s->band_ngran || !s->band_gpa[g] || s->band_valid[g] != 0xffff)
+			return 0;
+		if (s->band_patch && s->band_patch[g] && s->band_pc_slot)
+			return band_pc_make(s, g); /* 書き換えのある粒: RAM の写しに書き換えを当ててビューにする */
+		if (s->band_patch && s->band_patch[g]) {
+			/* 書き換えのある粒: 書き換えの要るページが全部、arch 層で書き換え済み (valid の後ろの ngran 個の印) ならビューにする */
+			uint16_t need = s->band_need ? s->band_need[g] : 0xffff;
+			return need && (s->band_valid[s->band_ngran + g] & need) == need;
+		}
+		return 1;
+	}
 	if (!s || !s->sim_filled)
 		return 1;
 	int i = gran_map(s, g);
@@ -995,7 +2017,10 @@ int shadow_filled(int32_t sid, uint32_t g)
 int shadow_want(int32_t sid, uint32_t g)
 {
 	struct shadow *s = get(sid);
-	if (!s || !s->sim_wanted || shadow_filled(sid, g))
+	if (!s || !s->sim_wanted || s->direct || shadow_filled(sid, g))
+		return 0;
+	/* band: 表が来る前は頼まない。書き換えのある粒は、RAM の写しを使う時だけ頼む (それ以外は読ませてもビューにしない) */
+	if (s->band && (!s->band_gpa || g >= s->band_ngran || (s->band_patch && s->band_patch[g] && !s->band_pc_slot)))
 		return 0;
 	LONG bit = (LONG)(1u << (g & 31));
 	return !(InterlockedOr(&s->sim_wanted[g >> 5], bit) & bit);
@@ -1012,7 +2037,7 @@ int shadow_claimed(int32_t sid, uint32_t g)
 void shadow_set_filled(int32_t sid, uint32_t g)
 {
 	struct shadow *s = get(sid);
-	if (s && s->sim_filled)
+	if (s && s->sim_filled && !s->direct && !s->band)
 		InterlockedOr(&s->sim_filled[g >> 5], (LONG)(1u << (g & 31)));
 }
 

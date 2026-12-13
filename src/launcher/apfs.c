@@ -64,7 +64,9 @@ static int node_entries(const uint8_t *b, uint16_t *flags, uint16_t *level, stru
 				return -1;
 			ko = u16(b + t);
 			vo = u16(b + t + 2);
-			kl = vl = 16;
+			/* 固定長の木 (omap): 葉の値は 16 バイト、索引の節 (level が 1 以上) の値は子の番地の 8 バイト */
+			kl = 16;
+			vl = lv ? 8 : 16;
 		} else {
 			uint32_t t = 0x38 + toff + i * 8;
 			if (t + 8 > BS)
@@ -504,6 +506,110 @@ int apfs_get(struct apfs *a, const char *volname, const char *path, const wchar_
 	}
 	free(data);
 	return ok ? 0 : -1;
+}
+
+/* ディレクトリの記録の名前を fn に渡す */
+struct dir_ctx {
+	int hashed;
+	void (*fn)(const char *name, void *ctx);
+	void *ctx;
+};
+
+static int dir_rec(const struct ent *e, void *p)
+{
+	struct dir_ctx *c = p;
+	const uint8_t *nm;
+	size_t nl;
+	if (c->hashed) {
+		if (e->kl < 12)
+			return 0;
+		nl = u32(e->k + 8) & 0x3ff;
+		nm = e->k + 12;
+		if (12 + nl > e->kl)
+			return 0;
+	} else {
+		if (e->kl < 10)
+			return 0;
+		nl = u16(e->k + 8);
+		nm = e->k + 10;
+		if (10 + nl > e->kl)
+			return 0;
+	}
+	char name[1024];
+	if (nl == 0 || nl > sizeof name)
+		return 0;
+	memcpy(name, nm, nl - 1);
+	name[nl - 1] = 0;
+	c->fn(name, c->ctx);
+	return 0;
+}
+
+int apfs_dir(struct apfs *a, uint16_t role, const char *path, void (*fn)(const char *name, void *ctx), void *ctx)
+{
+	int any = 0;
+	for (int i = 0; i < a->nvols; i++) {
+		const struct apfs_vol *v = &a->vols[i];
+		if (v->role != role || (v->incompat & 0x20))
+			continue;
+		uint64_t ino = lookup(a, v, path);
+		if (!ino)
+			continue;
+		struct dir_ctx c = {(v->incompat & 9) != 0, fn, ctx};
+		if (records(a, v, ino, 9, dir_rec, &c) == 0)
+			any = 1;
+	}
+	return any ? 0 : -1;
+}
+
+/* inode の bsd_flags (値の 68 バイト目) */
+static int inode_flags_rec(const struct ent *e, void *p)
+{
+	if (e->vl < 92)
+		return 0;
+	*(uint32_t *)p = u32(e->v + 68);
+	return 1;
+}
+
+int apfs_file_extents(struct apfs *a, uint16_t role, const char *path, struct apfs_extent *out, int max, int *n, uint64_t *size)
+{
+	/* 役の合う封印していないボリュームを順に引く (Data の役のボリュームは、入れた macOS ごとに 1 つずつある) */
+	const struct apfs_vol *v = NULL;
+	uint64_t ino = 0;
+	for (int i = 0; i < a->nvols && !ino; i++)
+		if (a->vols[i].role == role && !(a->vols[i].incompat & 0x20) && (ino = lookup(a, &a->vols[i], path)) != 0)
+			v = &a->vols[i];
+	if (!v) {
+		snprintf(a->err, sizeof a->err, "役 %#x のどのボリュームにも無い: %s", role, path);
+		return -1;
+	}
+	struct inode_ctx ic = {0};
+	uint32_t bsd = 0;
+	if (!ino || records(a, v, ino, 3, inode_rec, &ic) < 0 || !ic.found || records(a, v, ino, 3, inode_flags_rec, &bsd) < 0) {
+		snprintf(a->err, sizeof a->err, "無い: %s", path);
+		return -1;
+	}
+	if (bsd & 0x20) {
+		snprintf(a->err, sizeof a->err, "圧縮されている (decmpfs): %s", path);
+		return -1;
+	}
+	struct ext_ctx ec = {0};
+	if (records(a, v, ic.priv, 8, extent_rec, &ec) < 0) {
+		free(ec.ex);
+		snprintf(a->err, sizeof a->err, "extent が読めない: %s", path);
+		return -1;
+	}
+	int k = 0;
+	for (int i = 0; i < ec.n && k < max; i++)
+		out[k++] = (struct apfs_extent){ec.ex[i].la, ec.ex[i].len, ec.ex[i].pb ? a->off + ec.ex[i].pb * BS : 0};
+	int all = ec.n <= max;
+	free(ec.ex);
+	if (!all) {
+		snprintf(a->err, sizeof a->err, "extent が多すぎる: %s", path);
+		return -1;
+	}
+	*n = k;
+	*size = ic.size;
+	return 0;
 }
 
 /* スナップショットの名前 (snap_meta の木の型 11 の記録。値の最初の 8 が xid) */

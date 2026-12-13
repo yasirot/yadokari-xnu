@@ -268,6 +268,10 @@ ydk_halt_restart(unsigned int type)
 	} else {
 		return -1;
 	}
+	if (code != YDK_HALT_PANIC) {
+		extern void ydk_user_halt_report(void);
+		ydk_user_halt_report(); /* user_ydk.c: syscall の表 (ydk_scstat) と帳簿の数 */
+	}
 	ydk_kprintf_flush();
 	ydk_host->halt(code);
 	__builtin_unreachable();

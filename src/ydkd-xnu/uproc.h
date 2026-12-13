@@ -51,6 +51,8 @@ extern volatile int32_t uproc_poll_seen;
 int32_t uproc_take(int32_t upid, int32_t utid, struct ydk_uevent *ev);
 /* 共有キャッシュのビュー (host ops 版 24 の ushadow_sync。shadow.c の区画を ydkproc に置く) */
 int32_t uproc_shadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va, uint64_t size, uint8_t *holes);
+/* 版 38: 無名メモリの Windows ネイティブ委譲 (ydk_win_anon=1) */
+int32_t uproc_win_anon(uint32_t op, int32_t upid, uint64_t va, uint64_t size, uint64_t arg);
 void uproc_shadow_perf_dump(double tsc_per_us);
 /* YDK_DSCWS=1: 生きている全部の ydkproc の影のビューで触ったページを数えて出す (入力の項目 W<label>。shadow.h) */
 void uproc_dscws_scan(const char *label);
@@ -58,6 +60,8 @@ void uproc_dscws_scan(const char *label);
 void uproc_names_mark(const char *label);
 /* 名前の合う ydkproc の枠ごとの状態と、最後に渡した時のユーザーの rbp の鎖を出す (入力の項目 K<名前>) */
 void uproc_chain_dump(const char *name);
+/* 調べ: その名前の ydkproc が新しくできたら、主スレッドを止めて rip と鎖を見本に取る (入力の項目 X<名前>) */
+void uproc_prof_start(const char *name);
 /* トラップをデバッガーの口で受けるか (YDK_TRAP=debug) */
 int uproc_trap_debug(void);
 /*

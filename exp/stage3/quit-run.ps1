@@ -21,9 +21,16 @@
 #   -Settle: Dock が出てから開き始めるまでの秒 (0 ならログインの直後の重い時に開く)。-Open: 窓が出そろうのを待つ上限の秒
 # 全部入りの typing-run.ps1 は 5 分かかる。こちらは 3 分ほど
 param([string]$App = 'Safari', [int]$Launches = 2, [double]$Open = 30, [double]$Line = 1.0, [int]$Settle = 30,
-	[string[]]$Base = @('20261204-124803', '20261204-123003'), [int]$MaxWait = 900, [ValidateSet('debug', 'veh')][string]$Trap = 'debug',
-	[string]$BootArgs = '')
+	[string[]]$Base = @('20261204-124803', '20261204-123003'), [int]$MaxWait = 900, [ValidateSet('debug', 'veh', 'hybrid')][string]$Trap = 'debug',
+	[string]$BootArgs = '', [switch]$NoPerf, [ValidateSet('agent', 'keys')][string]$Launch = 'agent')
+# -NoPerf: -Perf (YDK_PERF と ydk_pfkind=*) を付けない。窓の秒だけを測る (12-12: 測りの上乗せを見るため。区間の内訳は出ない)
+# -Launch agent (12-12 から既定): ホストから開く。YDK_GUEST_RUN=1 で起こし、入力のファイルの項目 R で「open -a <-App>」を頼み、
+#   ゲストの ydkclip (tools/guest/ydkclip。12-12 の版を入れておく) が /bin/sh -c で起こす。Spotlight もターミナルも打つ字も使わない。
+#   開く時間は ydkclip がコマンドを取った時刻 (記録の run-ack.txt) から測る。-Launch keys は前の形 (⌘Space → Terminal → 打つ → Return
+#   から測る。12-12 より前の回と比べる時)。2 つの形の秒はそのままは比べない (起こし方が違う)
 $ErrorActionPreference = 'Stop'
+# pwsh -File で -Base a,b と渡すとカンマの並びが 1 つの文字列になり、比べが空振りした (20261213-113143)。ここで割る
+$Base = @($Base | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 Set-Location (Resolve-Path "$PSScriptRoot\..\..")
 if (Get-Process ydkd-xnu -ErrorAction SilentlyContinue) { throw 'ydkd-xnu がもう動いている' }
 $auto = $false
@@ -100,8 +107,10 @@ function Get-Diff($a, $b, [int]$Row0 = 0, [int]$Col0 = 0) {
 }
 function Get-GridNow { $b = Get-Shot; if (-not $b) { return $null }; $g = Get-Grid $b; $b.Dispose(); , $g }
 $old = @(Get-ChildItem 'build\logs\daily' -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
-$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Fast', '-Perf', '-Trap', $Trap)
+$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Fast', '-Trap', $Trap)
+if (-not $NoPerf) { $sa += '-Perf' }
 if ($BootArgs) { $sa += @('-BootArgs', "`"$BootArgs`"") }
+if ($Launch -eq 'agent') { $env:YDK_GUEST_RUN = '1' } else { Remove-Item Env:YDK_GUEST_RUN -ErrorAction SilentlyContinue }
 $proc = Start-Process pwsh -ArgumentList $sa -PassThru
 $log = $null; $t0 = $null
 for ($i = 0; $i -lt 300 -and -not ($log -and $t0); $i++) {
@@ -129,18 +138,39 @@ function Read-Con($c) {
 	, $out
 }
 function Close-Con($c) { $c.rd.Dispose(); $c.fs.Dispose() }
+# ydkclip がコマンドを取った時刻 (ydkd-xnu が run-ack.txt に書く「番号 FILETIME」)。番号 $Id の行が $Wait 秒のうちに出なければ $null
+$ack = Join-Path $log.FullName 'run-ack.txt'
+function Wait-Ack([int]$Id, [double]$Wait) {
+	$w0 = Get-Date
+	while (((Get-Date) - $w0).TotalSeconds -lt $Wait) {
+		if (Test-Path $ack) {
+			foreach ($l in (Get-Content $ack -ErrorAction SilentlyContinue)) {
+				if ($l -match "^$Id (\d+)$") { return [DateTime]::FromFileTimeUtc([long]$Matches[1]).ToLocalTime() }
+			}
+		}
+		Start-Sleep -Milliseconds 10
+	}
+	$null
+}
 
 # 開く: open -a を打ち、Return から「窓が出た」「出そろった」までの秒。Return の直前に印 o<回>
 function Measure-Open([int]$n) {
 	$r = @{ n = $n; win = $null; done = $null; proc = $null; gpu = $null; why = '' }
-	Send-In ('topen -a ' + $App) 1.0
+	if ($Launch -eq 'keys') { Send-In ('topen -a ' + $App) 1.0 }
 	$refB = Get-Shot
 	if (-not $refB) { $r.why = 'Reims の窓が写せない'; return $r }
 	$ref = Get-Grid $refB; Save-Shot $refB "o$n-ref"; $refB.Dispose()
 	$c = Open-Con; $tl = New-Object System.Collections.Generic.List[string]
 	Send-In "Mo$n" 0.3
-	$e0 = Get-Date
-	Add-Content -Path $in -Value 'd1c;u1c'
+	if ($Launch -eq 'keys') {
+		$e0 = Get-Date
+		Add-Content -Path $in -Value 'd1c;u1c'
+	} else {
+		# 頼んだのは $n 番目のコマンド (R はこの台本だけが送る)。ydkclip は 0.1 秒おきに聞きに来る
+		Add-Content -Path $in -Value ('Ropen -a ' + $App)
+		$e0 = Wait-Ack $n 5
+		if (-not $e0) { Close-Con $c; $r.why = 'ydkclip が 5 秒でコマンドを取らない'; return $r }
+	}
 	$prev = $ref; $prevB = $null; $still = 0; $stillAt = 0.0; $next = 0.0
 	$winB = $null; $prewinB = $null; $doneB = $null
 	$pApp = [regex]::Escape($App)
@@ -241,7 +271,13 @@ if ($dock) {
 		# 押してやり直す (6 回まで)。ターミナルの窓は 1280x800 では右下に出るので、右下の箱の点の半分が変わった時を「出た」とする
 		$try = 0; $termGpu = $null; $term = $null; $s0 = Get-Date; $spot = $null
 		$row0 = [int]($GY * 0.82); $col0 = [int]($GX * 0.82)
-		while (-not $termGpu -and $try -lt 6) {
+		if ($Launch -eq 'agent') {
+			# ydkclip が初めて聞きに来た印 (番号 0)。ログインで起きる LaunchAgent なので、Dock の後はふつう来ている
+			$ready = Wait-Ack 0 60
+			if (-not $ready) { throw 'ydkclip が 60 秒で聞きに来ない (12-12 の版の ydkclip が入っていない?)' }
+			Write-Host "ydkclip が聞きに来た ($($ready.ToString('HH:mm:ss.fff')))"
+		}
+		while ($Launch -eq 'keys' -and -not $termGpu -and $try -lt 6) {
 			$try++
 			if ($try -gt 1) { Send-In 'd01;u01' 0.5 }
 			$spot = ((Get-Date) - $s0).TotalSeconds
@@ -261,13 +297,15 @@ if ($dock) {
 			}
 			Close-Con $c
 		}
-		Send-In 'Mtw' 0.2
-		$f2 = { param($v) if ($null -ne $v) { '{0:N2} 秒' -f $v } else { '出ない' } }
-		Write-Host ("ターミナル: {0} 回目の ⌘Space (初めの ⌘Space から {1:N1} 秒後) で開いた。Return から GPU の口 {2}、窓 {3}" -f $try, $spot, (& $f2 $termGpu), (& $f2 $term))
-		Save-Reims 'term'
-		if (-not $termGpu) { throw 'ターミナルが開かない' }
-		# シェルの入力待ちまで (打った字は端末が貯めるので短くてよい)
-		Start-Sleep ([Math]::Min(10, [Math]::Max(3, $Settle)))
+		if ($Launch -eq 'keys') {
+			Send-In 'Mtw' 0.2
+			$f2 = { param($v) if ($null -ne $v) { '{0:N2} 秒' -f $v } else { '出ない' } }
+			Write-Host ("ターミナル: {0} 回目の ⌘Space (初めの ⌘Space から {1:N1} 秒後) で開いた。Return から GPU の口 {2}、窓 {3}" -f $try, $spot, (& $f2 $termGpu), (& $f2 $term))
+			Save-Reims 'term'
+			if (-not $termGpu) { throw 'ターミナルが開かない' }
+			# シェルの入力待ちまで (打った字は端末が貯めるので短くてよい)
+			Start-Sleep ([Math]::Min(10, [Math]::Max(3, $Settle)))
+		}
 		for ($n = 1; $n -le $Launches; $n++) {
 			$o = Measure-Open $n; $opens += $o
 			if (-not $o.win) { break }
@@ -301,8 +339,8 @@ $pl = Join-Path $log.FullName 'play-1.log'
 $fmt = { param($v) if ($null -ne $v) { '{0:N2} 秒' -f $v } else { '-' } }
 $out = New-Object System.Collections.Generic.List[string]
 $out.Add("記録: $($log.FullName) (アプリ $App、閉じる方の合格の線 $Line 秒、比べる回 $($Base -join '、'))")
-$out.Add('0. 開く (Return から。1 回目は起動して初めて):')
-if ($dock) {
+$out.Add($(if ($Launch -eq 'agent') { '0. 開く (ホストから。ydkclip がコマンドを取った時から。1 回目は起動して初めて):' } else { '0. 開く (Return から。1 回目は起動して初めて):' }))
+if ($dock -and $Launch -eq 'keys') {
 	$out.Add(("   Dock の印から {0} 秒 + 2 秒後に初めの ⌘Space。ターミナルは {1} 回目の ⌘Space ({2:N1} 秒後) で開いた。Return から GPU の口 {3}、窓 {4}" -f $Settle, $try,
 		$spot, (& $fmt $termGpu), (& $fmt $term)))
 }

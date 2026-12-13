@@ -6,8 +6,9 @@
 #   1. NVRAM の efi-boot-device (efi-boot-next があればそちら) から、ボリュームの UUID と boot.efi の道を取る
 #   2. そのボリューム (UUID で引く。名前は段ごとに変わる) の、boot.efi の横の com.apple.Boot.plist を読む
 #   3. Kernel Flags に auth-root-dmg=file:///<道> があれば: Root UUID のボリュームから dmg を取り出し、dmg の SHA-256 で引く
-#      作り置きの一式 (<イメージの横>\fw-cache\<ハッシュの頭>\basesystem.img と patch\) を使い、残りの Kernel Flags と
-#      ydk_bootuuid=<Root UUID> (本物の boot.efi は Root UUID を /chosen の boot-uuid に置く) で play.ps1 を起こす。
+#      作り置きの一式 (<イメージの横>\fw-cache\<ハッシュの頭>\basesystem.img と patch\) を使い、残りの Kernel Flags で
+#      play.ps1 を起こす。Kernel Flags に -restore がある時 (seal のフェーズ) だけ ydk_bootuuid=<Root UUID> も足す (本物の
+#      boot.efi は Root UUID を /chosen の boot-uuid に置く。OS の書き込みのフェーズに足すとインストールが失敗する。下の注釈)。
 #      UDIF の dmg は tools/mkbaseimg.sh (mkrecovery.sh の中)、生の APFS は tools/mkgptimg.py で GPT に包む
 #   4. auth-root-dmg が無く Kernel Flags がある (12-04 に見たのは -bsdmgroot だけ。入れた macOS の初めての起動で、XNU が
 #      同じイメージの Recovery の BaseSystem.dmg にルートを移して Data を作る): tools/start-macos.ps1 -WithBaseSystem
@@ -78,8 +79,10 @@ function Get-RootSet([string]$dmg) {
 	[void]$fs.Seek(-512, 'End'); $tail = New-Object byte[] 4; [void]$fs.Read($tail, 0, 4); $fs.Close()
 	if ([Text.Encoding]::ASCII.GetString($head, 32, 4) -eq 'NXSB') {
 		Note "生の APFS なので GPT に包む: $dmg"
-		python -I (Join-Path $repo 'tools\mkgptimg.py') $dmg "$dir\basesystem.img"
-		if ($LASTEXITCODE) { throw 'mkgptimg.py が失敗' }
+		# 出力は Note に回す (そのまま出すと関数の戻り値に混ざり、-RecoveryDir が System.Object[] になった。12-08)
+		$o = @(python -I (Join-Path $repo 'tools\mkgptimg.py') $dmg "$dir\basesystem.img" 2>&1)
+		if ($LASTEXITCODE) { throw "mkgptimg.py が失敗: $($o -join ' ')" }
+		foreach ($l in $o) { Note "  mkgptimg: $l" }
 	} elseif ([Text.Encoding]::ASCII.GetString($tail) -ne 'koly') { throw "dmg の形が分からない: $dmg" }
 	$bash = Find-MsysBash
 	$z = (Get-Command 7z -ErrorAction SilentlyContinue).Source
@@ -136,7 +139,11 @@ if ($FakeSandbox) { $sa += '-FakeSandbox' }
 	$dmgPath = [Uri]::UnescapeDataString($m.Groups[1].Value)
 	$rest = (($flags -replace 'auth-root-dmg=\S+', '') -replace '\s+', ' ').Trim()
 	$rootVol = Get-VolumeName $rootUuid
-	$bootArgs = "$rest ydk_bootuuid=$rootUuid"
+	# ydk_bootuuid (/chosen の boot-uuid) は seal のフェーズ (-restore。SU の RAM disk) だけに渡す。OS の書き込みのフェーズ
+	# (autoinstall-msu) に渡すと、apfs_boot_util が入れる先を起動のコンテナと見て VM と Preboot を付け、VM は「system mount」で
+	# 外せない。インストーラーが VM ボリュームを消せずに「Install Failed」になった (12-08、plan-install.md の「稽古 (12-08)」)。
+	# 12-04 に手で通した OS の書き込みのフェーズも渡していなかった
+	$bootArgs = if ($flags -match '(^|\s)-restore(\s|$)') { "$rest ydk_bootuuid=$rootUuid" } else { $rest }
 	$a = @('-RecoveryGui', '-NoRestart', '-RecoveryDir', '<一式>', '-TargetDisk', $Image, '-NvramFile', (Resolve-Path $Nvram).Path,
 		'-RootDev', 'disk2s1', '-Cpus', $Cpus, '-Mem', $Mem)
 	if ($SmbiosFile) { $a += @('-SmbiosFile', (Resolve-Path $SmbiosFile).Path) }

@@ -69,6 +69,16 @@ if ($dock) {
 	try {
 		# Spotlight でターミナル (quit-run.ps1 と同じ。15 秒のうちにターミナルの GPU の口の行が出なければ Escape してやり直す)
 		$try = 0; $termGpu = $false
+		# ログインの時にターミナルが前回から復元されて開いていると、⌘Space で前に出るだけで GPU の口の行は出ない (12-11 の 085018)。
+		# その時は 1 回の ⌘Space で前に出したとみなす
+		$termOpen = [bool](@(Read-Shared $con) -match 'RGFX: newUserClient .* from Terminal\[')
+		if ($termOpen) {
+			Send-In 'de05b;d39;u39;ue05b' 1.5
+			Send-In 'tTerminal' 1.5
+			Send-In 'd1c;u1c' 3
+			$try = 1; $termGpu = $true
+			Write-Host 'ターミナルはログインの時から開いていた (⌘Space で前に出した)'
+		}
 		while (-not $termGpu -and $try -lt 6) {
 			$try++
 			if ($try -gt 1) { Send-In 'd01;u01' 0.5 }
@@ -87,7 +97,8 @@ if ($dock) {
 		Write-Host "ターミナル: $try 回目の ⌘Space で開いた"
 		Start-Sleep ([Math]::Min(10, [Math]::Max(3, $Settle)))
 		$base = Get-SimIngest
-		Send-In "txcrun simctl bootstatus $Udid -b" 1
+		# caffeinate -di: 待つ間に画面が眠ってロックされると、終わりのシステム終了が効かない (12-09 の 010741)
+		Send-In "tcaffeinate -di xcrun simctl bootstatus $Udid -b" 1
 		Send-In 'Msim' 0.2
 		Add-Content -Path $in -Value 'd1c;u1c'
 		$simStart = Get-Date
@@ -107,7 +118,15 @@ if ($dock) {
 		Write-Host "測っている途中で転んだ: $_ ($($_.InvocationInfo.ScriptLineNumber) 行目)"
 	}
 	Send-In 'Mend' 2
+	# ターミナルで bootstatus が動いたままだと「"ターミナル"を終了できなかったため、システム終了できませんでした」で止まる (12-09 の
+	# 003429)。先に Ctrl+C で止め、90 秒たっても終わらなければ Return (確かめの窓の既定のボタン) を送ってやり直す
+	Send-In 'd1d;d2e;u2e;u1d' 2
 	Add-Content -Path $in -Value 'S'
+	for ($k = 0; $k -lt 3 -and -not $proc.WaitForExit(90000); $k++) {
+		Write-Host "システム終了がまだ終わらない ($($k + 1) 回目)。Return を送って S をやり直す"
+		Send-In 'd1c;u1c' 3
+		Add-Content -Path $in -Value 'S'
+	}
 }
 $proc.WaitForExit(600000) | Out-Null
 }

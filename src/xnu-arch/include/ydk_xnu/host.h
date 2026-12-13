@@ -18,7 +18,7 @@
 
 #define YDK_SYSV __attribute__((sysv_abi))
 
-#define YDK_HOST_OPS_VERSION 35
+#define YDK_HOST_OPS_VERSION 38
 
 /* CPU の数の上限 (XNU の x86 の MAX_CPUS と同じ) */
 #define YDK_MAX_CPUS 64
@@ -95,6 +95,7 @@ struct ydk_input_event; /* 版 19 (下) */
 struct ydk_shadow_desc; /* 版 24 (下) */
 
 struct ydk_share_req; /* 版 30 (下で定義) */
+struct ydk_disk_req; /* 版 37 (下で定義) */
 struct ydk_host_ops {
 	uint32_t size;          /* sizeof(struct ydk_host_ops) */
 	uint32_t version;       /* YDK_HOST_OPS_VERSION */
@@ -369,7 +370,41 @@ struct ydk_host_ops {
 	 */
 	int64_t (YDK_SYSV *blob_get)(const char *name, void *buf, uint64_t len);
 	int64_t (YDK_SYSV *blob_put)(const char *name, const void *buf, uint64_t len);
+	/*
+	 * 版 36 (band。internal/design/shared-translation.md の 3.3): 影の番号 sid の共有キャッシュのページを、arch 層が物理番地の
+	 * 決まった所 (band) に page-in させる。gpa は粒ごとの物理番地 (0 は band でない)、valid は粒ごとの 16 ビット (中身が
+	 * 揃ったページ) が ngran 個、その後ろに書き換え済みのページの 16 ビットが ngran 個 (どちらも arch 層が書き、ホストは読むだけ)、
+	 * さらに後ろに書き換えの要るページの 16 ビットが ngran 個 (ホストが shadow_band の時に書く)。ホストは 16 ページとも揃った粒を
+	 * ゲストの物理メモリのセクションのビューで置く (影のファイルを使わない)。maps は arch 層の配列 (desc の mapping ごとに 2 個)
+	 * で、ホストが mapping の中身のファイルの番号 (DSC_REF が返す番号。band に入れない mapping は UINT64_MAX) とそのファイルの中の
+	 * 位置を書く。ホストが band を知らなければ -1
+	 */
+	int32_t (YDK_SYSV *shadow_band)(int32_t sid, uint64_t gpa, uint64_t valid, uint32_t ngran, uint64_t maps);
+	/*
+	 * 版 37: 非同期ディスク I/O (ydk_disk_async=1/2。src/ydkd-xnu/hostdisk.c、src/xnu-arch/disk_ydk.c)。
+	 * disk_io_submit がホストのワーカーに I/O を投げて即座に 0 (満杯なら -2) を返し、XNU のスレッドは thread_block で
+	 * vCPU を解放して待つ。完了するとホストが *disk_mailbox を増やして CPU 0 を起こし、arch 層は割り込みで disk_io_poll
+	 * を引いてスレッドを起こす
+	 */
+	volatile int32_t *disk_mailbox;
+	int32_t (YDK_SYSV *disk_io_submit)(const struct ydk_disk_req *req);
+	int32_t (YDK_SYSV *disk_io_poll)(uint32_t *tag, int32_t *ret);
+	/*
+	 * 版 38: 無名メモリの Windows ネイティブ委譲 (ydk_win_anon=1。src/ydkd-xnu/uproc.c、src/xnu-arch/user_ydk.c)。
+	 * 純粋な MAP_PRIVATE | MAP_ANON 領域を ydkproc の VirtualAllocEx(MEM_RESERVE|MEM_COMMIT) に直接委譲する。
+	 * op は YDK_WANON_*
+	 */
+	int32_t (YDK_SYSV *win_anon)(uint32_t op, int32_t upid, uint64_t va, uint64_t size, uint64_t arg);
 };
+
+/* 版 38: win_anon の操作 */
+#define YDK_WANON_ALLOC   1 /* [va, va+size) に VirtualAllocEx。arg = YDK_PROT_*。成功 0、衝突 -2 */
+#define YDK_WANON_FREE    2 /* [va, va+size) を解放 (全一致は MEM_RELEASE、部分は spill して MEM_RELEASE) */
+#define YDK_WANON_PROTECT 3 /* [va, va+size) の保護変更 (EXEC 含むなら spill して MEM_RELEASE)。arg = YDK_PROT_* */
+#define YDK_WANON_READ    4 /* [va, va+size) を arg (ホスト番地) へ読む。対象なら 0、対象外なら 1 */
+#define YDK_WANON_WRITE   5 /* arg (ホスト番地) から [va, va+size) へ書く。対象なら 0、対象外なら 1 */
+#define YDK_WANON_EVICT   6 /* [va, va+size) (両方 0 なら全チャンク) を spill して MEM_RELEASE */
+#define YDK_WANON_PULL    7 /* spill 済み 4KB を 1 枚取り出す (va に *out_va のホスト番地、arg に 4KB バッファ)。あれば 1、無ければ 0 */
 
 /*
  * 画面 (fb_pa) と起動時の kext (bootkexts_pa) は boot_args の 32 ビットの欄で渡すので、ホストは物理メモリの上端 (RAM
@@ -404,6 +439,11 @@ struct ydk_shadow_map {
 };
 /* 版 26: スライドを当てた __DATA_CONST (中身が shadow_open に渡したスライドで決まる。arch 層が見本で確かめる) */
 #define YDK_SHADOW_MAP_DC 1
+/*
+ * 12-11 (simshadow): iOS シミュレーターのキャッシュの書ける mapping (__DATA_CONST) を写しの中身のまま読むだけで置く。
+ * dyld_sim が書いたページは私的な写しになり、arch 層の take が穴にする。その穴は __DATA_CONST と同じく「影をやめる」の数に入れない
+ */
+#define YDK_SHADOW_MAP_RAW 2
 #define YDK_SHADOW_MAXCHECK 24
 struct ydk_shadow_desc {
 	uint8_t uuid[16];
@@ -559,6 +599,16 @@ struct ydk_hdisk {
 	uint64_t size;          /* バイト数 (512 の倍数) */
 	uint32_t readonly;      /* 1 なら書けない (--disk=ファイル:ro) */
 	uint32_t flags;         /* 版 23: YDK_HDISK_* */
+};
+/* 版 37: 非同期ディスク I/O の要求 */
+struct ydk_disk_req {
+	uint32_t tag;
+	uint32_t idx;
+	uint32_t write;
+	uint32_t pad;
+	uint64_t off;
+	uint64_t buf;           /* ホストの番地 (ydk_host_addr) */
+	uint64_t len;
 };
 /* 版 23: disk_unmap で穴を開けられる (書けて、ホストのファイルが疎)。疎でないファイルに穴を開けると 0 を本当に書くので立てない */
 #define YDK_HDISK_UNMAP 1

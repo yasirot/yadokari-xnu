@@ -45,7 +45,8 @@ Apple とは関係がありません。このリポジトリには Apple のバ�
 ## 本物の Mac と違う所
 
 - **AMFI、Sandbox、Quarantine** は、既定で KDK の Apple の kext を読み込みます。読み込まない時 (Recovery とインストールの
-  段、ランチャーで外した時) は代役が動き、署名、Sandbox、隔離の確かめを**何もしません**
+  段、ランチャーで外した時) は代役が動き、署名、Sandbox、隔離の確かめを**何もしません**。本物の Sandbox でも、GPU の
+  bundle を実行の形で写すのだけは、Sandbox が断っても通します (Safari の WebGL のため)
 - **SIP はすべて許しています**。本物の Mac の `csrutil disable` より広い形です
 - コードの書き換えのため、ゲストでファイルを読むと書き換えた後の中身が返ります。`codesign -v` などは、dyld や共有
   キャッシュを「署名が合わない」と見ます

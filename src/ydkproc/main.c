@@ -33,6 +33,7 @@
 #include "../ydkd-xnu/gstramp.h"
 #include "../core/x86dec.h"
 #include <string.h>
+#include <io.h>
 #include <intrin.h>
 #include <cpuid.h>
 #include <stddef.h>
@@ -40,6 +41,8 @@
 static struct ydk_ushared *sh;
 static struct ydk_umailbox *mb;
 static DWORD tls_slot;
+static uint64_t sys_spin_ticks;
+static DWORD hctx_ex_len;
 
 /* x86 のトラップの番号 (osfmk/i386/trap.h) と、ページフォルトの誤りの印 */
 #define T_DIVIDE_ERROR 0
@@ -82,8 +85,25 @@ static void regs_to_ctx(const struct ydk_uregs *r, CONTEXT *c)
  * ゲストへ戻るのも host_wait がする。ゲストのスタックは、渡した後は Windows の側からは触らない
  */
 static CONTEXT hctx[YDK_USLOTS];
+static PCONTEXT hctx_ex[YDK_USLOTS]; /* CONTEXT_XSTATE 付き (YMM0..YMM15 を壊さず復元する) */
+static uint8_t hctx_has_ex[YDK_USLOTS];
 static uint64_t hstack[YDK_USLOTS];
 static int htrap[YDK_USLOTS]; /* 1: VEH がトラップを枠に書いた (host_wait がカーネルに渡す) */
+
+static void hctx_init_slot(int idx)
+{
+	if (hctx_ex[idx] || !hctx_ex_len)
+		return;
+	void *mem = VirtualAlloc(NULL, (hctx_ex_len + 4095) & ~4095u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+	if (!mem)
+		return;
+	PCONTEXT pc = NULL;
+	DWORD len = hctx_ex_len;
+	if (InitializeContext(mem, CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_XSTATE, &pc, &len))
+		hctx_ex[idx] = pc;
+	else
+		VirtualFree(mem, 0, MEM_RELEASE);
+}
 
 /* カーネルに渡して待ち、書き戻されたレジスタでゲストへ戻る (ホストのスタックで動く) */
 static void __attribute__((noreturn)) host_wait(int idx)
@@ -100,16 +120,12 @@ static void __attribute__((noreturn)) host_wait(int idx)
 			SetEvent((HANDLE)(uintptr_t)sh->wake_child);
 	}
 	/* 答え (state が US_USER) を少しの間、空回りで待ち、来なければイベントで眠る (ushared.h の YDK_SPIN_US) */
-	if (s->state != US_USER) {
+	if (s->state != US_USER && sys_spin_ticks) {
 		InterlockedExchange((volatile LONG *)&s->child_spinning, 1);
-		LARGE_INTEGER f, t0, t;
-		QueryPerformanceFrequency(&f);
-		QueryPerformanceCounter(&t0);
-		int64_t limit = f.QuadPart * YDK_SPIN_US / 1000000;
+		uint64_t t0 = tsc_now();
 		do {
 			YieldProcessor();
-			QueryPerformanceCounter(&t);
-		} while (s->state != US_USER && t.QuadPart - t0.QuadPart < limit);
+		} while (s->state != US_USER && tsc_now() - t0 < sys_spin_ticks);
 		InterlockedExchange((volatile LONG *)&s->child_spinning, 0);
 	}
 	while (s->state != US_USER)
@@ -121,7 +137,11 @@ static void __attribute__((noreturn)) host_wait(int idx)
 		s->sum_resume += tsc_now() - s->t_run;
 		s->t_post = 0;
 	}
-	CONTEXT *c = &hctx[idx];
+	if (s->fresh_fp) {
+		s->fresh_fp = 0;
+		hctx_has_ex[idx] = 0;
+	}
+	CONTEXT *c = (hctx_has_ex[idx] && hctx_ex[idx]) ? hctx_ex[idx] : &hctx[idx];
 	regs_to_ctx(&s->regs, c);
 	/* VEH の口: スレッドの TSD の基点を TEB の TlsSlots[63] に (%gs のトランポリンが読む) */
 	__writegsqword(YDK_TSD_TEB_OFFSET, s->regs.gsbase);
@@ -144,9 +164,15 @@ static void trap_to_kernel(int idx, CONTEXT *c, uint32_t kind, uint32_t code, ui
 	s->code = code;
 	s->addr = addr;
 	s->err = err;
-	/* 浮動小数点 (XMM と MXCSR) も戻す。XSTATE (YMM の上半分) は CONTEXT の外にあるので戻さない */
-	hctx[idx] = *c;
-	hctx[idx].ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
+	/* XSTATE (YMM0..YMM15 の上半分) を含めて丸ごと退避・復元し、AVX2 ループ中のページフォルトでも壊さない */
+	hctx_has_ex[idx] = 0;
+	if (hctx_ex[idx] &&
+	    CopyContext(hctx_ex[idx], CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_XSTATE, c)) {
+		hctx_has_ex[idx] = 1;
+	} else {
+		hctx[idx] = *c;
+		hctx[idx].ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
+	}
 	htrap[idx] = 1;
 	/* 関数の入口と同じ形: rsp + 8 が 16 の倍数で、その上に 32 バイトの home の領域 */
 	c->Rsp = (hstack[idx] & ~(uint64_t)15) - 40;
@@ -344,6 +370,12 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
 	EXCEPTION_RECORD *er = ep->ExceptionRecord;
 	if (rzc)
 		rz_count(ep);
+	/* YDK_ULOCK_LOCAL: ulock アドレスの安全な読み取りで AV したら失敗ラベルへ戻す */
+	if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && sh->ulock_probe_lo &&
+	    c->Rip >= sh->ulock_probe_lo && c->Rip < sh->ulock_probe_hi) {
+		c->Rip = sh->ulock_probe_fail;
+		return EXCEPTION_CONTINUE_EXECUTION;
+	}
 	{
 		struct ydk_uslot *s = &sh->slot[idx];
 		s->nexc++;
@@ -432,22 +464,66 @@ struct ydk_sysblk {
 	uint64_t hstack;        /* 8: ホストのスタックの上端 (16 の倍数) */
 	uint64_t spin_ticks;    /* 16: 空回りの長さ (rdtsc の数) */
 	uint8_t *xsave;         /* 24: xsave の置き場 (64 の倍数) */
-	int idx;
+	int idx;                /* 32 */
+	int local_ok;           /* 36: sys_slow(3) がローカルで完結したら 1 */
+	uint32_t learn_sc;      /* 40: XNU から戻ったらキャッシュに覚える syscall 番号 */
+	uint32_t pad_sc;
+	uint64_t cached_tid;    /* 48: thread_selfid のキャッシュ (0 は未学習) */
 };
 _Static_assert(offsetof(struct ydk_uslot, regs) == 40, "ydk_uslot.regs");
 _Static_assert(offsetof(struct ydk_uregs, rip) == 128 && offsetof(struct ydk_uregs, rflags) == 136, "ydk_uregs");
-_Static_assert(offsetof(struct ydk_sysblk, hstack) == 8 && offsetof(struct ydk_sysblk, xsave) == 24, "ydk_sysblk");
+_Static_assert(offsetof(struct ydk_sysblk, hstack) == 8 && offsetof(struct ydk_sysblk, xsave) == 24 &&
+	       offsetof(struct ydk_sysblk, local_ok) == 36, "ydk_sysblk");
 _Static_assert(YDK_SYS_TEB_BLK == 0x1668 && YDK_SYS_TEB_RIP == 0x1670 && YDK_TSD_TEB_OFFSET == 0x1678, "TEB");
 
 static struct ydk_sysblk sysblk[YDK_USLOTS];
-static uint64_t sys_spin_ticks;
 static uint32_t xsave_size;
 /* 浮動小数点の初めの形 (xsave の形。XSTATE_BV が 0 で、MXCSR だけ 0x1F80)。使い回したスレッドの最初の戻りで xrstor する */
 static uint8_t *fresh_xsave;
 typedef LONG(NTAPI *nt_set_event_fn)(HANDLE, LONG *);
 typedef LONG(NTAPI *nt_wait_fn)(HANDLE, BOOLEAN, LARGE_INTEGER *);
+typedef BOOL(WINAPI *wait_on_addr_fn)(volatile VOID *, PVOID, SIZE_T, DWORD);
+typedef VOID(WINAPI *wake_by_addr_fn)(PVOID);
 static nt_set_event_fn nt_set_event;
 static nt_wait_fn nt_wait;
+static wait_on_addr_fn fn_wait_on_addr;
+static wake_by_addr_fn fn_wake_single;
+static wake_by_addr_fn fn_wake_all;
+
+/* プロセス内不変メタデータ syscall キャッシュ (YDK_SYSCALL_CACHE=1/2) */
+static volatile uint32_t sc_mask;
+static uint64_t sc_vals[8]; /* 0:pid, 1:ppid, 2:uid, 3:euid, 4:gid, 5:egid, 6:issetugid */
+
+/* プロセス内 ulock 待機ハッシュバケット (YDK_ULOCK_LOCAL=1/2) */
+#define ULOCK_BUCKETS 4096
+static volatile int32_t ulock_waiters[ULOCK_BUCKETS];
+static volatile uint8_t ulock_xnu_ever[ULOCK_BUCKETS];
+
+/* 安全な 32/64-bit メモリ読み取り (AV 時は debugger/VEH が ydk_ulock_probe_fail へ飛ばす) */
+__asm__(".text\n"
+	".globl ydk_ulock_probe_lo\n"
+	".globl ydk_ulock_probe_hi\n"
+	".globl ydk_ulock_probe_fail\n"
+	".globl ydk_probe_u32\n"
+	".globl ydk_probe_u64\n"
+	"ydk_ulock_probe_lo:\n"
+	"ydk_probe_u32:\n"
+	"\tmovl (%rcx), %eax\n"
+	"\tmovl %eax, (%rdx)\n"
+	"\tmovl $1, %eax\n"
+	"\tret\n"
+	"ydk_probe_u64:\n"
+	"\tmovq (%rcx), %rax\n"
+	"\tmovq %rax, (%rdx)\n"
+	"\tmovl $1, %eax\n"
+	"\tret\n"
+	"ydk_ulock_probe_hi:\n"
+	"ydk_ulock_probe_fail:\n"
+	"\txorl %eax, %eax\n"
+	"\tret\n");
+extern int ydk_probe_u32(uint64_t addr, uint32_t *out);
+extern int ydk_probe_u64(uint64_t addr, uint64_t *out);
+extern char ydk_ulock_probe_lo[], ydk_ulock_probe_hi[], ydk_ulock_probe_fail[];
 
 #define GRO __attribute__((target("general-regs-only"), used))
 
@@ -486,12 +562,250 @@ GRO int sys_spin(struct ydk_sysblk *b)
 	return s->state != US_USER;
 }
 
-/* 遅い道 (xsave の内側で呼ぶ)。1: イベントを鳴らす、2: 答えを待つ */
+/* ulock 戻り値を s->regs に設定する (ULF_NO_ERRNO 対応) */
+static inline __attribute__((target("general-regs-only"), always_inline)) void
+ulock_set_ret(struct ydk_uslot *s, uint32_t op, int64_t val, int err)
+{
+	uint64_t rf = (s->regs.rflags & 0x240cd4u) | 0x202u; /* CF = 0 */
+	if (err) {
+		if (op & 0x01000000u) { /* ULF_NO_ERRNO */
+			s->regs.gpr[0] = (uint64_t)(-(int64_t)err);
+		} else {
+			s->regs.gpr[0] = (uint64_t)(uint32_t)err;
+			rf |= 1u; /* CF = 1 */
+		}
+	} else {
+		s->regs.gpr[0] = (uint64_t)val;
+	}
+	s->regs.rflags = rf;
+}
+
+/*
+ * XNU に送る前にプロセス内で完結できる syscall を試す (YDK_SYSCALL_CACHE / YDK_ULOCK_LOCAL)。
+ * 戻り値: 0 = 通常通り XNU へ、1 = プロセス内で即完結、2 = xsave 内で sys_slow(b, 3) を呼ぶ
+ */
+GRO int sys_try_local(struct ydk_sysblk *b)
+{
+	struct ydk_uslot *s = b->slot;
+	b->learn_sc = 0;
+	b->local_ok = 0;
+	uint64_t num = s->regs.gpr[0];
+	if ((num >> 24) != 2u) /* BSD syscall (0x2000000) のみ対象 */
+		return 0;
+	uint32_t no = (uint32_t)(num & 0xffffffu);
+
+	/* 1. 不変メタデータキャッシュ (YDK_SYSCALL_CACHE=1/2) */
+	uint32_t scc = sh->sc_cache;
+	if (scc) {
+		int ci = -1;
+		switch (no) {
+		case 20:  ci = 0; break; /* getpid */
+		case 39:  if (scc >= 2) ci = 1; break; /* getppid */
+		case 24:  ci = 2; break; /* getuid */
+		case 25:  ci = 3; break; /* geteuid */
+		case 47:  ci = 4; break; /* getgid */
+		case 43:  ci = 5; break; /* getegid */
+		case 327: ci = 6; break; /* issetugid */
+		case 372: /* thread_selfid (スレッド固有) */
+			if (s->fresh_fp)
+				b->cached_tid = 0; /* 使い回した Windows のスレッドの新しいゲストのスレッド (sys_done で fresh_fp を下ろす前) */
+			if (b->cached_tid) {
+				s->regs.gpr[0] = b->cached_tid;
+				s->regs.rflags = (s->regs.rflags & 0x240cd4u) | 0x202u;
+				s->n_local_sc++;
+				return 1;
+			}
+			b->learn_sc = 372;
+			return 0;
+		case 23: case 183: case 181: case 182: case 126: case 127: /* set*uid / set*gid */
+		case 59: case 244: case 66: /* execve / posix_spawn / vfork */
+			__atomic_store_n(&sc_mask, 0, __ATOMIC_RELEASE);
+			return 0;
+		default:
+			break;
+		}
+		if (ci >= 0) {
+			uint32_t m = __atomic_load_n(&sc_mask, __ATOMIC_ACQUIRE);
+			if (m & (1u << ci)) {
+				s->regs.gpr[0] = sc_vals[ci];
+				s->regs.rflags = (s->regs.rflags & 0x240cd4u) | 0x202u;
+				s->n_local_sc++;
+				return 1;
+			}
+			b->learn_sc = no;
+			return 0;
+		}
+	}
+
+	/* 2. プロセス内 ulock (YDK_ULOCK_LOCAL=1) */
+	uint32_t ul = sh->ulock_local;
+	if (!ul || !fn_wait_on_addr || !fn_wake_single || !fn_wake_all)
+		return 0;
+	if (no != 515 && no != 516 && no != 544)
+		return 0;
+	uint32_t op = (uint32_t)s->regs.gpr[7]; /* rdi */
+	uint64_t addr = s->regs.gpr[6];         /* rsi */
+	uint64_t val = s->regs.gpr[2];          /* rdx */
+	uint32_t base = op & 0xffu;
+	uint32_t fl = op & ~0xffu;
+	/*
+	 * 純粋な UL_COMPARE_AND_WAIT (1) / UL_COMPARE_AND_WAIT64 (5) のみ対象。
+	 * UL_UNFAIR_LOCK (2) は XNU の turnstile・厳密な待機数引き継ぎに依存するため常に XNU へ。
+	 * また ULF_NO_ERRNO (0x01000000) / ULF_WAKE_ALL (0x00000100) 以外のフラグ (SHARED / WORKQ / CANCEL / WAKE_THREAD 等) が
+	 * 付いたアドレスバケットは ulock_xnu_ever[bkt]=1 にして以後は XNU へ通し、wake 取りこぼしによるデッドロックを完全に防ぐ。
+	 */
+	size_t sz = (base == 5u) ? 8 : 4;
+	if (addr < 0x10000ull || addr >= 0x7ff800000000ull || (addr & (sz - 1)))
+		return 0;
+	uint32_t bkt = (uint32_t)((addr >> 2) & (ULOCK_BUCKETS - 1));
+	uint32_t allowed_fl = (no == 516) ? (0x01000000u | 0x00000100u) : (0x01000000u | 0x00020000u | 0x00040000u);
+	if ((base != 1u && base != 5u) || (fl & ~allowed_fl)) {
+		if (no != 516)
+			__atomic_store_n(&ulock_xnu_ever[bkt], 1, __ATOMIC_RELEASE);
+		return 0;
+	}
+	if (__atomic_load_n(&ulock_xnu_ever[bkt], __ATOMIC_ACQUIRE)) {
+		/* このバケットは XNU 待機者が居た履歴がある。ローカル待機者が残っていれば両方起こすため sys_slow 経由 */
+		if (no == 516 && __atomic_load_n(&ulock_waiters[bkt], __ATOMIC_SEQ_CST) > 0)
+			return 2;
+		return 0;
+	}
+
+	if (no == 516) { /* ulock_wake */
+		if (__atomic_load_n(&ulock_waiters[bkt], __ATOMIC_SEQ_CST) <= 0) {
+			if (__atomic_load_n(&ulock_xnu_ever[bkt], __ATOMIC_ACQUIRE))
+				return 0;
+			ulock_set_ret(s, op, 0, 2); /* ENOENT */
+			s->n_local_ulock++;
+			return 1;
+		}
+		return 2; /* WakeByAddress* は xsave 保護下の sys_slow(b, 3) で呼ぶ */
+	}
+
+	/* ulock_wait (515) / ulock_wait2 (544): まず非ブロッキングで値を確認 */
+	if (sz == 4) {
+		uint32_t cur = 0;
+		if (!ydk_probe_u32(addr, &cur)) {
+			__atomic_store_n(&ulock_xnu_ever[bkt], 1, __ATOMIC_RELEASE);
+			return 0; /* 未マップ/不正アドレス: XNU に任せる */
+		}
+		if (cur != (uint32_t)val) {
+			int32_t w = __atomic_load_n(&ulock_waiters[bkt], __ATOMIC_ACQUIRE);
+			ulock_set_ret(s, op, w > 0 ? 1 : 0, 0);
+			s->n_local_ulock++;
+			return 1;
+		}
+	} else {
+		uint64_t cur = 0;
+		if (!ydk_probe_u64(addr, &cur)) {
+			__atomic_store_n(&ulock_xnu_ever[bkt], 1, __ATOMIC_RELEASE);
+			return 0;
+		}
+		if (cur != val) {
+			int32_t w = __atomic_load_n(&ulock_waiters[bkt], __ATOMIC_ACQUIRE);
+			ulock_set_ret(s, op, w > 0 ? 1 : 0, 0);
+			s->n_local_ulock++;
+			return 1;
+		}
+	}
+	return 2;
+}
+
+/* 遅い道 (xsave の内側で呼ぶ)。1: イベントを鳴らす、2: 答えを待つ、3: プロセス内 ulock */
 __attribute__((used)) void sys_slow(struct ydk_sysblk *b, int op)
 {
 	struct ydk_uslot *s = b->slot;
 	if (op == 1) {
 		nt_set_event((HANDLE)(uintptr_t)sh->wake_child, NULL);
+		return;
+	}
+	if (op == 3) {
+		uint32_t no = (uint32_t)(s->regs.gpr[0] & 0xffffffu);
+		uint32_t uop = (uint32_t)s->regs.gpr[7];
+		uint64_t addr = s->regs.gpr[6];
+		uint64_t val = s->regs.gpr[2];
+		uint32_t base = uop & 0xffu;
+		size_t sz = (base == 5u) ? 8 : 4;
+		uint32_t bkt = (uint32_t)((addr >> 2) & (ULOCK_BUCKETS - 1));
+		if (no == 516) { /* ulock_wake */
+			if (uop & 0x00000100u) /* ULF_WAKE_ALL */
+				fn_wake_all((PVOID)(uintptr_t)addr);
+			else
+				fn_wake_single((PVOID)(uintptr_t)addr);
+			if (__atomic_load_n(&ulock_xnu_ever[bkt], __ATOMIC_ACQUIRE)) {
+				/* XNU 待機者が居る可能性があるため XNU 側にも wake を届ける */
+				b->local_ok = 0;
+				return;
+			}
+			ulock_set_ret(s, uop, 0, 0);
+			s->n_local_ulock++;
+			b->local_ok = 1;
+			return;
+		}
+		/* ulock_wait (r10=us) / ulock_wait2 (r10=ns) */
+		uint64_t raw_to = s->regs.gpr[10];
+		uint64_t to_ms = 0;
+		int has_to = 0;
+		if (raw_to) {
+			has_to = 1;
+			to_ms = (no == 544) ? ((raw_to + 999999ull) / 1000000ull) : ((raw_to + 999ull) / 1000ull);
+			if (to_ms == 0)
+				to_ms = 1;
+		}
+		ULONGLONG t0 = has_to ? GetTickCount64() : 0;
+		uint32_t exp32 = (uint32_t)val;
+		uint64_t exp64 = val;
+		void *exp_ptr = (sz == 4) ? (void *)&exp32 : (void *)&exp64;
+		__atomic_add_fetch(&ulock_waiters[bkt], 1, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&s->ulock_abort, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&s->ulock_wait, 1, __ATOMIC_SEQ_CST);
+		int aborted = 0, timed_out = 0;
+		for (;;) {
+			if (__atomic_load_n(&s->ulock_abort, __ATOMIC_ACQUIRE)) {
+				aborted = 1;
+				break;
+			}
+			DWORD slice = 5; /* 5 ms 刻みで uproc_stop の中断要求を確認 */
+			if (has_to) {
+				ULONGLONG elapsed = GetTickCount64() - t0;
+				if (elapsed >= to_ms) {
+					timed_out = 1;
+					break;
+				}
+				uint64_t rem = to_ms - elapsed;
+				if (rem < slice)
+					slice = (DWORD)rem;
+			}
+			BOOL ok = fn_wait_on_addr((volatile VOID *)(uintptr_t)addr, exp_ptr, sz, slice);
+			if (ok)
+				break; /* 値が変わったか wake された */
+			if (GetLastError() != ERROR_TIMEOUT)
+				break;
+			/* スライス時間切れ: 値が変わっていれば抜ける */
+			if (sz == 4) {
+				uint32_t cur = 0;
+				if (!ydk_probe_u32(addr, &cur) || cur != exp32)
+					break;
+			} else {
+				uint64_t cur = 0;
+				if (!ydk_probe_u64(addr, &cur) || cur != exp64)
+					break;
+			}
+		}
+		__atomic_store_n(&s->ulock_wait, 0, __ATOMIC_SEQ_CST);
+		int32_t rem_w = __atomic_sub_fetch(&ulock_waiters[bkt], 1, __ATOMIC_SEQ_CST);
+		if (aborted) {
+			/* uproc_stop が来た: このバケットを XNU 経路へ移し、そのまま XNU へフォールバックしてトラップを届ける */
+			__atomic_store_n(&ulock_xnu_ever[bkt], 1, __ATOMIC_RELEASE);
+			b->local_ok = 0;
+			return;
+		}
+		if (timed_out)
+			ulock_set_ret(s, uop, 0, 60); /* ETIMEDOUT */
+		else
+			ulock_set_ret(s, uop, rem_w > 0 ? 1 : 0, 0);
+		s->n_local_ulock++;
+		b->local_ok = 1;
 		return;
 	}
 	s->n_fast_slept++;
@@ -511,12 +825,27 @@ GRO void sys_done(struct ydk_sysblk *b)
 		s->t_post = 0;
 	}
 	s->n_fast++;
+	if (b->learn_sc && !(s->regs.rflags & 1u)) {
+		uint32_t lsc = b->learn_sc;
+		b->learn_sc = 0;
+		if (lsc == 372) {
+			b->cached_tid = s->regs.gpr[0];
+		} else {
+			int ci = lsc == 20 ? 0 : lsc == 39 ? 1 : lsc == 24 ? 2 : lsc == 25 ? 3 :
+				 lsc == 47 ? 4 : lsc == 43 ? 5 : lsc == 327 ? 6 : -1;
+			if (ci >= 0) {
+				sc_vals[ci] = s->regs.gpr[0];
+				__atomic_fetch_or(&sc_mask, 1u << ci, __ATOMIC_RELEASE);
+			}
+		}
+	}
 	/* CF、PF、AF、ZF、SF、DF、OF と AC、ID (TF と特権の印は入れない。IF は popfq では変わらない) */
 	s->regs.rflags = (s->regs.rflags & 0x240cd5u) | 0x202u;
 	__asm__ volatile("movq %0, %%gs:0x1678" : : "r"(s->regs.gsbase) : "memory");
 	if (s->fresh_fp) {
 		/* 使い回したスレッド: 前のゲストのスレッドの浮動小数点の状態を持ち越さない (新しいスレッドは初めの形で始まる) */
 		s->fresh_fp = 0;
+		b->cached_tid = 0;
 		__asm__ volatile("xrstor64 (%0)" : : "r"(fresh_xsave), "a"(-1), "d"(-1) : "memory");
 	}
 }
@@ -556,6 +885,17 @@ __asm__(".text\n"
 	"\tcld\n"
 	"\tsubq $32, %rsp\n"
 	"\tmovq %r12, %rcx\n"
+	"\tcall sys_try_local\n"
+	"\ttestl %eax, %eax\n"
+	"\tjz 0f\n"
+	"\tcmpl $1, %eax\n"
+	"\tje 3f\n"
+	"\tmovl $3, %r13d\n"
+	"\tcall ydk_sys_slow\n"
+	"\tcmpl $0, 36(%r12)\n"
+	"\tjnz 3f\n"
+	"0:\n"
+	"\tmovq %r12, %rcx\n"
 	"\tcall sys_post\n"
 	"\ttestl %eax, %eax\n"
 	"\tjz 1f\n"
@@ -571,6 +911,7 @@ __asm__(".text\n"
 	"2:\n"
 	"\tmovq %r12, %rcx\n"
 	"\tcall sys_done\n"
+	"3:\n"
 	"\tmovq 168(%rbx), %rax\n"
 	"\tmovq %rax, %gs:0x1670\n"
 	"\tleaq 176(%rbx), %rsp\n"
@@ -623,6 +964,10 @@ static void sys_thread_setup(int idx, uint64_t hstack_top)
 	b->hstack = hstack_top & ~(uint64_t)15;
 	b->spin_ticks = sys_spin_ticks;
 	b->idx = idx;
+	/* 枠は前のゲストのスレッドが使っていたかもしれない: thread_selfid のキャッシュを持ち越さない (12-12。前のスレッドの id を返し、
+	 * 2 本のスレッドが同じ id になっていた) */
+	b->cached_tid = 0;
+	b->learn_sc = 0;
 	if (!b->xsave) {
 		uint8_t *x = VirtualAlloc(NULL, (xsave_size + 4095) & ~4095u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 		if (!x) {
@@ -657,8 +1002,12 @@ static DWORD WINAPI guest_entry(void *arg)
 	hstack[idx] = (uint64_t)(uintptr_t)__builtin_frame_address(0) - 256;
 	stack_touch();
 	sys_thread_setup(idx, hstack[idx]);
+	hctx_init_slot(idx);
+	if (idx == 1)
+		InterlockedExchange((volatile LONG *)&sh->slot1_ready, 1);
 	if (sh->trap_debug && !((intptr_t)arg & YDK_ENTRY_NOPARK))
 		ydk_park(); /* 戻らない (ydkd-xnu がゲストへ向ける) */
+	hctx_has_ex[idx] = 0;
 	RtlCaptureContext(&hctx[idx]);
 	hctx[idx].ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
 	host_wait(idx);
@@ -666,12 +1015,37 @@ static DWORD WINAPI guest_entry(void *arg)
 
 int main(int argc, char **argv)
 {
-	if (argc != 3) {
-		fprintf(stderr, "ydkproc: ydkd-xnu が起動する (引数: 共有のセクション、mailbox のセクション)\n");
+	if (argc < 3 || argc > 5) {
+		fprintf(stderr, "ydkproc: ydkd-xnu が起動する (引数: 共有のセクション、mailbox のセクション [、ydkd-xnu の pid [、stderr]])\n");
 		return 2;
 	}
 	HANDLE hs = (HANDLE)(uintptr_t)strtoull(argv[1], NULL, 16);
 	HANDLE hm = (HANDLE)(uintptr_t)strtoull(argv[2], NULL, 16);
+	/*
+	 * 4 つ目の引数 (12-13): ydkd-xnu の pid。handle を受け継がずに起こされたので、2 つのセクションと準備の知らせは ydkd-xnu の
+	 * handle の値のまま来る。ydkd-xnu から写して使う (受け継ぎは親のハンドル表を全部たどり、macOS 全体では 1 回 約 49 ms 掛かった)
+	 */
+	HANDLE parent = NULL;
+	if (argc >= 4) {
+		parent = OpenProcess(PROCESS_DUP_HANDLE, FALSE, (DWORD)strtoul(argv[3], NULL, 10));
+		/* 5 つ目: ydkd-xnu の stderr (受け継がないので、写して fd 2 に付け直す。ydkproc の誤りの行が play.log に残るように) */
+		HANDLE pe = argc == 5 ? (HANDLE)(uintptr_t)strtoull(argv[4], NULL, 16) : NULL, e2 = NULL;
+		if (parent && pe && DuplicateHandle(parent, pe, GetCurrentProcess(), &e2, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+			int fd = _open_osfhandle((intptr_t)e2, 0);
+			if (fd >= 0) {
+				_dup2(fd, 2);
+				SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(2));
+			}
+		}
+		HANDLE a = NULL, b = NULL;
+		if (!parent || !DuplicateHandle(parent, hs, GetCurrentProcess(), &a, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
+		    !DuplicateHandle(parent, hm, GetCurrentProcess(), &b, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+			fprintf(stderr, "ydkproc: ydkd-xnu から共有のセクションを写せない (%lu)\n", GetLastError());
+			return 2;
+		}
+		hs = a;
+		hm = b;
+	}
 	sh = MapViewOfFile(hs, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(*sh));
 	mb = MapViewOfFile(hm, FILE_MAP_ALL_ACCESS, 0, 0, 65536);
 	if (!sh || !mb || sh->magic != YDK_USHARED_MAGIC || sh->version != YDK_USHARED_VERSION) {
@@ -709,6 +1083,15 @@ int main(int argc, char **argv)
 		HMODULE nt = GetModuleHandleA("ntdll.dll");
 		nt_set_event = (nt_set_event_fn)(void *)GetProcAddress(nt, "NtSetEvent");
 		nt_wait = (nt_wait_fn)(void *)GetProcAddress(nt, "NtWaitForSingleObject");
+		HMODULE kb = GetModuleHandleA("kernelbase.dll");
+		if (kb) {
+			fn_wait_on_addr = (wait_on_addr_fn)(void *)GetProcAddress(kb, "WaitOnAddress");
+			fn_wake_single = (wake_by_addr_fn)(void *)GetProcAddress(kb, "WakeByAddressSingle");
+			fn_wake_all = (wake_by_addr_fn)(void *)GetProcAddress(kb, "WakeByAddressAll");
+		}
+		sh->ulock_probe_lo = (uint64_t)(uintptr_t)ydk_ulock_probe_lo;
+		sh->ulock_probe_hi = (uint64_t)(uintptr_t)ydk_ulock_probe_hi;
+		sh->ulock_probe_fail = (uint64_t)(uintptr_t)ydk_ulock_probe_fail;
 		unsigned r[4];
 		__cpuid_count(0xd, 0, r[0], r[1], r[2], r[3]);
 		xsave_size = r[1];
@@ -744,6 +1127,11 @@ int main(int argc, char **argv)
 	rzc = rzc_open(GetCurrentProcessId(), 1);
 	rzc_enabled = rzc ? rzc->enabled : 0;
 	gsv_init();
+	{
+		DWORD clen = 0;
+		InitializeContext(NULL, CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_XSTATE, NULL, &clen);
+		hctx_ex_len = clen;
+	}
 	AddVectoredExceptionHandler(1, veh);
 	sh->thread_entry = (uint64_t)(uintptr_t)guest_entry;
 	sh->park_rip = (uint64_t)(uintptr_t)ydk_park;
@@ -752,8 +1140,17 @@ int main(int argc, char **argv)
 	HANDLE mk = CreateEventA(NULL, FALSE, FALSE, NULL);
 	sh->mk_event = (uint64_t)(uintptr_t)mk;
 	InterlockedExchange((volatile LONG *)&sh->ready, 1);
-	if (sh->ready_event)
-		SetEvent((HANDLE)(uintptr_t)sh->ready_event);
+	if (sh->ready_event) {
+		HANDLE rev = (HANDLE)(uintptr_t)sh->ready_event, own = NULL;
+		if (parent && DuplicateHandle(parent, rev, GetCurrentProcess(), &own, EVENT_MODIFY_STATE, FALSE, 0)) {
+			SetEvent(own);
+			CloseHandle(own);
+		} else if (!parent) {
+			SetEvent(rev);
+		}
+	}
+	if (parent)
+		CloseHandle(parent);
 	/* ゲストのスレッドはほかのスレッドで走る。このスレッドは作り置きの頼みを待つ (プロセスはカーネルが終わらせる) */
 	for (;;) {
 		if (!mk) {

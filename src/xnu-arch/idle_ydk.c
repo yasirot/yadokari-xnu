@@ -40,6 +40,8 @@ extern int ydk_gpu_pending(void); /* gpu_ydk.c */
 extern void ydk_gpu_intr(void);
 extern int ydk_dscfill_pending(void); /* dscfill_ydk.c */
 extern void ydk_dscfill_intr(void);
+extern int ydk_disk_pending(void); /* disk_ydk.c */
+extern void ydk_disk_intr(void);
 
 /* 配っている最中 (配る処理の中で割り込みを許し直しても、もう一度配らない) */
 static bool ydk_in_timer_intr[MAX_CPUS];
@@ -81,7 +83,9 @@ ydk_timer_check(void)
 	bool gpu_due = ydk_gpu_pending();
 	/* 共有キャッシュの中身を読む頼み (dscfill_ydk.c) も */
 	bool dsc_due = ydk_dscfill_pending();
-	if (ydk_in_timer_intr[cpu] || (!timer_due && !user_due && !ipi_due && !input_due && !net_due && !gpu_due && !dsc_due)) {
+	/* 非同期ディスク I/O の完了 (disk_ydk.c) も */
+	bool disk_due = ydk_disk_pending();
+	if (ydk_in_timer_intr[cpu] || (!timer_due && !user_due && !ipi_due && !input_due && !net_due && !gpu_due && !dsc_due && !disk_due)) {
 		return;
 	}
 	ydk_in_timer_intr[cpu] = true;
@@ -124,6 +128,9 @@ ydk_timer_check(void)
 	}
 	if (dsc_due) {
 		ydk_dscfill_intr();
+	}
+	if (disk_due) {
+		ydk_disk_intr();
 	}
 
 	cdp->cpu_int_state = old_state;

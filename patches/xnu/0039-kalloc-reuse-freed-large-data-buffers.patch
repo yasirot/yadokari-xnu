@@ -1,0 +1,219 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0039] kalloc: reuse freed large data buffers in a user-mode XNU (boot-arg ydk_klcache)
+
+A user-mode XNU on Windows (YDK_XNU_USER) backs every kernel page with a
+host view: mapping a page into the kernel map is one host call
+(MapViewOfFile3) and unmapping it is another. On a real Mac both are a PTE
+write.
+
+AppleFSCompressionTypeZlib, under decmpfs_fetch_uncompressed_data(), takes a
+large data buffer with IOMallocData() and returns it with IOFreeData() for
+every decompression. kalloc_large() / kfree_large() turn that into
+kmem_alloc / kmem_free, so each compressed file page-in maps and unmaps the
+buffer page by page. On the first launch of Safari after boot this was the
+largest kernel-side cost (internal/todo/decisions-2026-12-04.md, "coldlaunch").
+
+With boot-arg ydk_klcache=1, kfree_large() keeps up to 64 freed allocations
+from the private data range (KMEM_RANGE_ID_DATA_PRIVATE, up to 512 KB each;
+DATA_SHARED may be shared with user space, so it is not kept) mapped instead of freeing them, and kalloc_large() hands one to
+the next KHEAP_DATA_PRIVATE request with the same page-rounded size and owner
+(zeroed when Z_ZERO is asked for). When all slots are taken, the oldest kept
+one is really freed. kmem_free_guard() rounds the size the same way, so a
+reused buffer can still be freed normally. The size and guard are checked with
+kmem_size_guard() before keeping (a bad free still panics), and a second
+free of a kept address panics. Without the boot-arg nothing changes.
+
+Sharing: OSData (libkern) allocates from KHEAP_DATA_PRIVATE with Z_FULLSIZE |
+Z_MAY_COPYINMAP so that vm_map_copyin() can copy it out copy-on-write.
+Z_FULLSIZE requests never get a kept buffer, but a freed OSData buffer can be
+kept and handed to another owner. If it is still shared copy-on-write with a
+user copy, the next kernel write takes the copy-on-write fault, as it does
+when OSData itself changes its buffer after a copy; no new state comes in.
+
+This cannot live in the arch layer: kalloc_large() and kfree_large() are
+static functions in osfmk/kern/kalloc.c, and the kext reaches them through
+IOMallocData() / IOFreeData() (the kext itself is Apple's binary).
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-08.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/kern/kalloc.c
++++ b/osfmk/kern/kalloc.c
+@@ -2347,6 +2347,50 @@
+ }
+ #endif /* ZSECURITY_CONFIG(ZONE_TAGGING) */
+ 
++#if defined(YDK_XNU_USER)
++/*
++ * yadokari-xnu (patch 0039): with boot-arg ydk_klcache=1, keep up to
++ * YDK_KLC_N freed large data-heap allocations mapped, and hand one to the
++ * next kalloc_large() of the same page-rounded size, heap and owner (when all
++ * slots are taken, the oldest kept one is really freed).
++ *
++ * A user-mode XNU maps every kernel page into a host view (one host call per
++ * 4KB page to map and another to unmap). Decompressing a file page
++ * (AppleFSCompressionTypeZlib under decmpfs) takes and returns a large data
++ * buffer each time, so a cold app launch spent most of its kernel mapping time
++ * in kmem_alloc / kmem_free for these buffers. Reusing the mapped buffer
++ * removes those host calls. Only allocations from the private data range are kept
++ * (DATA_SHARED may be shared with user space);
++ * the size and guard are checked with kmem_size_guard() first (a bad free
++ * still panics), and a second free of a kept address panics.
++ */
++#include <pexpert/pexpert.h>
++#define YDK_KLC_N   64
++#define YDK_KLC_MAX (512u << 10)
++static struct {
++	vm_offset_t addr;
++	vm_size_t   size;   /* the page-rounded size of the entry */
++	uint32_t    ctx;    /* os_hash_kernel_pointer(owner) */
++	uint8_t     range;  /* 1 = data private */
++} ydk_klc[YDK_KLC_N];
++static LCK_GRP_DECLARE(ydk_klc_grp, "ydk_klc");
++static LCK_SPIN_DECLARE(ydk_klc_lock, &ydk_klc_grp);
++static int ydk_klc_on = -1;
++static unsigned ydk_klc_next;
++uint64_t ydk_klc_hit, ydk_klc_put, ydk_klc_full;
++
++static bool
++ydk_klc_enabled(void)
++{
++	if (ydk_klc_on < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("ydk_klcache", &v, sizeof(v));
++		ydk_klc_on = v;
++	}
++	return ydk_klc_on > 0;
++}
++#endif /* YDK_XNU_USER */
++
+ __attribute__((noinline))
+ static struct kalloc_result
+ kalloc_large(
+@@ -2426,6 +2470,38 @@
+ 		req_size = round_page(size);
+ 	}
+ 
++#if defined(YDK_XNU_USER)
++	if (ydk_klc_enabled() &&
++	    kheap == KHEAP_DATA_PRIVATE &&
++	    !(flags & (Z_FULLSIZE | Z_KALLOC_ARRAY)) && size <= YDK_KLC_MAX) {
++		uint8_t want = 1;
++		uint32_t ctx = os_hash_kernel_pointer(owner);
++		vm_offset_t kept = 0;
++
++		lck_spin_lock(&ydk_klc_lock);
++		for (int i = 0; i < YDK_KLC_N; i++) {
++			if (ydk_klc[i].addr && ydk_klc[i].size == size &&
++			    ydk_klc[i].range == want && ydk_klc[i].ctx == ctx) {
++				kept = ydk_klc[i].addr;
++				ydk_klc[i].addr = 0;
++				break;
++			}
++		}
++		lck_spin_unlock(&ydk_klc_lock);
++		if (kept) {
++			if (flags & Z_ZERO) {
++				bzero((void *)kept, size);
++			}
++			os_atomic_inc(&ydk_klc_hit, relaxed);
++			counter_inc(&kalloc_large_count);
++			counter_add(&kalloc_large_total, size);
++			KALLOC_ZINFO_SALLOC(size);
++			DTRACE_VM3(kalloc, vm_size_t, size, vm_size_t, req_size, void*, kept);
++			return (struct kalloc_result){ .addr = (void *)kept, .size = req_size };
++		}
++	}
++#endif /* YDK_XNU_USER */
++
+ 	addr = kmem_alloc_guard(kernel_map, req_size, 0,
+ 	    kma_flags, kalloc_guard(tag, kt_hash, owner)).kmr_address;
+ 
+@@ -2851,6 +2927,66 @@
+ 	kmf_flags_t             flags,
+ 	void                   *owner)
+ {
++#if defined(YDK_XNU_USER)
++	if (ydk_klc_enabled() && !(flags & KMF_GUESS_SIZE) && size &&
++	    round_page(size) <= YDK_KLC_MAX) {
++		vm_size_t rs = round_page(size);
++		uint8_t range = 0;
++
++		/* only the private data range: DATA_SHARED may be shared with user space (Z_MAY_COPYINMAP) */
++		if (kmem_range_id_contains(KMEM_RANGE_ID_DATA_PRIVATE, addr, rs)) {
++			range = 1;
++		}
++		/* the guard check kmem_free_guard() would do (panics on a bad free) */
++		if (range && kmem_size_guard(kernel_map, addr,
++		    kalloc_guard(VM_KERN_MEMORY_NONE, 0, owner)) == rs) {
++			uint32_t ctx = os_hash_kernel_pointer(owner);
++			int slot = -1;
++
++			lck_spin_lock(&ydk_klc_lock);
++			for (int i = 0; i < YDK_KLC_N; i++) {
++				if (ydk_klc[i].addr == addr) {
++					lck_spin_unlock(&ydk_klc_lock);
++					panic("ydk_klc: double free of %p", (void *)addr);
++				}
++				if (!ydk_klc[i].addr && slot < 0) {
++					slot = i;
++				}
++			}
++			vm_offset_t old_addr = 0;
++			vm_size_t old_size = 0;
++			uint32_t old_ctx = 0;
++
++			if (slot < 0) {
++				/* all taken: really free the oldest kept one (below, unlocked) */
++				slot = (int)(ydk_klc_next++ % YDK_KLC_N);
++				old_addr = ydk_klc[slot].addr;
++				old_size = ydk_klc[slot].size;
++				old_ctx = ydk_klc[slot].ctx;
++			}
++			ydk_klc[slot].addr = addr;
++			ydk_klc[slot].size = rs;
++			ydk_klc[slot].ctx = ctx;
++			ydk_klc[slot].range = range;
++			lck_spin_unlock(&ydk_klc_lock);
++			os_atomic_inc(&ydk_klc_put, relaxed);
++			counter_dec(&kalloc_large_count);
++			counter_add(&kalloc_large_total, -(uint64_t)rs);
++			KALLOC_ZINFO_SFREE(rs);
++			DTRACE_VM3(kfree, vm_size_t, rs, vm_size_t, rs, void*, addr);
++			if (old_addr) {
++				/* already counted as freed when it was kept */
++				kmem_guard_t g = kalloc_guard(VM_KERN_MEMORY_NONE, 0, NULL);
++
++				g.kmg_context = old_ctx;
++				os_atomic_inc(&ydk_klc_full, relaxed);
++				(void)kmem_free_guard(kernel_map, old_addr, old_size,
++				    KMF_TAG | KMF_KASAN_GUARD, g);
++			}
++			return;
++		}
++	}
++#endif /* YDK_XNU_USER */
+ 	size = kmem_free_guard(kernel_map, addr, size,
+ 	    flags | KMF_TAG | KMF_KASAN_GUARD,
+ 	    kalloc_guard(VM_KERN_MEMORY_NONE, 0, owner));

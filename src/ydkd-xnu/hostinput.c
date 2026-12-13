@@ -18,6 +18,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include "hostinput.h"
+#include "hostclip.h"
 #include "hostfb.h"
 #include "uproc.h"
 #include "hostfs.h"
@@ -387,6 +388,7 @@ int hostinput_message(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
  *   d SC / u SC  走査コード (16 進。e05b のように e0 で始まれば拡張) のキーを押す / 離す (Command は e05b)
  *   U / P    テスト用のアカウントの名前 / パスワードを打つ (環境変数 YDK_INPUT_USER / YDK_INPUT_PASS。値は書かない)
  *   S        ゲストにシステム終了を頼む (Control + Option + Command + 電源)
+ *   R CMD    ゲストの ydkclip に /bin/sh -c CMD で起こさせる (YDK_GUEST_RUN=1 の時だけ。hostclip.c。キーを打たない)
  * 例:YDK_INPUT_TEST="25;techo HID-OK\n;m100,200;c;w-2"
  * YDK_INPUT_FILE=ファイル: ファイルに書き足された行 (同じ項目を ; で区切る) を、書かれた時に送る。画面を見ながら
  * 外から GUI を動かすため
@@ -554,6 +556,10 @@ static void run_items(char *items)
 			/* K<名前>: その名前の ydkproc の枠ごとの状態と、ユーザーの呼び出しの鎖 (uproc.c の uproc_chain_dump) */
 			uproc_chain_dump(item + 1);
 			break;
+		case 'X':
+			/* X<名前>: その名前の ydkproc が新しくできたら、主スレッドの rip と鎖を見本に取る (uproc.c の uproc_prof_start) */
+			uproc_prof_start(item + 1);
+			break;
 		case 'M':
 			/* 区切りの印: 時刻、perf-snap (YDK_PERF)、Reims の数と前の印からの pacing の行 (main.c の perf_mark) */
 			perf_mark(item[1] ? item + 1 : "M");
@@ -578,6 +584,10 @@ static void run_items(char *items)
 		}		case 'Q':
 			/* メモリの影の試しの様子 (YDK_DSCFILL=sim。dscfill.c)。続く文字は記録の名前 */
 			dscfill_status(item[1] ? item + 1 : "Q");
+			break;
+		case 'R':
+			/* R<コマンド>: ゲストの ydkclip に /bin/sh -c で起こさせる (YDK_GUEST_RUN=1 の時だけ。hostclip.c)。; は使えない */
+			hostclip_run_push(item + 1);
 			break;
 		}
 	}
@@ -691,6 +701,327 @@ void hostinput_ext_key(uint32_t usage, int down)
 static HHOOK win_hook;
 static DWORD self_pid;
 
+/*
+ * ---- Win32 IME 日本語入力ブリッジ (YDK_WIN_IME=1、既定有効) ----
+ * macOS の窓 (Reims GPU 窓 / hostfb 窓) が前にある状態で 半角/全角・変換・Alt+` を押すと、
+ * スリムな Win32 IME 入力バーを窓の下端に開いて Windows の IME (MS-IME / Google 日本語入力等) を有効化する。
+ * 変換確定 (WM_IME_COMPOSITION / GCS_RESULTSTR) した UTF-8 文字列を hostclip 経由で ydkclip に渡し、
+ * 読み取り完了直後に ⌘V を HID 送信して macOS 側へ直接流し込む (元のクリップボードは自動復元)。
+ */
+#define YDK_GCS_RESULTSTR 0x0800u
+#define YDK_GCS_COMPSTR   0x0008u
+#define WM_YDK_IME_SHOW   (WM_APP + 10)
+#define WM_YDK_IME_HIDE   (WM_APP + 11)
+#define IME_Q_MAX         16
+
+typedef HANDLE (WINAPI *imm_get_ctx_fn)(HWND);
+typedef BOOL   (WINAPI *imm_rel_ctx_fn)(HWND, HANDLE);
+typedef LONG   (WINAPI *imm_get_comp_w_fn)(HANDLE, DWORD, LPVOID, DWORD);
+typedef BOOL   (WINAPI *imm_set_open_fn)(HANDLE, BOOL);
+
+static imm_get_ctx_fn    fn_imm_get_ctx;
+static imm_rel_ctx_fn    fn_imm_rel_ctx;
+static imm_get_comp_w_fn fn_imm_get_comp_w;
+static imm_set_open_fn   fn_imm_set_open;
+
+static volatile HWND ime_hwnd;
+static volatile HWND ime_edit;
+static volatile HWND ime_mac_hwnd;
+static volatile LONG ime_visible;
+static volatile LONG ime_composing;
+static WNDPROC ime_orig_edit_proc;
+
+static SRWLOCK ime_q_lock = SRWLOCK_INIT;
+static char *ime_q[IME_Q_MAX];
+static size_t ime_q_len[IME_Q_MAX];
+static int ime_q_head, ime_q_tail, ime_q_count;
+static HANDLE ime_send_ev;
+static HANDLE ime_got_ev;
+
+static int win_ime_enabled(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_WIN_IME");
+		v = !(e && *e == '0');
+	}
+	return v && hostclip_enabled();
+}
+
+static void ime_enqueue_utf8(const char *u8, size_t len)
+{
+	if (!u8 || !len || !ime_send_ev)
+		return;
+	char *dup = malloc(len + 1);
+	if (!dup)
+		return;
+	memcpy(dup, u8, len);
+	dup[len] = 0;
+	AcquireSRWLockExclusive(&ime_q_lock);
+	if (ime_q_count < IME_Q_MAX) {
+		ime_q[ime_q_tail] = dup;
+		ime_q_len[ime_q_tail] = len;
+		ime_q_tail = (ime_q_tail + 1) % IME_Q_MAX;
+		ime_q_count++;
+		dup = NULL;
+	}
+	ReleaseSRWLockExclusive(&ime_q_lock);
+	free(dup);
+	SetEvent(ime_send_ev);
+}
+
+static void ime_enqueue_wide(const wchar_t *ws, int wlen)
+{
+	if (!ws || wlen <= 0)
+		return;
+	int need = WideCharToMultiByte(CP_UTF8, 0, ws, wlen, NULL, 0, NULL, NULL);
+	if (need <= 0 || need > 65536)
+		return;
+	char *u8 = malloc((size_t)need + 1);
+	if (!u8)
+		return;
+	int got = WideCharToMultiByte(CP_UTF8, 0, ws, wlen, u8, need, NULL, NULL);
+	if (got > 0) {
+		u8[got] = 0;
+		ime_enqueue_utf8(u8, (size_t)got);
+	}
+	free(u8);
+}
+
+static void ime_tap_key(uint32_t usage)
+{
+	hostinput_ext_key(usage, 1);
+	Sleep(15);
+	hostinput_ext_key(usage, 0);
+}
+
+static DWORD WINAPI ime_send_thread(LPVOID arg)
+{
+	(void)arg;
+	for (;;) {
+		WaitForSingleObject(ime_send_ev, INFINITE);
+		for (;;) {
+			char *s = NULL;
+			size_t n = 0;
+			AcquireSRWLockExclusive(&ime_q_lock);
+			if (ime_q_count > 0) {
+				s = ime_q[ime_q_head];
+				n = ime_q_len[ime_q_head];
+				ime_q[ime_q_head] = NULL;
+				ime_q_head = (ime_q_head + 1) % IME_Q_MAX;
+				ime_q_count--;
+			}
+			ReleaseSRWLockExclusive(&ime_q_lock);
+			if (!s)
+				break;
+			int64_t seq = hostclip_ime_inject(s, n, ime_got_ev);
+			free(s);
+			if (seq >= 0) {
+				/* ydkclip (0.3 秒周期) が kern.ydk_clip_text を取りに来るのを待つ (最大 650 ms) */
+				WaitForSingleObject(ime_got_ev, 650);
+				Sleep(45); /* ydkclip が NSPasteboard に書き終える余裕 */
+				/* macOS へ ⌘V を直接 HID 送信 */
+				hostinput_ext_key(0xe3, 1); /* Left Command */
+				Sleep(15);
+				hostinput_ext_key(0x19, 1); /* V */
+				Sleep(15);
+				hostinput_ext_key(0x19, 0);
+				Sleep(15);
+				hostinput_ext_key(0xe3, 0);
+				Sleep(30);
+				/* 続きが無ければ少し待ってから元のクリップボードを復元 */
+				AcquireSRWLockShared(&ime_q_lock);
+				int more = ime_q_count > 0;
+				ReleaseSRWLockShared(&ime_q_lock);
+				if (!more) {
+					Sleep(220);
+					AcquireSRWLockShared(&ime_q_lock);
+					more = ime_q_count > 0;
+					ReleaseSRWLockShared(&ime_q_lock);
+					if (!more)
+						hostclip_ime_restore(seq);
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+static void ime_hide_bar(int restore_focus)
+{
+	HWND w = ime_hwnd;
+	if (!w)
+		return;
+	InterlockedExchange(&ime_visible, 0);
+	InterlockedExchange(&ime_composing, 0);
+	if (ime_edit)
+		SetWindowTextW(ime_edit, L"");
+	ShowWindow(w, SW_HIDE);
+	if (restore_focus && ime_mac_hwnd && IsWindow(ime_mac_hwnd))
+		SetForegroundWindow(ime_mac_hwnd);
+}
+
+static LRESULT CALLBACK ime_edit_proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
+{
+	switch (msg) {
+	case WM_IME_STARTCOMPOSITION:
+		InterlockedExchange(&ime_composing, 1);
+		break;
+	case WM_IME_ENDCOMPOSITION:
+		InterlockedExchange(&ime_composing, 0);
+		break;
+	case WM_IME_COMPOSITION:
+		if ((lp & YDK_GCS_RESULTSTR) && fn_imm_get_ctx && fn_imm_get_comp_w && fn_imm_rel_ctx) {
+			HANDLE hc = fn_imm_get_ctx(hw);
+			if (hc) {
+				LONG bytes = fn_imm_get_comp_w(hc, YDK_GCS_RESULTSTR, NULL, 0);
+				if (bytes > 0 && bytes <= 65536) {
+					wchar_t *wb = malloc((size_t)bytes + sizeof(wchar_t));
+					if (wb) {
+						LONG got = fn_imm_get_comp_w(hc, YDK_GCS_RESULTSTR, wb, (DWORD)bytes);
+						if (got > 0)
+							ime_enqueue_wide(wb, (int)(got / (LONG)sizeof(wchar_t)));
+						free(wb);
+					}
+				}
+				fn_imm_rel_ctx(hw, hc);
+			}
+			if (!(lp & YDK_GCS_COMPSTR)) {
+				SetWindowTextW(hw, L"");
+				return 0; /* 確定文字列はエディットに残さず即送信 */
+			}
+		}
+		break;
+	case WM_KEYDOWN:
+		if (!ime_composing) {
+			if (wp == VK_RETURN) {
+				int len = GetWindowTextLengthW(hw);
+				if (len > 0) {
+					wchar_t *wb = malloc((size_t)(len + 1) * sizeof(wchar_t));
+					if (wb) {
+						int got = GetWindowTextW(hw, wb, len + 1);
+						if (got > 0)
+							ime_enqueue_wide(wb, got);
+						free(wb);
+					}
+					SetWindowTextW(hw, L"");
+				} else {
+					ime_tap_key(0x28); /* Return */
+				}
+				return 0;
+			}
+			if (wp == VK_BACK && GetWindowTextLengthW(hw) == 0) {
+				ime_tap_key(0x2a); /* Backspace */
+				return 0;
+			}
+			if (wp == VK_ESCAPE || wp == VK_NONCONVERT) {
+				ime_hide_bar(1);
+				return 0;
+			}
+		}
+		break;
+	case WM_CHAR:
+		if (wp == '\r' || wp == '\n' || wp == 0x1b)
+			return 0;
+		break;
+	}
+	return CallWindowProcW(ime_orig_edit_proc, hw, msg, wp, lp);
+}
+
+static LRESULT CALLBACK ime_bar_proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
+{
+	switch (msg) {
+	case WM_YDK_IME_SHOW: {
+		HWND mac = (HWND)wp;
+		if (mac && IsWindow(mac))
+			ime_mac_hwnd = mac;
+		int bw = 480, bh = 36;
+		int bx = 200, by = 200;
+		RECT rc;
+		if (ime_mac_hwnd && GetWindowRect(ime_mac_hwnd, &rc)) {
+			bx = rc.left + ((rc.right - rc.left) - bw) / 2;
+			by = rc.bottom - bh - 44;
+			if (bx < 0)
+				bx = 16;
+			if (by < 0)
+				by = 16;
+		}
+		SetWindowPos(hw, HWND_TOPMOST, bx, by, bw, bh, SWP_SHOWWINDOW);
+		InterlockedExchange(&ime_visible, 1);
+		DWORD fg_tid = ime_mac_hwnd ? GetWindowThreadProcessId(ime_mac_hwnd, NULL) : 0;
+		DWORD my_tid = GetCurrentThreadId();
+		int attached = (fg_tid && fg_tid != my_tid) ? AttachThreadInput(my_tid, fg_tid, TRUE) : 0;
+		SetForegroundWindow(hw);
+		if (ime_edit) {
+			SetFocus(ime_edit);
+			if (fn_imm_get_ctx && fn_imm_set_open && fn_imm_rel_ctx) {
+				HANDLE hc = fn_imm_get_ctx(ime_edit);
+				if (hc) {
+					fn_imm_set_open(hc, TRUE);
+					fn_imm_rel_ctx(ime_edit, hc);
+				}
+			}
+		}
+		if (attached)
+			AttachThreadInput(my_tid, fg_tid, FALSE);
+		return 0;
+	}
+	case WM_YDK_IME_HIDE:
+		ime_hide_bar((int)wp);
+		return 0;
+	case WM_ACTIVATE:
+		if (LOWORD(wp) == WA_INACTIVE && ime_visible)
+			ime_hide_bar(0);
+		return 0;
+	case WM_CLOSE:
+		ime_hide_bar(1);
+		return 0;
+	}
+	return DefWindowProcW(hw, msg, wp, lp);
+}
+
+static DWORD WINAPI ime_ui_thread(LPVOID arg)
+{
+	(void)arg;
+	HMODULE imm = LoadLibraryA("imm32.dll");
+	if (imm) {
+		fn_imm_get_ctx = (imm_get_ctx_fn)(void *)GetProcAddress(imm, "ImmGetContext");
+		fn_imm_rel_ctx = (imm_rel_ctx_fn)(void *)GetProcAddress(imm, "ImmReleaseContext");
+		fn_imm_get_comp_w = (imm_get_comp_w_fn)(void *)GetProcAddress(imm, "ImmGetCompositionStringW");
+		fn_imm_set_open = (imm_set_open_fn)(void *)GetProcAddress(imm, "ImmSetOpenStatus");
+	}
+	WNDCLASSW wc = {0};
+	wc.lpfnWndProc = ime_bar_proc;
+	wc.hInstance = GetModuleHandleW(NULL);
+	wc.lpszClassName = L"YdkWinIMEBar";
+	wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+	RegisterClassW(&wc);
+	HWND w = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName,
+				 L"Win32 IME (確定で自動入力 / 半角全角・Escで閉じる)",
+				 WS_POPUP | WS_BORDER, 200, 200, 480, 36, NULL, NULL, wc.hInstance, NULL);
+	if (!w)
+		return 1;
+	HWND ed = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+				  6, 5, 466, 24, w, NULL, wc.hInstance, NULL);
+	if (ed) {
+		HFONT f = CreateFontW(-18, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, SHIFTJIS_CHARSET,
+				      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+				      L"Yu Gothic UI");
+		if (f)
+			SendMessageW(ed, WM_SETFONT, (WPARAM)f, TRUE);
+		ime_orig_edit_proc = (WNDPROC)(uintptr_t)SetWindowLongPtrW(ed, GWLP_WNDPROC, (LONG_PTR)(uintptr_t)ime_edit_proc);
+	}
+	ime_edit = ed;
+	ime_hwnd = w;
+	log_line("入力: Win32 IME 日本語入力ブリッジを有効化 (YDK_WIN_IME=1。半角/全角・変換・Alt+` で起動)");
+	MSG m;
+	while (GetMessageW(&m, NULL, 0, 0) > 0) {
+		TranslateMessage(&m);
+		DispatchMessageW(&m);
+	}
+	return 0;
+}
+
 static int ours_in_front(void)
 {
 	HWND f = GetForegroundWindow();
@@ -700,21 +1031,51 @@ static int ours_in_front(void)
 	return pid && pid == self_pid;
 }
 
+static int is_ime_toggle_key(const KBDLLHOOKSTRUCT *k)
+{
+	/* 半角/全角 (VK_OEM_AUTO 0xF3 / VK_OEM_ENLW 0xF4 / VK_KANJI 0x19)、変換 (0x1C)、Alt+` (US 配列向け) */
+	if (k->vkCode == 0xF3 || k->vkCode == 0xF4 || k->vkCode == 0x19 || k->vkCode == VK_CONVERT)
+		return 1;
+	if ((k->flags & LLKHF_ALTDOWN) && k->vkCode == VK_OEM_3)
+		return 1;
+	return 0;
+}
+
 static LRESULT CALLBACK win_key_proc(int code, WPARAM wp, LPARAM lp)
 {
 	if (code == HC_ACTION) {
 		const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
-		if ((k->vkCode == VK_LWIN || k->vkCode == VK_RWIN) && !(k->flags & LLKHF_INJECTED)) {
-			uint32_t usage = k->vkCode == VK_LWIN ? 0xe3 : 0xe7;
-			int down = !(k->flags & LLKHF_UP);
-			if (down && ours_in_front()) {
-				hostinput_ext_key(usage, 1);
-				return 1; /* Windows (スタートメニュー、Win のショートカット) に渡さない */
-			}
-			if (!down && ext_down[usage]) {
-				hostinput_ext_key(usage, 0);
-				if (ours_in_front())
+		if (!(k->flags & LLKHF_INJECTED)) {
+			HWND fg = GetForegroundWindow();
+			int in_ime = (ime_hwnd && fg == ime_hwnd);
+			/* Win32 IME トグル: macOS 窓が前面なら IME バーを開き、IME バーが前面なら 半角/全角・Alt+` で閉じて戻す */
+			if (ime_hwnd && win_ime_enabled() && is_ime_toggle_key(k)) {
+				int down = !(k->flags & LLKHF_UP);
+				if (in_ime) {
+					if (k->vkCode == VK_CONVERT)
+						return CallNextHookEx(win_hook, code, wp, lp); /* 変換キーは MS-IME へ通す */
+					if (down && !ime_composing)
+						PostMessageW(ime_hwnd, WM_YDK_IME_HIDE, 1, 0);
 					return 1;
+				}
+				if (ours_in_front()) {
+					if (down)
+						PostMessageW(ime_hwnd, WM_YDK_IME_SHOW, (WPARAM)fg, 0);
+					return 1;
+				}
+			}
+			if ((k->vkCode == VK_LWIN || k->vkCode == VK_RWIN) && !in_ime) {
+				uint32_t usage = k->vkCode == VK_LWIN ? 0xe3 : 0xe7;
+				int down = !(k->flags & LLKHF_UP);
+				if (down && ours_in_front()) {
+					hostinput_ext_key(usage, 1);
+					return 1; /* Windows (スタートメニュー、Win のショートカット) に渡さない */
+				}
+				if (!down && ext_down[usage]) {
+					hostinput_ext_key(usage, 0);
+					if (ours_in_front())
+						return 1;
+				}
 			}
 		}
 	}
@@ -749,4 +1110,22 @@ void hostinput_win_hook_start(void)
 		SetThreadPriority(t, THREAD_PRIORITY_HIGHEST); /* 低いレベルのフックは遅いと Windows に外される */
 		CloseHandle(t);
 	}
+}
+
+void hostinput_ime_start(void)
+{
+	static volatile LONG started;
+	if (!win_ime_enabled() || InterlockedExchange(&started, 1))
+		return;
+	ime_send_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+	ime_got_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+	if (!ime_send_ev || !ime_got_ev)
+		return;
+	HANDLE ts = CreateThread(NULL, 0, ime_send_thread, NULL, 0, NULL);
+	if (ts)
+		CloseHandle(ts);
+	HANDLE tu = CreateThread(NULL, 0, ime_ui_thread, NULL, 0, NULL);
+	if (tu)
+		CloseHandle(tu);
+	hostinput_win_hook_start();
 }

@@ -40,6 +40,9 @@
 #include <intrin.h>
 
 #define SYS_B8 ((size_t)1 << 62) /* dec_list の sys の印 */
+/* dec_list の sys の印: 直前の 2 命令が mov $imm32,%eax と mov %rcx,%r10 (順はどちらでも) で、syscall と合わせて 10 バイト */
+#define SYS_W10 ((size_t)1 << 61)
+#define SYS_FLAGS (SYS_B8 | SYS_W10)
 
 #define MH_MAGIC_64 0xfeedfacfu
 #define FAT_MAGIC_BE 0xbebafecau /* cafebabe を little endian で読んだ値 */
@@ -355,6 +358,7 @@ static uint64_t gap_alloc(struct hfile *f, uint32_t len, uint64_t lo, uint64_t h
 struct scan_stats {
 	size_t sites, skipped, undecodable, rejected, strong_only;              /* syscall */
 	size_t sys_tramp, sys_int3, sys_nospace, sys_branch; /* トランポリン、int3 (形が違う)、置き場所が無い、分岐の行き先 */
+	size_t sys_abs; /* 置き場所が無く、低い番地の置き場で受ける (sys_tramp の内数。sys_nospace には数えない) */
 	size_t gs, gs_compact, gs_generic, gs_int3, gs_unsupported; /* %gs */
 	size_t gs_nospace, gs_table, gs_shape; /* jump table の中、TSD の形でない (書き換えない) */
 	size_t gs_abs; /* 置き場所が足りず、低い番地の置き場で受ける (gsabs.h。gs_nospace の内数) */
@@ -572,8 +576,11 @@ static void gsabs_init(const char *dir)
 	eprintf("ydkd-xnu: 低い番地の置き場 (YDK_GS_ABS=1): %u か所 (世代 %08x)\n", gsabs_n, gsabs_gen);
 }
 
-/* 新しいサイト: トランポリンの本体 t[0..n) と命令の長さ len。id か -1 (rt_add_lock の中で) */
-static int64_t gsabs_new(const uint8_t *t, int n, int len)
+/*
+ * 新しいサイト: トランポリンの本体 t[0..n) と命令の長さ len。id か -1 (rt_add_lock の中で)。rc_at < 0 なら本体の後ろに
+ * jmp *[戻りの欄] を足す (%gs)。rc_at >= 0 なら足さず、本体の t[rc_at..rc_at+4) に戻りの欄の番地 (abs32) を入れる (syscall)
+ */
+static int64_t gsabs_new2(const uint8_t *t, int n, int len, int rc_at)
 {
 	if (gsabs_on() && gsabs_n >= GSABS_MAX) {
 		static volatile LONG full;
@@ -581,7 +588,7 @@ static int64_t gsabs_new(const uint8_t *t, int n, int len)
 			eprintf("ydkd-xnu: 低い番地の置き場の id が尽きた (%u)。gsabs.bin を消すと世代を改めて取り込み直す\n", gsabs_n);
 		return -1;
 	}
-	if (!gsabs_on() || n <= 0 || n + 7 > GSABS_SLOT || len < 7 || len > 15)
+	if (!gsabs_on() || n <= 0 || n + 7 > GSABS_SLOT || len < 7 || len > 15 || (rc_at >= 0 && rc_at + 4 > n))
 		return -1;
 	AcquireSRWLockExclusive(&gsabs_lock);
 	if (gsabs_n >= GSABS_MAX) {
@@ -594,15 +601,24 @@ static int64_t gsabs_new(const uint8_t *t, int n, int len)
 	memcpy(slot, t, (size_t)n);
 	/* jmp *[GSABS_RCELL + 8 * id] (戻りの欄。プロセスごと) */
 	uint32_t rc = (uint32_t)(GSABS_RCELL + 8ull * id);
-	slot[n] = 0xff;
-	slot[n + 1] = 0x24;
-	slot[n + 2] = 0x25;
-	memcpy(slot + n + 3, &rc, 4);
+	if (rc_at >= 0) {
+		memcpy(slot + rc_at, &rc, 4);
+	} else {
+		slot[n] = 0xff;
+		slot[n + 1] = 0x24;
+		slot[n + 2] = 0x25;
+		memcpy(slot + n + 3, &rc, 4);
+	}
 	gsabs_len[id] = (uint8_t)len;
 	gsabs_put(id, slot);
 	gsabs_n++;
 	ReleaseSRWLockExclusive(&gsabs_lock);
 	return id;
+}
+
+static int64_t gsabs_new(const uint8_t *t, int n, int len)
+{
+	return gsabs_new2(t, n, len, -1);
 }
 
 /* 足した id を gsabs.bin に書き足す (表を書く前に。表が gsabs.bin に無い id を持たないように)。0 か -1 */
@@ -752,7 +768,7 @@ struct dec_list {
 	size_t nsys, csys;
 	size_t *br; /* セクションの中への直接の分岐 (jmp / jcc / call rel) の行き先 */
 	size_t nbr, cbr;
-	size_t n, prev; /* セクションの長さ、前の命令の位置 */
+	size_t n, prev, pprev; /* セクションの長さ、前の命令の位置、その前の命令の位置 */
 	struct cand *gs;
 	size_t ngs, cgs;
 	struct cand *sidt; /* sidt (0F 01 /1、メモリの operand、プレフィックスなし) */
@@ -885,7 +901,8 @@ static void on_insn(uint64_t addr, int len, int flags, void *arg)
 		return;
 	}
 	size_t o = (size_t)(addr - d->va);
-	size_t prev = d->prev;
+	size_t prev = d->prev, pprev = d->pprev;
+	d->pprev = prev;
 	d->prev = o;
 	table_hint(d, o, len);
 	if (flags & (X86_F_REL8 | X86_F_REL32)) {
@@ -917,7 +934,14 @@ static void on_insn(uint64_t addr, int len, int flags, void *arg)
 			return;
 		}
 		d->sys = s;
-		d->sys[d->nsys++] = o | (o >= 5 && prev == o - 5 && d->p[o - 5] == 0xb8 ? SYS_B8 : 0);
+		const uint8_t *q = d->p;
+		size_t fl = o >= 5 && prev == o - 5 && q[o - 5] == 0xb8 ? SYS_B8 : 0;
+		/* b8 imm32; 49 89 ca; 0f 05 か 49 89 ca; b8 imm32; 0f 05 (imm32 の上の 1 バイトが 0〜4)。低い番地の置き場に回せる形 */
+		if (o >= 8 && pprev == o - 8 &&
+		    ((prev == o - 3 && q[o - 8] == 0xb8 && q[o - 4] <= 4 && q[o - 3] == 0x49 && q[o - 2] == 0x89 && q[o - 1] == 0xca) ||
+		     (prev == o - 5 && q[o - 8] == 0x49 && q[o - 7] == 0x89 && q[o - 6] == 0xca && q[o - 5] == 0xb8 && q[o - 1] <= 4)))
+			fl |= SYS_W10;
+		d->sys[d->nsys++] = o | fl;
 		return;
 	}
 	if (len >= 3 && d->p[o] == 0x0f && d->p[o + 1] == 0x01 && (d->p[o + 2] >> 6) != 3 && ((d->p[o + 2] >> 3) & 7) == 1) {
@@ -978,9 +1002,61 @@ static int any_inside(const size_t *a, size_t n, size_t lo, size_t hi)
  * 3 バイト目になるので、arch 層 (user_ydk.c) が e9 の行き先のトランポリンを確かめて lea の所へ向け直す
  * (やり直しは syscall だけを実行し直す: mov %rcx,%r10 はやり直さない。本物と同じ)。
  * 分岐の行き先や関数の先頭が並びの中 (先頭を除く) にあれば書き換えず int3; nop にする。1: 書き換えた、0: しない
+ *
+ * 隙間が無い時 (12-09、todo の simsyscall): 低い番地の置き場 (gsabs.h) があり、デコーダーが「mov $imm32,%eax と
+ * mov %rcx,%r10 (順はどちらでも); syscall」の 10 バイト (w10) を見ていれば、サイトを
+ *   ff 24 25 <欄>; cc; cc 90   (jmp *[欄]; 埋め; int3; nop)
+ * にし、置き場のトランポリンを
+ *   元の 2 命令; mov [戻りの欄],%rcx; jmp *%gs:YDK_SYS_TEB_ENTRY
+ * にする。戻りの欄はプロセスごとにサイトの終わり (= syscall の次) を持つ (%gs の置き場と同じく uproc が書く)。カーネルの
+ * syscall のやり直し (rip -= 2) はサイトの最後の cc 90 に来て、今の int3; nop の遅い道で syscall だけをやり直す
+ * (arch 層の sys_restart_target は rip - 3 が欄のバイト (0x7f 以下) なので e9 と見ない)
  */
-static int sys_tramp(struct hfile *f, const uint8_t *p, size_t o, int b8, uint64_t fileoff, uint64_t lo, uint64_t hi,
-		     const struct dec_list *d, const size_t *cut, size_t ncut, struct scan_stats *st)
+static int sys_abs(struct hfile *f, const uint8_t *p, size_t o, uint64_t fileoff, const struct dec_list *d,
+		   const size_t *cut, size_t ncut, struct scan_stats *st)
+{
+	size_t s0 = o - 8;
+	uint64_t off = fileoff + s0;
+	int fits = (off & 0xfff) + 10 <= 4096;
+	if (!fits || any_inside(d->br, d->nbr, s0, o + 2) || any_inside(cut, ncut, s0, o + 2))
+		return 0;
+	if (!f->gsabs) {
+		f->gsabs_could++;
+		return 0;
+	}
+	uint8_t t[32];
+	int n = 8;
+	memcpy(t, p + s0, 8);
+	int rc_at = n + 4;
+	static const uint8_t movrcx[4] = {0x48, 0x8b, 0x0c, 0x25}; /* mov abs32,%rcx (欄は gsabs_new2 が入れる) */
+	memcpy(t + n, movrcx, 4);
+	memset(t + n + 4, 0, 4);
+	n += 8;
+	static const uint8_t jgs[8] = {0x65, 0xff, 0x24, 0x25, YDK_SYS_TEB_ENTRY & 0xff, YDK_SYS_TEB_ENTRY >> 8, 0, 0};
+	memcpy(t + n, jgs, 8);
+	n += 8;
+	int64_t id = gsabs_new2(t, n, 10, rc_at);
+	if (id < 0)
+		return 0;
+	uint8_t s[10];
+	uint32_t cell = (uint32_t)(GSABS_TPTR + 8ull * (uint64_t)id);
+	s[0] = 0xff;
+	s[1] = 0x24;
+	s[2] = 0x25;
+	memcpy(s + 3, &cell, 4);
+	s[7] = 0xcc;
+	s[8] = 0xcc;
+	s[9] = 0x90;
+	if (patch_add(f, off, s, 10) < 0)
+		return -1;
+	st->sys_abs++;
+	st->sys_tramp++;
+	f->gsabs_used++;
+	return 1;
+}
+
+static int sys_tramp(struct hfile *f, const uint8_t *p, size_t o, int b8, int w10, uint64_t fileoff, uint64_t lo,
+		     uint64_t hi, const struct dec_list *d, const size_t *cut, size_t ncut, struct scan_stats *st)
 {
 	size_t s0;
 	if (o >= 3 && p[o - 3] == 0x49 && p[o - 2] == 0x89 && p[o - 1] == 0xca)
@@ -1001,8 +1077,10 @@ static int sys_tramp(struct hfile *f, const uint8_t *p, size_t o, int b8, uint64
 	n = (int)(o - s0);
 	uint64_t at = gap_alloc(f, (uint32_t)(n + 15), lo, hi);
 	if (at == UINT64_MAX) {
-		st->sys_nospace++;
-		return 0;
+		int r = w10 ? sys_abs(f, p, o, fileoff, d, cut, ncut, st) : 0;
+		if (r == 0)
+			st->sys_nospace++;
+		return r;
 	}
 	uint64_t end = fileoff + o + 2; /* サイトの終わり (ファイルの中の位置) */
 	t[n++] = 0x48;
@@ -1269,6 +1347,46 @@ static void dump_bytes(const uint8_t *p, size_t n)
 		fprintf(dump_txt, "%02x", p[i]);
 }
 
+/* [lo, hi) (ファイルの中の位置) が f->pt[from..to) のパッチと重なるか */
+static int sidt_overlaps(const struct hfile *f, size_t from, size_t to, uint64_t lo, uint64_t hi)
+{
+	for (size_t i = from; i < to && i < f->npt; i++)
+		if (f->pt[i].off < hi && f->pt[i].off + f->pt[i].len > lo)
+			return 1;
+	return 0;
+}
+
+/*
+ * sidt: トランポリン (sidt_tramp)。できなければ先頭を int3 に (user_ydk.c の ydk_sidt_int3_emulate)。jump table の
+ * 中は書き換えない。scan_section から、低い番地の置き場がある時は %gs より前に、無い時は後に呼ぶ。-1 は誤り
+ */
+static int sidt_pass(struct hfile *f, const uint8_t *p, size_t n, uint64_t va, uint64_t fileoff, uint64_t lo, uint64_t hi,
+		     const struct dec_list *d, const size_t *cut, size_t ncut, size_t pt0, struct scan_stats *st)
+{
+	for (size_t i = 0; i < d->nsidt; i++) {
+		const struct cand *c = &d->sidt[i];
+		int how = 'T';
+		if (in_table(d, c->o, c->len)) {
+			st->sidt_table++;
+		} else {
+			int tr = sidt_enabled() ? sidt_tramp(f, p, n, c->o, c->len, fileoff, lo, hi, d, cut, ncut, pt0, st) : 0;
+			static const uint8_t cc = 0xcc;
+			if (tr < 0 || (!tr && patch_add(f, fileoff + c->o, &cc, 1) < 0))
+				return -1;
+			if (!tr)
+				st->sidt++;
+			how = tr ? 'J' : 'I';
+		}
+		if (dumping()) {
+			fprintf(dump_txt, "D %u %llu %llu %d %c ", (unsigned)(f - files), (unsigned long long)(fileoff + c->o),
+				(unsigned long long)(va + c->o), c->len, how);
+			dump_bytes(p + c->o, (size_t)c->len + 8 <= n - c->o ? (size_t)c->len + 8 : n - c->o);
+			fputc('\n', dump_txt);
+		}
+	}
+	return 0;
+}
+
 /*
  * p[0..n) は番地 va、ファイルの中の位置 fileoff の命令のセクション。トランポリンは [lo, hi) に置く。fs はその image の
  * 関数の先頭 (無ければ NULL)
@@ -1316,7 +1434,7 @@ static int scan_section(struct hfile *f, const uint8_t *p, size_t n, uint64_t va
 		size_t e = k + 1 < ncut ? cut[k + 1] : n;
 		d.rlo = cut[k];
 		d.rhi = e;
-		d.prev = SIZE_MAX;
+		d.prev = d.pprev = SIZE_MAX;
 		x86_sweep(p + cut[k], e - cut[k], va + cut[k], on_insn, &d);
 		table_finish(&d);
 	}
@@ -1340,10 +1458,11 @@ static int scan_section(struct hfile *f, const uint8_t *p, size_t n, uint64_t va
 	for (size_t o = 0; o + 1 < n; o++) {
 		if (p[o] != 0x0f || p[o + 1] != 0x05)
 			continue;
-		while (k < d.nsys && (d.sys[k] & ~SYS_B8) < o)
+		while (k < d.nsys && (d.sys[k] & ~SYS_FLAGS) < o)
 			k++;
-		int dec = k < d.nsys && (d.sys[k] & ~SYS_B8) == o;
+		int dec = k < d.nsys && (d.sys[k] & ~SYS_FLAGS) == o;
 		int b8 = dec && (d.sys[k] & SYS_B8);
+		int w10 = dec && (d.sys[k] & SYS_W10);
 		int strong = strong_syscall(p, o);
 		int take = strong || (dec && setup_near(p, o));
 		if (dumping())
@@ -1363,7 +1482,7 @@ static int scan_section(struct hfile *f, const uint8_t *p, size_t n, uint64_t va
 		}
 		if (take) {
 			static const uint8_t cc90[2] = {0xcc, 0x90};
-			int tr = sys_enabled() ? sys_tramp(f, p, o, b8, fileoff, lo, hi, &d, cut, ncut, st) : 0;
+			int tr = sys_enabled() ? sys_tramp(f, p, o, b8, w10, fileoff, lo, hi, &d, cut, ncut, st) : 0;
 			if (tr < 0 || (!tr && patch_add(f, fileoff + o, cc90, 2) < 0))
 				goto out;
 			st->sites++;
@@ -1387,11 +1506,25 @@ static int scan_section(struct hfile *f, const uint8_t *p, size_t n, uint64_t va
 	}
 	qsort(d.gs, d.ngs, sizeof *d.gs, cmp_cand);
 	qsort(d.tt, d.ntt, sizeof *d.tt, cmp_size); /* gs_move と sidt_tramp が見る */
+	/*
+	 * 低い番地の置き場 (YDK_GS_ABS=1) がある時は、sidt のトランポリンを %gs より先に置く (12-09)。%gs は隙間が無くても
+	 * 置き場に回れるが、sidt は int3 に落ちる。iOS のシミュレーターの process が使う /usr/lib/system/libsystem_pthread.dylib の
+	 * pthread_cpu_number_np の sidt が、%gs のトランポリンに隙間を使い切られて int3 になり、malloc のたびにトラップしていた
+	 * (sim の回で 7,830 万回、合わせて 2,285 秒)。先に置いた sidt のパッチと重なる %gs の候補 (即値の中の 0x65 などの見誤り。
+	 * 本物の %gs の命令は sidt が写す命令に入らない) は書き換えない
+	 */
+	int sidt_first = gsabs_on();
+	size_t pt_sys = f->npt; /* syscall のパッチの後 (ここからが先に置く sidt のパッチ) */
+	if (sidt_first && sidt_pass(f, p, n, va, fileoff, lo, hi, &d, cut, ncut, pt0, st) < 0)
+		goto out;
+	size_t pt_sidt = f->npt;
 	size_t end = 0;
 	for (size_t i = 0; i < d.ngs; i++) {
 		struct cand *c = &d.gs[i];
 		int how = 'O'; /* 重なる (同じ位置ならデコーダーの候補は強い並びの後ろに並ぶ) */
-		if (c->o >= end && in_table(&d, c->o, c->len)) {
+		if (pt_sidt > pt_sys && c->o >= end && sidt_overlaps(f, pt_sys, pt_sidt, fileoff + c->o, fileoff + c->o + (uint64_t)c->len)) {
+			how = 'S'; /* 先に置いた sidt のパッチと重なる */
+		} else if (c->o >= end && in_table(&d, c->o, c->len)) {
 			how = 'T'; /* jump table の中 (書き換えると表が壊れる) */
 			st->gs_table++;
 		} else if (c->o >= end) {
@@ -1417,31 +1550,8 @@ static int scan_section(struct hfile *f, const uint8_t *p, size_t n, uint64_t va
 			fputc('\n', dump_txt);
 		}
 	}
-	/*
-	 * sidt: トランポリン (sidt_tramp)。できなければ先頭を int3 に (user_ydk.c の ydk_sidt_int3_emulate)。jump table の
-	 * 中は書き換えない
-	 */
-	for (size_t i = 0; i < d.nsidt; i++) {
-		struct cand *c = &d.sidt[i];
-		int how = 'T';
-		if (in_table(&d, c->o, c->len)) {
-			st->sidt_table++;
-		} else {
-			int tr = sidt_enabled() ? sidt_tramp(f, p, n, c->o, c->len, fileoff, lo, hi, &d, cut, ncut, pt0, st) : 0;
-			static const uint8_t cc = 0xcc;
-			if (tr < 0 || (!tr && patch_add(f, fileoff + c->o, &cc, 1) < 0))
-				goto out;
-			if (!tr)
-				st->sidt++;
-			how = tr ? 'J' : 'I';
-		}
-		if (dumping()) {
-			fprintf(dump_txt, "D %u %llu %llu %d %c ", (unsigned)(f - files), (unsigned long long)(fileoff + c->o),
-				(unsigned long long)(va + c->o), c->len, how);
-			dump_bytes(p + c->o, (size_t)c->len + 8 <= n - c->o ? (size_t)c->len + 8 : n - c->o);
-			fputc('\n', dump_txt);
-		}
-	}
+	if (!sidt_first && sidt_pass(f, p, n, va, fileoff, lo, hi, &d, cut, ncut, pt0, st) < 0)
+		goto out;
 	r = 0;
 out:
 	free(cut);
@@ -1558,8 +1668,9 @@ static void log_stats(const char *what, const char *name, const struct scan_stat
 		 what, name, st->sites, st->rejected, st->strong_only, st->gs, st->gs_compact, st->gs_generic, st->gs_int3,
 		 st->gs_nospace, st->gs_abs, st->gs_unsupported, st->gs_table, st->gs_shape);
 	if (st->sites)
-		core_log("hostfs:   syscall のトランポリン %zu 個、int3 %zu 個 (形が違う %zu、置き場所が無い %zu、分岐の行き先 %zu)%s",
-			 st->sys_tramp, st->sites - st->sys_tramp, st->sys_int3, st->sys_nospace, st->sys_branch,
+		core_log("hostfs:   syscall のトランポリン %zu 個、int3 %zu 個 (形が違う %zu、置き場所が無い %zu、分岐の行き先 %zu)、"
+			 "トランポリンのうち低い番地の置き場 %zu 個%s",
+			 st->sys_tramp, st->sites - st->sys_tramp, st->sys_int3, st->sys_nospace, st->sys_branch, st->sys_abs,
 			 sys_enabled() ? "" : "。作らない (YDK_SYS_TRAMP=0 など)");
 	if (st->sidt || st->sidt_table || st->sidt_tramp)
 		core_log("hostfs:   sidt のトランポリン %zu 個、int3 %zu 個 (形 %zu、スタックの形でない %zu、後ろを写せない %zu、"
@@ -1888,6 +1999,11 @@ uint64_t hostfs_file_size(uint32_t idx)
 const char *hostfs_file_win(uint32_t idx)
 {
 	return idx < nfiles ? files[idx].win : "";
+}
+
+int hostfs_file_has_copy(uint32_t idx)
+{
+	return idx < nfiles && files[idx].h != INVALID_HANDLE_VALUE;
 }
 
 /* 書き換えの表 (位置、長さ、中身) のハッシュ。影のファイルが、今の表から作ったものかを見分ける */
@@ -3198,7 +3314,7 @@ static long tab_ingest_img(const char *path, const uint8_t *img, size_t len)
 	return r;
 }
 
-static int32_t page_patch_locked(uint8_t *p, uint64_t fileoff, uint64_t filesize);
+static int32_t page_patch_locked(uint8_t *p, uint64_t fileoff, uint64_t filesize, uint64_t h);
 static int rt_keys_init(char *err, size_t errlen);
 static void tab_compact_all(void);
 static void dsc_tab_start(void);
@@ -3211,10 +3327,16 @@ int32_t hostfs_page_patch(uint64_t addr, uint64_t fileoff, uint64_t filesize)
 {
 	if (!npidx)
 		return 0;
+	/*
+	 * ページのハッシュは錠の外で (12-09、todo の ppatch。シミュレーターの回で 604 万回、錠の中 16 秒)。ほかの CPU が同じページを
+	 * 書き換えている最中に読んでハッシュが外れても、錠の中では表のページは 2 つ目のハッシュ、ファイルのページは元の中身と比べて
+	 * 合わなければ当てないので、二重に書き換えない (前と同じく、書き換え済みのページは表に無いページとして 0 で戻る)
+	 */
+	uint64_t h = page_hash((const uint8_t *)(uintptr_t)addr);
 	uint64_t t0 = ydk_perf ? __rdtsc() : 0;
 	AcquireSRWLockExclusive(&page_patch_lock);
 	uint64_t t1 = ydk_perf ? __rdtsc() : 0;
-	int32_t r = page_patch_locked((uint8_t *)(uintptr_t)addr, fileoff, filesize);
+	int32_t r = page_patch_locked((uint8_t *)(uintptr_t)addr, fileoff, filesize, h);
 	ReleaseSRWLockExclusive(&page_patch_lock);
 	if (ydk_perf) {
 		InterlockedIncrement64(&perf_pp_n);
@@ -3341,7 +3463,7 @@ int hostfs_gsabs_sites(uint64_t pa, uint16_t *off, uint32_t *id, uint8_t *len, i
 	}
 	/*
 	 * 覚えが無い (か中身が合わない): ページを直になめる。サイトは FF 24 25 <欄> の後に、命令の長さまで int3 が続く形
-	 * (gs_rewrite)。欄は置き場の番地で id は足したもの。ゲストのコードがこの形で 0x50000000 台を指すことは無い
+	 * (gs_rewrite。syscall の sys_abs は最後が cc 90)。欄は置き場の番地で id は足したもの。ゲストのコードがこの形で 0x50000000 台を指すことは無い
 	 */
 	const uint8_t *q = (const uint8_t *)(uintptr_t)(YDK_PHYSMAP_BASE + pa);
 	uint32_t nid = gsabs_n;
@@ -3356,9 +3478,10 @@ int hostfs_gsabs_sites(uint64_t pa, uint16_t *off, uint32_t *id, uint8_t *len, i
 		uint8_t l = gsabs_len[i];
 		if (l < 7 || j + l > 4096)
 			continue;
+		/* 埋めは int3。syscall のサイト (sys_abs) は最後が int3; nop (cc 90) */
 		int pad = 1;
 		for (uint32_t k = 7; k < l; k++)
-			pad &= q[j + k] == 0xcc;
+			pad &= q[j + k] == 0xcc || (k == l - 1u && l >= 9 && q[j + k] == 0x90 && q[j + k - 1] == 0xcc);
 		if (!pad)
 			continue;
 		if (n < max) {
@@ -3420,9 +3543,8 @@ static void dsctab_check(const uint8_t *p, uint64_t fileoff, uint64_t filesize, 
 	else if (hb)
 		InterlockedIncrement64(&dsck_onlytab);
 }
-static int32_t page_patch_locked(uint8_t *p, uint64_t fileoff, uint64_t filesize)
+static int32_t page_patch_locked(uint8_t *p, uint64_t fileoff, uint64_t filesize, uint64_t h)
 {
-	uint64_t h = page_hash(p);
 	size_t lo = 0, hi = npidx;
 	while (lo < hi) {
 		size_t mid = (lo + hi) / 2;
@@ -3482,8 +3604,9 @@ static int32_t page_patch_locked(uint8_t *p, uint64_t fileoff, uint64_t filesize
 	 * 表に無いページ: syscall の強い形 (mov %rcx,%r10; syscall) があれば -2 (書き換えの漏れ。--patchdir に無い
 	 * ファイルかもしれない。書き換えずに走らせると Windows の syscall になる)。arch 層がファイルの名前を出す
 	 */
-	for (int i = 0; i + 5 <= 4096; i++)
-		if (p[i] == 0x49 && p[i + 1] == 0x89 && p[i + 2] == 0xca && p[i + 3] == 0x0f && p[i + 4] == 0x05)
+	/* 頭のバイト (0x49) は memchr で探す (1 バイトずつ比べる輪より速い。12-09) */
+	for (const uint8_t *q = p, *e = p + 4096 - 4; q < e && (q = memchr(q, 0x49, (size_t)(e - q))) != NULL; q++)
+		if (q[1] == 0x89 && q[2] == 0xca && q[3] == 0x0f && q[4] == 0x05)
 			return -2;
 	return 0;
 }

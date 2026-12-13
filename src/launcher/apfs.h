@@ -44,5 +44,15 @@ int apfs_bootinfo(struct apfs *a, struct apfs_bootinfo *bi);
 /* ボリューム (名前か UUID) の中のファイルを outpath に写す。圧縮 (decmpfs) は扱わない。成功で 0 */
 int apfs_get(struct apfs *a, const char *vol, const char *path, const wchar_t *outpath);
 void apfs_fmt_uuid(const uint8_t *u, char *out);
+/*
+ * 役 role (0x40 が Data) の封印していないボリュームの中のファイル path の extent。off はイメージの中のバイトの位置 (疎な所は 0)。
+ * 圧縮 (decmpfs) のファイルと max を超える数は -1 (ydkd-xnu が iPad の共有キャッシュを target.img から直に map するため)
+ */
+struct apfs_extent {
+	uint64_t la, len, off;
+};
+int apfs_file_extents(struct apfs *a, uint16_t role, const char *path, struct apfs_extent *out, int max, int *n, uint64_t *size);
+/* 役 role の封印していないボリュームのディレクトリ path の中の名前を全部 fn に渡す。無ければ -1 */
+int apfs_dir(struct apfs *a, uint16_t role, const char *path, void (*fn)(const char *name, void *ctx), void *ctx);
 
 #endif

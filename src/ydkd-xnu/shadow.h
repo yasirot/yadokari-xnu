@@ -58,6 +58,21 @@ void shadow_finish(void);
 int shadow_gran_unit(int32_t sid, uint32_t g, uint32_t unit_grans, uint32_t *u0, uint32_t *un, uint64_t *foff);
 uint64_t shadow_sim_same_unfilled(void);
 uint64_t shadow_arch_stat(int32_t sid, int k);
+/*
+ * 版 36 (band。環境変数 YDK_DSCBAND=1): macOS の共有キャッシュの影をファイルにせず、arch 層が band (物理番地の決まった所) に
+ * page-in させたページを、ゲストの物理メモリのセクションのビューで置く。shadow_band は arch 層の表を受け取る。
+ * shadow_break: 粒 g が前の粒と物理番地で続かない (ビューを分ける) なら 1
+ */
+int32_t shadow_band(int32_t sid, uint64_t gpa, uint64_t valid, uint32_t ngran, uint64_t maps);
+int shadow_break(int32_t sid, uint32_t g);
+/* dscfill.c のため: band か、arch 層の表が来たか、前の起動で揃った粒の並び (*out は呼び手が free) */
+int shadow_is_band(int32_t sid);
+/* band の粒が埋まっていない訳: 0 band でない、1 書き換えのある粒、2 表がまだ、3 単位が無い、4 ページが揃っていない、5 埋まった */
+int shadow_band_why(int32_t sid, uint32_t g);
+/* uproc.c から: 粒 [g0, g0 + n) を使った (システムで初めて使った順を覚え、次の起動でその順に先に読ませる) */
+void shadow_band_use(int32_t sid, uint32_t g0, uint32_t n);
+int shadow_band_ready(int32_t sid);
+size_t shadow_band_order(int32_t sid, uint32_t **out);
 int shadow_ws_on(void);
 void shadow_ws_mark(int32_t sid, uint64_t addr, int now);
 void shadow_ws_now_clear(void);

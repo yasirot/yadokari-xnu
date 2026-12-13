@@ -1,0 +1,113 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0040] vm: let a user-mode XNU place the pages of chosen files at fixed physical addresses
+
+A user-mode XNU on Windows shows each user page to a host process as a view of
+the guest RAM section. A page the kernel reads in for a file lands on any free
+physical page, so the pages of a large file that every process maps (the dyld
+shared cache) can only be shown 4 KB at a time, each on its own page fault.
+yadokari-xnu used to keep a rewritten copy of the cache on the host disk
+instead (internal/design/shared-translation.md).
+
+When YDK_XNU_USER is defined and the arch layer turned its "band" on (boot-arg
+ydk_band=1), vm_object_upl_request() first asks the arch layer for the page of
+an absent offset: for the files the arch layer chose, it hands out the page at
+that offset's fixed physical address (taken earlier with cpm_allocate and
+passed through vm_page_grab_finalize by patch 0027), so the pages of a file
+stay physically in file order. vm_page_free_queue_enter_list() first drops the
+band's pages from the list it is given: a freed band page never goes back to
+the free queues, so its content (the file's bytes) stays where the host shows
+it; the arch layer gives that offset an ordinary page if it is read in again.
+Other threads and builds without YDK_XNU_USER read one global and go on.
+
+This cannot live in the arch layer: the page for an absent offset is taken in
+the middle of vm_object_upl_request(), and vm_page_free_queue_enter_list() is a
+static function every free path goes through.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-11.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -6563,6 +6563,16 @@
+  *
+  */
+ 
++#if defined(YDK_XNU_USER)
++/*
++ * yadokari-xnu (patch 0040): the arch layer may place the pages of chosen files
++ * at fixed physical addresses (its "band"), so that the host can show a run of
++ * them to user processes as one view of the guest RAM section.
++ */
++extern volatile int ydk_band_active;
++extern vm_page_t ydk_band_grab(vm_object_t object, vm_object_offset_t offset, int options);
++#endif
++
+ __private_extern__ kern_return_t
+ vm_object_upl_request(
+ 	vm_object_t             object,
+@@ -7077,6 +7087,14 @@
+ 
+ 					dst_page = vm_object_page_grab(object);
+ 				}
++#if defined(YDK_XNU_USER)
++				if (dst_page == VM_PAGE_NULL && __improbable(ydk_band_active != 0)) {
++					dst_page = ydk_band_grab(object, dst_offset, grab_options);
++					if (dst_page != VM_PAGE_NULL) {
++						page_grab_count++;
++					}
++				}
++#endif
+ 				if (dst_page == VM_PAGE_NULL) {
+ 					/*
+ 					 * need to allocate a page
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -1374,6 +1374,11 @@
+  * with that too.
+  */
+ #endif /* HAS_MTE */
++#if defined(YDK_XNU_USER)
++/* yadokari-xnu (patch 0040): the pages of the arch layer's band never go back to the free queues */
++extern volatile int ydk_band_active;
++extern vm_page_list_t ydk_band_filter(vm_page_list_t list);
++#endif
+ static void
+ vm_page_free_queue_enter_list(vm_page_list_t list, vmp_release_options_t opts)
+ {
+@@ -1382,6 +1387,15 @@
+ 	bool                   do_secluded = false;
+ 	vmp_free_list_result_t result = { };
+ 	vm_page_t              mem;
++
++#if defined(YDK_XNU_USER)
++	if (__improbable(ydk_band_active != 0) && !(opts & VMP_RELEASE_STARTUP)) {
++		list = ydk_band_filter(list);
++		if (list.vmpl_count == 0) {
++			return;
++		}
++	}
++#endif
+ 
+ 	LCK_MTX_ASSERT(&vm_page_queue_lock,
+ 	    (opts & VMP_RELEASE_Q_LOCKED)

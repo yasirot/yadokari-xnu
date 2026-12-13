@@ -984,11 +984,92 @@ pfk_all_dump(void)
 	}
 }
 
+/*
+ * 調べ (起動の引数 ydk_pftag=<名前>。12-12): その名前の process の無名のメモリの fault を、地図の項目の VM の tag (VME_ALIAS。malloc の
+ * nano / tiny / small、スタックなど) ごとに、読み / 書き × PTE なし / あり で数え、同じ 64KB の塊で初めての fault の数も数える (塊ごとに
+ * まとめて置けば、回数がどれだけ減るかの見込み)。システム終了の時に出す
+ */
+extern int proc_selfpid(void);
+static char pft_name[17];
+static int pft_on = -1;
+static uint64_t pft_n[256][5]; /* [tag][読み PTE なし、書き PTE なし、読み PTE あり、書き PTE あり、塊で初めて] */
+#define PFT_SET (1u << 16)
+static uint64_t pft_blk[PFT_SET]; /* 触った 64KB の塊 (番地 >> 16 | 1)。pid が変わったら消す */
+static int pft_pid = -1;
+static LCK_GRP_DECLARE(pft_grp, "ydk_pftag");
+static LCK_SPIN_DECLARE(pft_lck, &pft_grp);
+
+static void
+pft_note(uint64_t va, uint64_t err)
+{
+	vm_map_t map = current_map();
+	vm_map_entry_t e = VM_MAP_ENTRY_NULL;
+	int tag = -1;
+	vm_map_ilk_lock_shared(map);
+	if (vm_map_lookup_or_next(map, (vm_map_address_t)va, &e) && !e->is_sub_map && e->vme_start <= va) {
+		vm_object_t o = VME_OBJECT(e);
+		if (!(o != VM_OBJECT_NULL && (!o->internal || (o->shadow != VM_OBJECT_NULL && !o->shadow->internal)))) {
+			tag = (int)VME_ALIAS(e) & 0xff;
+		}
+	}
+	vm_map_ilk_unlock_shared(map);
+	if (tag < 0) {
+		return;
+	}
+	int pid = proc_selfpid();
+	uint64_t key = ((va >> 16) << 1) | 1;
+	lck_spin_lock(&pft_lck);
+	if (pid != pft_pid) {
+		memset(pft_blk, 0, sizeof(pft_blk));
+		pft_pid = pid;
+	}
+	pft_n[tag][((err & 2) ? 1 : 0) + ((err & 1) ? 2 : 0)]++;
+	uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 48);
+	for (uint32_t k = 0; k < 64; k++) {
+		uint64_t *s = &pft_blk[(h + k) & (PFT_SET - 1)];
+		if (*s == key) {
+			break;
+		}
+		if (*s == 0) {
+			*s = key;
+			pft_n[tag][4]++;
+			break;
+		}
+	}
+	lck_spin_unlock(&pft_lck);
+}
+
+static void
+pft_dump(void)
+{
+	if (pft_on <= 0) {
+		return;
+	}
+	kprintf("ydk_pftag: %s の無名のメモリの fault (tag: 読み PTE なし / 書き PTE なし / 読み PTE あり / 書き PTE あり、64KB の塊で初めて)\n", pft_name);
+	for (int t = 0; t < 256; t++) {
+		uint64_t s = pft_n[t][0] + pft_n[t][1] + pft_n[t][2] + pft_n[t][3];
+		if (s) {
+			kprintf("ydk_pftag:   tag %3d: %llu / %llu / %llu / %llu、塊 %llu\n", t, (unsigned long long)pft_n[t][0],
+			    (unsigned long long)pft_n[t][1], (unsigned long long)pft_n[t][2], (unsigned long long)pft_n[t][3], (unsigned long long)pft_n[t][4]);
+		}
+	}
+}
+
 /* user_ydk.c のフォルトの道から (XNU に渡す前。影で済んだものは来ない) */
 void ydk_replay_note(pmap_t pmap, uint64_t va, uint64_t err);
 void
 ydk_replay_note(pmap_t pmap, uint64_t va, uint64_t err)
 {
+	if (pft_on < 0) {
+		pft_on = PE_parse_boot_argn("ydk_pftag", pft_name, sizeof(pft_name)) && pft_name[0] != 0;
+	}
+	if (pft_on > 0 && !(err & 0x10) && !(va >= RP_LO && va < RP_HI)) {
+		char nm[17] = "";
+		proc_selfname(nm, sizeof(nm));
+		if (strncmp(nm, pft_name, sizeof(nm)) == 0) {
+			pft_note(va, err);
+		}
+	}
 	if (pfk_on < 0) {
 		pfk_on = PE_parse_boot_argn("ydk_pfkind", pfk_name, sizeof(pfk_name)) && pfk_name[0] != 0;
 	}
@@ -1104,6 +1185,7 @@ ydk_replay_dump(void)
 		extern void ydk_shadow_prof_save(void);
 		ydk_shadow_prof_save(); /* 名前ごとの単位の表を残す (shadow_ydk.c) */
 	}
+	pft_dump(); /* ydk_pftag=<名前> の時だけ */
 	if (pfk_star) {
 		pfk_all_dump();
 	} else if (pfk_on > 0) {
