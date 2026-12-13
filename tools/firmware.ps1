@@ -21,11 +21,25 @@
 # -DryRun: 読んだものと、起こすコマンドを出すだけ (作り置きも作らない)。
 # 毎日のイメージ (download\macos-image.txt) は断る (稽古のイメージだけに使う)。時間切れは付けない (段 3a の封印を切ると
 # イメージが壊れる)。記録は <イメージの横>\fw-<日時>-console.log と fw.log。
+# 12-13: 5 の前に GPU の bundle と本物の AMFI の鍵を入れる (-NoGpu でない時。Data の /Library/GPUBundles に bundle が無いか、NVRAM に
+# AMFITrustedKeys が無ければ tools/install-gpu-bundle.ps1 -NvramInPlace -Fat <-GpuFat>。Recovery を 1 回起こす。本物の Mac には無い起動)。
+# GPU なしでは設定アシスタントが終わらない (todo の nogpusetup)。-Backup で、bundle を入れる前のイメージと NVRAM を
+# <イメージの横>\backup-before-gpu に控える。-Fast は start-macos.ps1 に渡す (毎日と同じ書き換えの切り替えにして、共有キャッシュの
+# 見出し .ydkdsch を上書きしない。todo の dsctag)
 param([Parameter(Mandatory = $true)][string]$Image, [Parameter(Mandatory = $true)][string]$Nvram, [switch]$DryRun,
-	[int]$Cpus = 8, [int]$Mem = 6144, [string]$SmbiosFile = '', [int]$MaxBoots = 10, [switch]$FakeGraft, [switch]$NoGpu, [switch]$FakeAmfi, [switch]$FakeSandbox)
+	[int]$Cpus = 8, [int]$Mem = 6144, [string]$SmbiosFile = '', [int]$MaxBoots = 10, [switch]$FakeGraft, [switch]$NoGpu, [switch]$FakeAmfi, [switch]$FakeSandbox,
+	[switch]$Fast, [string]$GpuFat = '', [switch]$Backup)
 $ErrorActionPreference = 'Stop'
+# コンソールの簡易編集 (QuickEdit) を切る: 最小化した窓をクリックすると選択の状態になり、台本もゲストの記録の書き出しも止まる (12-13)。
+# コンソールでない時 (入力を繋ぎ替えた時) は何もしない
+try {
+	$k = Add-Type -Name 'YdkCon' -Namespace 'Ydk' -PassThru -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n); [DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr h, out uint m); [DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h, uint m);'
+	$qh = $k::GetStdHandle(-10); $qm = [uint32]0
+	if ($k::GetConsoleMode($qh, [ref]$qm)) { [void]$k::SetConsoleMode($qh, [uint32](($qm -band 0xFFFFFFBF) -bor 0x80)) }
+} catch { }
 $repo = Split-Path -Parent $PSScriptRoot
 $Image = (Resolve-Path $Image).Path
+$Nvram = (Resolve-Path $Nvram).Path
 $imgDir = Split-Path -Parent $Image
 $daily = Join-Path $repo 'download\macos-image.txt'
 if (Test-Path $daily) {
@@ -66,6 +80,38 @@ function Find-MsysBash {
 	$roots = @($env:MSYS2_ROOT) + @(foreach ($d in Get-PSDrive -PSProvider FileSystem) { foreach ($n in 'msys64', 'MSYS2') { Join-Path $d.Root $n } })
 	foreach ($b in @($env:YDK_MSYS_BASH) + @($roots | Where-Object { $_ } | ForEach-Object { Join-Path $_ 'usr\bin\bash.exe' })) { if ($b -and (Test-Path $b)) { return $b } }
 	throw 'MSYS2 の bash が無い ($env:YDK_MSYS_BASH で指す)'
+}
+# GPU の bundle が Data にあり、NVRAM に AMFITrustedKeys があるか
+function Get-GpuState {
+	$info = @{}
+	foreach ($l in (Apfsr $Image bootinfo)) { if ("$l" -match '^(\w+)=(.*)$') { $info[$Matches[1]] = $Matches[2] } }
+	$b = $false
+	try { $b = ((Apfsr $Image ls "$($info.name) - Data" /Library/GPUBundles 1) -join "`n") -match 'reims-graphics\.bundle' } catch { }
+	$k = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Nvram)).Contains('AMFITrustedKeys=')
+	[pscustomobject]@{ Bundle = $b; Key = $k; Data = "$($info.name) - Data" }
+}
+# 入れた macOS をふつうに起こす前に、GPU の bundle と本物の AMFI の鍵を入れる (両方あれば何もしない。2 回目に走らせても同じ)
+function Install-GpuBundle {
+	$s = Get-GpuState
+	Note "GPU の bundle ($($s.Data) の /Library/GPUBundles): $($s.Bundle)、NVRAM の AMFITrustedKeys: $($s.Key)"
+	if ($s.Bundle -and $s.Key) { return }
+	$fat = if ($GpuFat) { $GpuFat } else { Join-Path $repo 'download\amfi-key\reims-signed-fat.img' }
+	if (-not (Test-Path $fat)) { throw "署名した GPU の bundle の FAT が無い: $fat (plan-real-amfi.md の mkfatimg.py。-GpuFat で指す)" }
+	Note "GPU の bundle と鍵を入れる (Recovery を 1 回): install-gpu-bundle.ps1 -NvramInPlace -Fat $fat"
+	if ($DryRun) { return }
+	if ($Backup) {
+		$bk = Join-Path $imgDir 'backup-before-gpu'
+		Note "控え: $bk (robocopy /SPARSE:Y)"
+		robocopy $imgDir $bk ([IO.Path]::GetFileName($Image)) /SPARSE:Y /NFL /NDL /NJH /NJS | Out-Null
+		if ($LASTEXITCODE -ge 8) { throw "控えに失敗 (robocopy $LASTEXITCODE)" }
+		Copy-Item $Nvram $bk -Force
+	}
+	& pwsh -NoProfile -File (Join-Path $repo 'tools\install-gpu-bundle.ps1') -Image $Image -Nvram $Nvram -NvramInPlace -Fat (Resolve-Path $fat).Path *>> $fwlog
+	if ($LASTEXITCODE) { throw "install-gpu-bundle.ps1 が失敗 (終了コード $LASTEXITCODE。$fwlog)" }
+	$s = Get-GpuState
+	Note "入れた後: bundle $($s.Bundle)、AMFITrustedKeys $($s.Key)"
+	# 鍵が無いまま起こすと start-macos.ps1 が黙って代役の AMFI に落ちる (通っても本物でない回になる) ので止まる
+	if (-not ($s.Bundle -and $s.Key)) { throw 'GPU の bundle か AMFITrustedKeys が入っていない。止まる' }
 }
 function ConvertTo-MsysPath([string]$p) { $p = (Resolve-Path $p).Path; '/' + $p.Substring(0, 1).ToLower() + ($p.Substring(2) -replace '\\', '/') }
 
@@ -111,9 +157,11 @@ for ($boot = 1; $boot -le $MaxBoots; $boot++) {
 if ($FakeAmfi) { $sa += '-FakeAmfi' }
 if ($FakeSandbox) { $sa += '-FakeSandbox' }
 	if ($NoGpu) { $sa += '-NoGpu' }
+	if ($Fast) { $sa += '-Fast' }
 	if (-not (Test-Path $plist)) {
 		Note "Boot.plist が無い ($vol $folder): ふつうの起動"
 		Note ("起こすコマンド: start-macos.ps1 " + (($sa | Select-Object -Skip 3) -join ' '))
+		if (-not $NoGpu) { Install-GpuBundle }
 		if ($DryRun) { break }
 		Note '入れた macOS を起こす。以後の再起動は start-macos.ps1 が起こし直す (台本はここで終わる)'
 		& pwsh @sa

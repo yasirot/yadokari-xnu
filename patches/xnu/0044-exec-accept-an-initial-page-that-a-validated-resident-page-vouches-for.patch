@@ -1,0 +1,138 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0044] exec: accept an initial page that a validated resident page vouches for
+
+A user-mode XNU rewrites the syscall and %gs instructions of a code page in
+place, in the page cache, after vm_fault has validated the page's original
+bytes (patches 0009 and 0029). parse_machfile() reads the Mach-O header and
+load commands with vn_rdwr(), which goes through the page cache, and hashes
+each page against the code signature. When the load commands end on the
+page where __text begins, the second exec of the file reads the rewritten
+bytes, the hash fails, and a binary with CS_KILL / CS_HARD gets
+LOAD_FAILURE.
+
+On a fresh install (2026-12-13) this kept loginwindow from starting again
+after logout or after Setup Assistant handed over to the new user: patch
+0043 printed "load_machfile of loginwindow failed: load_return 4", and
+cs_debug=1 printed "invalid initial page at offset 24576 ... tainted:1
+csflags:0x26014a01" (the first rewritten page of loginwindow is at 0x6000).
+dyld hits the same check at offset 16384 on every exec, but has no
+CS_KILL, so it only loses CS_VALID. Patch 0028 fixed the same kind of
+mismatch for decmpfs.
+
+With YDK_XNU_USER defined, when an initial page fails the check, accept it
+if the vnode's VM object holds a resident page at that offset that the VM
+has validated and found untainted, that has never been mapped writable,
+and whose bytes equal the bytes read. The rewrite happens only after such
+a validation, a write through a UPL clears the validated state, and a page
+mapped writable has vmp_wpmapped set. This cannot live in the arch layer:
+the check and its buffer are local to parse_machfile(), and the page state
+is private to osfmk/vm. Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-13.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -1800,6 +1800,31 @@
+ 						    (const void *)((uintptr_t)addr + off),
+ 						    MIN(PAGE_SIZE, cmds_size),
+ 						    &tainted);
++#if defined(YDK_XNU_USER)
++						/*
++						 * yadokari-xnu (patch 0044): the load commands were read through the page cache, and a page
++						 * that is also code (the end of the load commands and the start of __text share a page) may
++						 * have been rewritten in place by the arch layer after the VM checked it (patches 0009 and
++						 * 0029). The hash then fails on the second exec of the file. Accept the page when the bytes
++						 * read are those of a resident page the VM has validated and found untainted.
++						 */
++						if (!valid || (tainted & CS_VALIDATE_TAINTED)) {
++							extern bool ydk_cs_resident_page_vouches(memory_object_control_t control,
++							    vm_object_offset_t offset, const void *buf, vm_size_t len);
++							static int ydk_vouch_logs;
++							if (ydk_cs_resident_page_vouches((memory_object_control_t)control, (vm_object_offset_t)(file_offset + off),
++							    (const void *)((uintptr_t)addr + off), MIN(PAGE_SIZE, cmds_size))) {
++								/* the first 16, or every one with cs_debug (dyld alone comes here on every exec) */
++								if (cs_debug || ydk_vouch_logs < 16) {
++									ydk_vouch_logs++;
++									printf("ydk: %s[%d]: initial page at offset %lld matches a validated resident page (rewritten code)\n",
++									    vp->v_name, proc_getpid(p), (long long)(file_offset + off));
++								}
++								off += PAGE_SIZE;
++								continue;
++							}
++						}
++#endif
+ 						if (!valid || (tainted & CS_VALIDATE_TAINTED)) {
+ 							if (cs_debug) {
+ 								printf("CODE SIGNING: %s[%d]: invalid initial page at offset %lld validated:%d tainted:%d csflags:0x%x\n",
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -9076,6 +9076,47 @@
+ 	vm_page_map_and_validate_cs(object, page);
+ }
+ 
++#if defined(YDK_XNU_USER)
++/*
++ * yadokari-xnu (patch 0044): true when the page at `offset` of the file object behind `control` is resident,
++ * was validated by the VM and found untainted, has never been mapped writable, and holds the same `len` bytes as
++ * `buf`. The arch layer rewrites code pages in place only after the VM has validated their original bytes
++ * (patches 0009 and 0029), so such a page vouches for bytes that were read from it. A write through a UPL clears
++ * the validated state (vm_upl.c), and a page mapped writable has vmp_wpmapped set, so neither can vouch.
++ */
++bool ydk_cs_resident_page_vouches(memory_object_control_t control, vm_object_offset_t offset, const void *buf,
++    vm_size_t len);
++bool
++ydk_cs_resident_page_vouches(memory_object_control_t control, vm_object_offset_t offset, const void *buf,
++    vm_size_t len)
++{
++	extern vm_object_t memory_object_control_to_vm_object(memory_object_control_t control);
++	vm_object_t object;
++	vm_page_t m;
++	bool ok = false;
++
++	if (control == MEMORY_OBJECT_CONTROL_NULL || buf == NULL || len == 0 || len > PAGE_SIZE ||
++	    (offset & PAGE_MASK_64) != 0) {
++		return false;
++	}
++	object = memory_object_control_to_vm_object(control);
++	if (object == VM_OBJECT_NULL) {
++		return false;
++	}
++	vm_object_lock_shared(object);
++	if (object->alive && !object->terminating && !object->internal && object->code_signed) {
++		m = vm_page_lookup(object, offset);
++		if (m != VM_PAGE_NULL && !m->vmp_busy && !m->vmp_absent && !m->vmp_error && !m->vmp_wpmapped &&
++		    VMP_CS_VALIDATED(m, PAGE_SIZE, 0) && !VMP_CS_TAINTED(m, PAGE_SIZE, 0) &&
++		    memcmp((const void *)phystokv(ptoa_64(VM_PAGE_GET_PHYS_PAGE(m))), buf, len) == 0) {
++			ok = true;
++		}
++	}
++	vm_object_unlock(object);
++	return ok;
++}
++#endif
++
+ void
+ vm_page_validate_cs_mapped_chunk(
+ 	vm_page_t       page,

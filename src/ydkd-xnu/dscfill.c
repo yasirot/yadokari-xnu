@@ -336,7 +336,11 @@ static void sim_prefill(void)
 	const char *path = getenv("YDK_DSCFILL_ORDER");
 	if ((!path || !*path) && shadow_is_band(sid)) {
 		/* band: 前の起動で揃った粒 (shadow_finish が書いた印) を、起動の初めにゲストに読ませる */
-		for (int t = 0; t < 500 && !shadow_band_ready(sid); t++)
+		/*
+		 * band の表は、共有キャッシュを使う初めのプロセス (launchd) が立つ時に来る。前は 10 秒で諦めていて、遅いディスク (HDD の稽古の
+		 * イメージ) では表の前に切れ、1 粒も先に読ませなかった (12-13)。10 分まで待つ (このスレッドは待つだけ)
+		 */
+		for (int t = 0; t < 30000 && !shadow_band_ready(sid); t++)
 			Sleep(20);
 		uint32_t *gs = NULL;
 		size_t n = shadow_band_order(sid, &gs), q = 0;

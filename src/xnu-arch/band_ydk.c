@@ -77,6 +77,18 @@ static struct {
 static volatile int nbfile;
 
 static uint64_t st_handed, st_taken, st_nopool, st_retired, st_valid, st_give_fail, st_noobj;
+/*
+ * 12-13: band のページは動かさせない (ydk_band_pin。既定 1、0 で前の形)。vm_page_find_contiguous (cpm_allocate。ydk_contig の
+ * ct_grab16 が 16 枚続きを取るたびに呼ぶ) は、空きの続きが無いと使用中のページを付け替えて取る。渡した band のページ (ファイルの
+ * object に居る、ふつうのきれいなページ) も付け替えの相手になり、中身を別のページに移して band の物理ページを呼び手に渡していた
+ * (空きの列を通らないので ydk_band_filter に掛からない)。揃った印は残るので、ホストはその物理ページ (無名メモリなど別の中身) を
+ * 共有キャッシュのビューとして見せ続け、その粒を使うプロセスが一斉に落ちた (インストールの稽古の -Fast。探す位置が物理メモリを
+ * 一回りして band の頭 = 一番よく使う所に来る、起動から 3〜6 分で)
+ */
+static int band_pin = 1;
+static uint32_t band_stealtest; /* 起動の引数 ydk_band_stealtest=秒: 下の band_steal_test */
+static uint64_t st_foreign;     /* umap に来た band の物理ページが、そのファイルのその位置のページでなかった */
+uint64_t ydk_band_ct_stolen;    /* user_ydk.c の ct_grab16 が取った 16 枚続きの中の band の物理ページ */
 
 static int
 band_on(void)
@@ -93,6 +105,8 @@ band_on(void)
 			uint64_t m = (max_mem >> 20) / 5;
 			band_mb = m < 3072 ? (uint32_t)m : 3072;
 		}
+		(void)PE_parse_boot_argn("ydk_band_pin", &band_pin, sizeof(band_pin));
+		(void)PE_parse_boot_argn("ydk_band_stealtest", &band_stealtest, sizeof(band_stealtest));
 		band_onv = v > 0;
 	}
 	return band_onv;
@@ -104,6 +118,56 @@ int
 ydk_band_enabled(void)
 {
 	return band_on();
+}
+
+static inline int
+band_pa_is(uint64_t pa)
+{
+	uint64_t ci = pa >> BAND_CHUNK_SHIFT;
+	return ci < BAND_PA_SLOTS && chunk_of_pa[ci] != 0;
+}
+
+/* パッチ 0040 (vm_page_is_relocatable の頭): band の物理ページは付け替えの相手にしない */
+int ydk_band_owns(vm_page_t m);
+int
+ydk_band_owns(vm_page_t m)
+{
+	return band_pin && band_pa_is((uint64_t)VM_PAGE_GET_PHYS_PAGE(m) << PAGE_SHIFT);
+}
+
+/* user_ydk.c の ct_grab16 から: 取った続きのページの中の band の物理ページを数える (ydk_band_pin=1 なら 0 のはず) */
+void ydk_band_ct_check(vm_page_t list);
+void
+ydk_band_ct_check(vm_page_t list)
+{
+	if (!__atomic_load_n(&ydk_band_active, __ATOMIC_RELAXED)) {
+		return;
+	}
+	for (vm_page_t m = list; m != VM_PAGE_NULL; m = NEXT_PAGE(m)) {
+		if (band_pa_is((uint64_t)VM_PAGE_GET_PHYS_PAGE(m) << PAGE_SHIFT)) {
+			__atomic_fetch_add(&ydk_band_ct_stolen, 1, __ATOMIC_RELAXED);
+		}
+	}
+}
+
+/*
+ * band のページ m が、今もそのファイルの object の、その位置 (影 s の mapping k の頭から rel) に居るか。錠を取らずに読む (見誤っても
+ * 居ないとする向きにだけ)
+ */
+static bool
+band_page_at(vm_page_t m, int s, uint32_t k, uint64_t rel)
+{
+	if (!m->vmp_tabled) {
+		return false;
+	}
+	vm_object_t o = VM_PAGE_OBJECT(m);
+	int nf = __atomic_load_n(&nbfile, __ATOMIC_ACQUIRE);
+	for (int f = 0; f < nf; f++) {
+		if (bfile[f].obj == o) {
+			return bfile[f].slot == bs[s].maps[2 * k] && m->vmp_offset == bs[s].maps[2 * k + 1] + (rel & ~(uint64_t)PAGE_MASK);
+		}
+	}
+	return false;
 }
 
 /* dscfill_ydk.c から (その錠の中、vp の参照を取った後): 共有キャッシュの組のファイル slot の vnode */
@@ -127,6 +191,7 @@ ydk_band_file(struct vnode *vp, uint32_t slot)
 }
 
 static void band_adopt_all(void);
+static void band_steal_test(void);
 static uint64_t st_adopt;
 static int band_adopt_chan;
 
@@ -187,6 +252,74 @@ band_pool_thread(void *arg, wait_result_t wr)
 		thread_block(THREAD_CONTINUE_NULL);
 	}
 	printf("ydk: band: 居座ったページを取り込んだ %llu 枚\n", st_adopt);
+	if (band_stealtest && c > 0) {
+		assert_wait_timeout((event_t)&band_adopt_chan, THREAD_UNINT, band_stealtest * 1000, 1000 * NSEC_PER_USEC);
+		thread_block(THREAD_CONTINUE_NULL);
+		band_steal_test();
+	}
+}
+
+/*
+ * 試し (起動の引数 ydk_band_stealtest=秒。居座りの取り込みが終わってからその秒数の後に 1 回): ct_grab16 と同じ 16 枚続きを、探す位置が
+ * 物理メモリを一回りするまで取っては返し、band の物理ページが混ざった数を出す。ydk_band_pin=0 なら渡した band のページが取られ
+ * (64 枚で止める。その粒を使うプロセスが落ちる = 稽古の落ち方)、1 なら 0 のはず。取ったページは ct_end と同じ形で返す
+ */
+static void
+band_steal_test(void)
+{
+	uint64_t first = UINT64_MAX, prev = 0, runs = 0, stolen = 0, low = 0, t0 = mach_absolute_time();
+	int wrapped = 0;
+	const char *why = "回数の上限";
+	for (uint32_t i = 0; i < 600000; i++) {
+		if (vm_page_free_count < 2 * vm_page_free_target) {
+			if (++low > 3000) {
+				why = "空きが少ない";
+				break;
+			}
+			assert_wait_timeout((event_t)&band_adopt_chan, THREAD_UNINT, 10, 1000 * NSEC_PER_USEC);
+			thread_block(THREAD_CONTINUE_NULL);
+			continue;
+		}
+		vm_page_t list = VM_PAGE_NULL;
+		if (cpm_allocate(16 * PAGE_SIZE, &list, 0, 15, FALSE, 0) != KERN_SUCCESS || list == VM_PAGE_NULL) {
+			why = "取れなかった";
+			break;
+		}
+		uint64_t pa = UINT64_MAX;
+		vm_page_lockspin_queues();
+		for (vm_page_t m = list; m != VM_PAGE_NULL; m = NEXT_PAGE(m)) {
+			uint64_t mpa = (uint64_t)VM_PAGE_GET_PHYS_PAGE(m) << PAGE_SHIFT;
+			pa = mpa < pa ? mpa : pa;
+			stolen += band_pa_is(mpa);
+			m->vmp_busy = TRUE;
+			m->vmp_gobbled = FALSE;
+			vm_page_gobble_count--;
+			vm_page_wire_count--;
+		}
+		vm_page_unlock_queues();
+		for (vm_page_t m = list, next; m != VM_PAGE_NULL; m = next) {
+			next = NEXT_PAGE(m);
+			NEXT_PAGE(m) = VM_PAGE_NULL;
+			VM_PAGE_FREE(m);
+		}
+		runs++;
+		if (first == UINT64_MAX) {
+			first = pa;
+		} else if (pa < prev) {
+			wrapped++;
+		}
+		prev = pa;
+		if (stolen >= 64) {
+			why = "band のページが 64 枚混ざった";
+			break;
+		}
+		if (wrapped && pa >= first) {
+			why = "一回りした";
+			break;
+		}
+	}
+	printf("ydk: band: 続きの取りの試し (ydk_band_pin=%d): %llu 回取って返した (%s、頭に戻った %d 回、%llu ms)。band の物理ページが混ざった "
+	    "%llu 枚\n", band_pin, runs, why, wrapped, (mach_absolute_time() - t0) / 1000000ull, stolen);
 }
 
 /* shadow_ydk.c の sid_for から (その錠の中): 影の番号 sid が決まった。ホストが band の共有キャッシュなら表を作る */
@@ -433,6 +566,12 @@ ydk_band_note(uint64_t pa)
 	if (v == 0xffff) {
 		return;
 	}
+	/* この物理ページが、そのファイルのその位置のページでなければ印を付けない (band のページが別の用途に回っていた時。12-13) */
+	uint64_t urel = ((uint64_t)u << BAND_UNIT_SHIFT) + (r & ((1ull << BAND_UNIT_SHIFT) - 1));
+	if (!band_page_at(chunk_pages[c][r >> PAGE_SHIFT], s, k, urel)) {
+		__atomic_fetch_add(&st_foreign, 1, __ATOMIC_RELAXED);
+		return;
+	}
 	/*
 	 * 同じ粒の他のページも見る: 渡したページが object に入っていて、読み終わっている (busy でも absent でもなく、誤りも無い) なら中身は
 	 * ファイルのまま揃っている (page-in は 64KB 以上の塊で来るので、たいてい粒ごと揃う)。band のページは渡し直さないので、一度揃った
@@ -447,7 +586,8 @@ ydk_band_note(uint64_t pa)
 			continue;
 		}
 		vm_page_t m = chunk_pages[c0][((gpa0 - chunk_pa[c0]) >> PAGE_SHIFT) + (uint64_t)p];
-		if (m->vmp_tabled && !m->vmp_busy && !m->vmp_absent && !m->vmp_error && !m->vmp_restart && !m->vmp_unusual) {
+		uint64_t prel = (urel & ~(((uint64_t)1 << YDK_SHADOW_GRAN_SHIFT) - 1)) + ((uint64_t)p << PAGE_SHIFT);
+		if (band_page_at(m, s, k, prel) && !m->vmp_busy && !m->vmp_absent && !m->vmp_error && !m->vmp_restart && !m->vmp_unusual) {
 			add |= b;
 		}
 	}
@@ -494,7 +634,8 @@ ydk_band_mark_file(uint32_t slot, uint64_t off, uint64_t len)
 				uint64_t pa = upa + ((rel & ((1ull << BAND_UNIT_SHIFT) - 1)) & ~(uint64_t)PAGE_MASK);
 				uint32_t c = chunk_of_pa[pa >> BAND_CHUNK_SHIFT] - 1u;
 				vm_page_t m = chunk_pages[c][(pa - chunk_pa[c]) >> PAGE_SHIFT];
-				if (m->vmp_tabled && !m->vmp_busy && !m->vmp_absent && !m->vmp_error && !m->vmp_restart && !m->vmp_unusual) {
+				if (band_page_at(m, s, k, rel) && !m->vmp_busy && !m->vmp_absent && !m->vmp_error && !m->vmp_restart &&
+				    !m->vmp_unusual) {
 					__atomic_fetch_or(&bs[s].valid[g], b, __ATOMIC_RELEASE);
 					__atomic_fetch_add(&st_valid, 1, __ATOMIC_RELAXED);
 				}
@@ -624,4 +765,6 @@ ydk_band_dump(void)
 	printf("ydk: band: 置き場 %u MB、使った単位 %u (%u MB)、渡したページ %llu、揃った印 %llu、空きに戻さなかった %llu、2 度目の page-in "
 	    "(ふつうのページ) %llu、置き場が足りない %llu、渡せなかった %llu、object の無いファイル %llu、居座りの取り込み %llu\n", nchunks << (BAND_CHUNK_SHIFT - 20),
 	    next_unit, next_unit << (BAND_UNIT_SHIFT - 20), st_handed, st_valid, st_retired, st_taken, st_nopool, st_give_fail, st_noobj, st_adopt);
+	printf("ydk: band: 付け替えさせない (ydk_band_pin) %d、続きの取り (ct_grab16) に回った band のページ %llu、umap に来たがその位置のページで"
+	    "なかった %llu\n", band_pin, ydk_band_ct_stolen, st_foreign);
 }

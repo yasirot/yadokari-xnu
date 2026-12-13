@@ -17,6 +17,11 @@ stay physically in file order. vm_page_free_queue_enter_list() first drops the
 band's pages from the list it is given: a freed band page never goes back to
 the free queues, so its content (the file's bytes) stays where the host shows
 it; the arch layer gives that offset an ordinary page if it is read in again.
+vm_page_is_relocatable() says no for a band page: vm_page_find_contiguous()
+would otherwise move the content of a band page that sits in its file's object
+to a substitute page and hand the band page to its caller, without passing the
+free queues, while the host still shows that physical page as file content
+(added 2026-12-13).
 Other threads and builds without YDK_XNU_USER read one global and go on.
 
 This cannot live in the arch layer: the page for an absent offset is taken in
@@ -83,7 +88,7 @@ limitations under the License.
  					 * need to allocate a page
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c
-@@ -1374,6 +1374,11 @@
+@@ -1374,6 +1374,12 @@
   * with that too.
   */
  #endif /* HAS_MTE */
@@ -91,11 +96,12 @@ limitations under the License.
 +/* yadokari-xnu (patch 0040): the pages of the arch layer's band never go back to the free queues */
 +extern volatile int ydk_band_active;
 +extern vm_page_list_t ydk_band_filter(vm_page_list_t list);
++extern int ydk_band_owns(vm_page_t m);
 +#endif
  static void
  vm_page_free_queue_enter_list(vm_page_list_t list, vmp_release_options_t opts)
  {
-@@ -1382,6 +1387,15 @@
+@@ -1382,6 +1388,15 @@
  	bool                   do_secluded = false;
  	vmp_free_list_result_t result = { };
  	vm_page_t              mem;
@@ -111,3 +117,22 @@ limitations under the License.
  
  	LCK_MTX_ASSERT(&vm_page_queue_lock,
  	    (opts & VMP_RELEASE_Q_LOCKED)
+@@ -7414,6 +7429,18 @@
+ boolean_t
+ vm_page_is_relocatable(vm_page_t m, vm_relocate_reason_t reloc_reason)
+ {
++#if defined(YDK_XNU_USER)
++	/*
++	 * yadokari-xnu (patch 0040): a band page stays at its physical address.
++	 * The contiguous allocator must not move its content to a substitute page
++	 * and take the page: the host shows that physical page to user processes
++	 * as the content of the file.
++	 */
++	if (__improbable(ydk_band_active != 0) && ydk_band_owns(m)) {
++		return FALSE;
++	}
++#endif
++
+ 
+ 	if (VM_PAGE_WIRED(m) || m->vmp_gobbled || m->vmp_laundry || m->vmp_wanted ||
+ 	    m->vmp_cleaning || m->vmp_overwriting || m->vmp_free_when_done) {

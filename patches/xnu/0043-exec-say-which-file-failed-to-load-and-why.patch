@@ -1,0 +1,62 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0043] exec: say which file failed to load and why in a user-mode XNU
+
+When load_machfile() fails, exec_mach_imgact() kills the new process
+with OS_REASON_EXEC / EXEC_EXIT_REASON_BAD_MACHO whatever the load
+return was, and most of the failure points in mach_loader.c return
+without a word. launchd then only reports "exited with exit reason
+(namespace: 9 code: 0x1) - OS_REASON_EXEC".
+
+In a fresh install (2026-12-13), after Setup Assistant hands over to the
+new user, launchd's new loginwindow fails this way twelve times in a row
+and the screen stays black, while the same loginwindow binary loaded
+fine at boot. The kernel log says nothing about why.
+
+Print the pid, the file's name, the load return and the errno when
+load_machfile() fails, in a YDK_XNU_USER build only. This cannot live in
+the arch layer: the load return never leaves exec_mach_imgact().
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-13.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2078,6 +2078,17 @@
+ 	lret = load_machfile(imgp, mach_header, thread, &map, &load_result);
+ 	if (lret != LOAD_SUCCESS) {
+ 		error = load_return_to_errno(lret);
++#if defined(YDK_XNU_USER)
++		{
++			/* yadokari-xnu (patch 0043): say which file failed to load and why */
++			const char *ydk_name = imgp->ip_vp != NULL ? vnode_getname(imgp->ip_vp) : NULL;
++			printf("exec: pid %d: load_machfile of %s failed: load_return %d, errno %d\n",
++			    proc_getpid(p), ydk_name != NULL ? ydk_name : "?", lret, error);
++			if (ydk_name != NULL) {
++				vnode_putname(ydk_name);
++			}
++		}
++#endif
+ 
+ 		KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
+ 		    proc_getpid(p), OS_REASON_EXEC, EXEC_EXIT_REASON_BAD_MACHO, 0, 0);

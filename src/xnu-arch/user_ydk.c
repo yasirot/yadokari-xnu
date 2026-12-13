@@ -1683,6 +1683,8 @@ ct_grab16(void)
 		nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &pause);
 		__atomic_store_n(&ct_backoff, now + pause, __ATOMIC_RELAXED);
 	}
+	extern void ydk_band_ct_check(vm_page_t list); /* band_ydk.c: band の物理ページが混ざっていないかを数える */
+	ydk_band_ct_check(list);
 	vm_page_lockspin_queues();
 	for (vm_page_t m = list; m != VM_PAGE_NULL; m = NEXT_PAGE(m)) {
 		m->vmp_busy = TRUE;

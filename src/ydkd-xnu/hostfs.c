@@ -4966,12 +4966,18 @@ static void dsch_tag(char *out, size_t n)
 		 gsmove_enabled() ? "gm1" : "");
 }
 
+/*
+ * 書く時の名前は dsc-<UUID>-<切り替え>.ydkdsch (12-13、todo の dsctag)。前は dsc-<UUID>.ydkdsch の 1 つで、書き換えの切り替えの違う起動
+ * (インストールの稽古の -Fast なし) が毎日の見出しを上書きし、毎日の起動が影なしになった。切り替えごとに並べて残す。読む側
+ * (dsc_manifest_load_all) は dsc-*.ydkdsch を全部見て、中の切り替えが今と同じ物だけ使う (前の名前のファイルもそのまま読める)
+ */
 static int dsch_path(const uint8_t uuid[16], char *out, size_t n)
 {
-	char u[33];
+	char u[33], tag[32] = {0};
 	for (int i = 0; i < 16; i++)
 		snprintf(u + i * 2, 3, "%02x", uuid[i]);
-	return rt_dir && (size_t)snprintf(out, n, "%s\\dsc-%s.ydkdsch", rt_dir, u) < n;
+	dsch_tag(tag, sizeof tag);
+	return rt_dir && (size_t)snprintf(out, n, "%s\\dsc-%s-%s.ydkdsch", rt_dir, u, tag) < n;
 }
 
 void hostfs_dsc_manifest_save(const uint8_t uuid[16])
