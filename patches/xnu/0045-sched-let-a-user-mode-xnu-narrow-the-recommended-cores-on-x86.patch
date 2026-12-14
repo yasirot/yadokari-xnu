@@ -1,0 +1,87 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0045] sched: let a user-mode XNU narrow the recommended cores on x86
+
+On arm64 the performance controller (CLPC) narrows the set of recommended
+cores through sched_perfcontrol_update_recommended_cores_reason(), and the
+scheduler then keeps light work on fewer cores. That entry point is built
+only for arm. A user-mode XNU runs each virtual CPU as a host thread: an
+idle virtual CPU is not free, because handing a woken thread to it costs a
+host event, and after the work that CPU spins before it sleeps again. With
+12 virtual CPUs, booting the iOS simulator kept the host at 84% of 20 cores
+for 38 s; with 6 it took 25 s at 69% (2026-12-13, exp/stage3/simcpu-run.ps1).
+
+With YDK_XNU_USER defined on x86, add ydk_sched_set_recommended_cores(), the
+same body as the arm entry point without the failsafe, so that the arch
+layer can recompute the recommended mask from the run count. It has to live
+in sched_prim.c: the core state (pcs) and sched_update_recommended_cores_locked()
+are static there. Builds without YDK_XNU_USER and arm builds are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-13.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -8604,6 +8604,42 @@
+ 
+ #endif /* __arm64__ */
+ 
++#if defined(YDK_XNU_USER) && !(__arm__ || __arm64__)
++/*
++ * yadokari-xnu (patch 0045): let the arch layer of a user-mode XNU narrow the
++ * recommended cores on x86, the way CLPC does on arm64 through
++ * sched_perfcontrol_update_recommended_cores_reason(). Each virtual CPU is a
++ * host thread, and handing a woken thread to an idle virtual CPU costs a host
++ * event and that CPU's spin before it sleeps again, so spreading a light load
++ * over many virtual CPUs only burns host CPU. No failsafe: the arch layer
++ * recomputes the mask every few milliseconds from the run count.
++ * Interrupts and preemption enabled, no scheduler locks held.
++ */
++void ydk_sched_set_recommended_cores(uint64_t recommended_cores);
++void
++ydk_sched_set_recommended_cores(uint64_t recommended_cores)
++{
++	assert(preemption_enabled());
++
++	struct pulled_thread_queue *threadq = pulled_thread_queue_prepare();
++
++	spl_t s = splsched();
++	simple_lock(&sched_available_cores_lock, LCK_GRP_NULL);
++
++	pcs.pcs_requested_recommended_clpc_user = recommended_cores;
++	pcs.pcs_requested_recommended_clpc = pcs.pcs_requested_recommended_clpc_system &
++	    pcs.pcs_requested_recommended_clpc_user;
++	sysctl_sched_recommended_cores = pcs.pcs_requested_recommended_clpc;
++
++	sched_update_recommended_cores_locked(REASON_CLPC_USER, 0, threadq);
++
++	simple_unlock(&sched_available_cores_lock);
++	splx(s);
++
++	pulled_thread_queue_flush(threadq);
++}
++#endif /* YDK_XNU_USER && !arm */
++
+ /*
+  * This is true before we have jumped to kernel_bootstrap_thread
+  * first thread context during boot, or while all processors

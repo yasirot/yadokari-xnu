@@ -1078,6 +1078,9 @@ static int idle_bucket(uint64_t ns)
 	return i;
 }
 
+/* YDK_IDLE_CLAIM=1: idle の見張りから戻る CPU が取った mailbox の数 (HC_IDLE_WAIT) */
+static volatile LONG idle_claimed;
+
 /* 最後にコンソールに出した時刻 (--stall の見張り) */
 static volatile ULONGLONG last_out_ms;
 
@@ -1515,8 +1518,42 @@ static void host_dispatch_body(struct host_call *h)
 		 * wake_event を鳴らさないので、終わってから数を読み直す (ushared.h の YDK_SPIN_US)。空回りしている CPU の数を
 		 * 数える (どれか 1 つでも空回りしていれば、ydkproc は鳴らさない)
 		 */
+		/*
+		 * 休む vCPU (host ops 版 39 の idle_park。arch 層の ydk_vpark で勧めていない CPU): ユーザーのトラップの数を見張らず、
+		 * 全部の CPU に共通の wake_event でも起きない。自分あての起こし (cpu_wake の IPI) と時間切れでだけ起きる
+		 */
+		if (h->b) {
+			uint64_t pt1 = ydk_perf ? __rdtsc() : 0;
+			DWORD pwr = WaitForSingleObject(hc->wake, ms);
+			InterlockedExchange(&hc->idle, 0);
+			InterlockedExchange(&hc->kick, 0);
+			if (ydk_perf) {
+				pi->n_block++;
+				pi->block_tsc += __rdtsc() - pt1;
+				pi->n_wake_cpu += pwr == WAIT_OBJECT_0;
+				pi->n_timeout += pwr == WAIT_TIMEOUT;
+			}
+			break;
+		}
 		volatile int32_t *mbc = uproc_mailbox();
-		if (mbc) {
+		/* 環境変数 YDK_IDLESPIN_US=µs: この空回りの長さ (既定 YDK_SPIN_US。0 で空回りせずにすぐ眠る。todo の simcpu の切り分け、12-13) */
+		static int64_t idle_spin_us = -1;
+		if (idle_spin_us < 0) {
+			const char *e = getenv("YDK_IDLESPIN_US");
+			idle_spin_us = e && *e ? atoi(e) : YDK_SPIN_US;
+		}
+		/*
+		 * 環境変数 YDK_IDLE_SPINNERS=N (12-13、todo の simcpu): 同時に見張る CPU を N 個までにする (既定 0 は上限なし)。1 つの
+		 * トラップを受け取るのは 1 個だけなのに、idle に入る CPU がどれも ydk_spin_us 見張ってから眠るので、vCPU の数に
+		 * 比例して空回りが増えた (iOS シミュレーターの起動の区間で、vCPU 12 個は idle の空回り 99.7 秒、6 個は 6.0 秒。
+		 * -Perf の 231503 と 231808)。上限を超えた CPU は見張らずに眠る (見張りがいなければ ydkproc が wake_event で 1 個起こす)
+		 */
+		static int idle_spinners = -1;
+		if (idle_spinners < 0) {
+			const char *e = getenv("YDK_IDLE_SPINNERS");
+			idle_spinners = e && *e ? atoi(e) : 0;
+		}
+		if (mbc && idle_spin_us > 0 && (idle_spinners <= 0 || mbc[1] < idle_spinners)) {
 			volatile int32_t *spin = mbc + 1;
 			/*
 			 * 比べる数は、最後に受け取った時の数 (uproc_poll_seen)。ここで読み直すと、受け取った後で届いたトラップが
@@ -1527,7 +1564,7 @@ static void host_dispatch_body(struct host_call *h)
 			LARGE_INTEGER f, t0, t;
 			QueryPerformanceFrequency(&f);
 			QueryPerformanceCounter(&t0);
-			int64_t limit = f.QuadPart * YDK_SPIN_US / 1000000;
+			int64_t limit = f.QuadPart * idle_spin_us / 1000000;
 			if (h->a != UINT64_MAX && (int64_t)(h->a * (uint64_t)f.QuadPart / 1000000000u) < limit)
 				limit = (int64_t)(h->a * (uint64_t)f.QuadPart / 1000000000u);
 			/*
@@ -1536,15 +1573,52 @@ static void host_dispatch_body(struct host_call *h)
 			 * そのたびに uproc_poll_seen を読み直す
 			 */
 			volatile int32_t *taking = mbc + 2;
+			/*
+			 * 環境変数 YDK_IDLE_CLAIM=1 (12-13、todo の simcpu): 数が変わった時に戻る CPU を、変わった数ごとに 1 つにする
+			 * (idle_claimed を cmpxchg で進めた CPU だけ)。前は見張っている CPU が全部同時に戻り、1 つだけがトラップを受け取って、
+			 * 残りは仕事を探しにスケジューラーのロック (チケット順) を取って idle に戻っていた (トラップ 1 つで idle の vCPU が
+			 * 全部起きる。vCPU 12 個の iOS シミュレーターの起動で、ロックの待ちの大部分が processor_idle → thread_select と
+			 * 起こした先の thread_setrun。YDK_PROFILE=mark の 225502)
+			 */
+			static int idle_claim = -1;
+			if (idle_claim < 0) {
+				const char *e = getenv("YDK_IDLE_CLAIM");
+				idle_claim = e && *e == '1';
+			}
+			int claimed = 0;
 			do {
 				YieldProcessor();
 				QueryPerformanceCounter(&t);
-				if (*mbc != seen && *taking == 0)
-					break;
+				int32_t cnow = *mbc;
+				if (cnow != seen && *taking == 0) {
+					if (!idle_claim)
+						break;
+					LONG old = idle_claimed;
+					if ((int32_t)(cnow - old) > 0 && InterlockedCompareExchange(&idle_claimed, cnow, old) == old) {
+						claimed = 1;
+						break;
+					}
+				}
 				seen = uproc_poll_seen;
 			} while (!hc->kick && t.QuadPart - t0.QuadPart < limit);
 			InterlockedDecrement((volatile LONG *)spin);
-			if (*mbc != uproc_poll_seen || InterlockedExchange(&hc->kick, 0)) {
+			/*
+			 * 見張りを下ろした後: 取った CPU は戻る。取る形では、ほかの CPU が取った分では戻らない (その CPU が受け取る)。
+			 * ただし、誰も取っていない新しい数 (下ろした後に届いたもの) は取ってから戻る (取れなければ眠る。ydkproc は見張りが
+			 * 0 になったのを見て wake_event を鳴らす)
+			 */
+			int arrived;
+			if (!idle_claim) {
+				arrived = *mbc != uproc_poll_seen;
+			} else {
+				arrived = claimed;
+				int32_t cnow = *mbc;
+				LONG old = idle_claimed;
+				if (!arrived && cnow != uproc_poll_seen && (int32_t)(cnow - old) > 0 &&
+				    InterlockedCompareExchange(&idle_claimed, cnow, old) == old)
+					arrived = 1;
+			}
+			if (arrived || InterlockedExchange(&hc->kick, 0)) {
 				InterlockedExchange(&hc->idle, 0);
 				if (ydk_perf) {
 					pi->n_spin_hit++;
@@ -1727,6 +1801,12 @@ static void YDK_SYSV host_idle_wait(uint64_t ns)
 	host_call(HC_IDLE_WAIT, ns, 0, 0, 0);
 }
 
+/* host ops 版 39: 休む vCPU の待ち (ydk_vpark。HC_IDLE_WAIT の b = 1) */
+static void YDK_SYSV host_idle_park(uint64_t ns)
+{
+	host_call(HC_IDLE_WAIT, ns, 1, 0, 0);
+}
+
 /* SMC のポート (版 25。--smc-keys。hostsmc.c の手順の中で記録を書くので、ホストのスタックで) */
 static uint32_t YDK_SYSV host_smc_io(uint32_t port, uint32_t write, uint32_t value)
 {
@@ -1852,6 +1932,12 @@ static int32_t YDK_SYSV host_urun(int32_t upid, int32_t *utid, const struct ydk_
 static int32_t YDK_SYSV host_upoll(struct ydk_uevent *ev)
 {
 	return (int32_t)host_call(HC_UPOLL, (uint64_t)(uintptr_t)ev, 0, 0, 0);
+}
+
+/* host ops 版 39 (ydk_kslot=1): 枠の state の番地。表を引くだけなので host_call を通さない */
+static volatile int32_t *YDK_SYSV host_uslot(int32_t upid, int32_t utid)
+{
+	return uproc_uslot(upid, utid);
 }
 
 static int32_t YDK_SYSV host_utake(int32_t upid, int32_t utid, struct ydk_uevent *ev)
@@ -3074,6 +3160,8 @@ int main(int argc, char **argv)
 		.disk_io_submit = host_disk_io_submit,
 		.disk_io_poll = host_disk_io_poll,
 		.win_anon = host_win_anon,
+		.uslot = host_uslot,
+		.idle_park = host_idle_park,
 	};
 	hostinput_init(input_wake);
 	hostdisk_set_wake(input_wake);

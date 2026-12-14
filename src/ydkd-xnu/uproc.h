@@ -49,6 +49,7 @@ extern volatile uint64_t uproc_last_wake;
 /* uproc_poll が最後に呼ばれた時の mailbox の数 (それまでに数えたトラップはすべて受け取った。main.c の HC_IDLE_WAIT) */
 extern volatile int32_t uproc_poll_seen;
 int32_t uproc_take(int32_t upid, int32_t utid, struct ydk_uevent *ev);
+volatile int32_t *uproc_uslot(int32_t upid, int32_t utid); /* host ops 版 39 (ydk_kslot=1) */
 /* 共有キャッシュのビュー (host ops 版 24 の ushadow_sync。shadow.c の区画を ydkproc に置く) */
 int32_t uproc_shadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va, uint64_t size, uint8_t *holes);
 /* 版 38: 無名メモリの Windows ネイティブ委譲 (ydk_win_anon=1) */

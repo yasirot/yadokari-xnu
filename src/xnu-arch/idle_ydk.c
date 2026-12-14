@@ -29,6 +29,7 @@ extern int rtclock_intr(x86_saved_state_t *tregs);
 extern void ydk_dump_threads(const char *why);
 extern int ydk_user_pending(void);
 extern int ydk_user_before_halt(void);
+extern bool ydk_vpark_parked(void); /* vpark_ydk.c */
 extern void ydk_user_poll(void);
 extern volatile int ydk_ipi_pending[MAX_CPUS]; /* mp_ydk.c */
 extern int cpu_signal_handler(x86_saved_state_t *regs);
@@ -70,10 +71,17 @@ ydk_timer_check(void)
 	if (cpu == 0) {
 		ydk_fault_sample();
 	}
+	/* 配っている最中なら何もしない (下の受け取りの判定は ydk_pollclaim=1 で数を取るので、取ってから戻らないよう先に見る) */
+	if (ydk_in_timer_intr[cpu]) {
+		return;
+	}
 	uint64_t dl = ydk_timer_deadline[cpu];
 	bool timer_due = dl != 0 && mach_absolute_time() >= dl;
-	/* ユーザーのプロセス (ydkproc) から届いたトラップも、同じ割り込みとして配る (user_ydk.c) */
-	bool user_due = ydk_user_pending();
+	/*
+	 * ユーザーのプロセス (ydkproc) から届いたトラップも、同じ割り込みとして配る (user_ydk.c)。休む CPU (vpark_ydk.c。勧めて
+	 * いない CPU) は受け取りに行かない
+	 */
+	bool user_due = !ydk_vpark_parked() && ydk_user_pending();
 	bool ipi_due = ydk_ipi_pending[cpu] != 0;
 	/* ホストのウィンドウの入力 (キーボードとマウス。input_ydk.c) も同じ割り込みとして配る */
 	bool input_due = ydk_input_pending();
@@ -164,11 +172,13 @@ void
 ydk_cpu_halt(void)
 {
 	ydk_dump_if_requested();
+	/* 休む CPU (vpark_ydk.c): トラップを見張らない待ち。IPI (勧めが戻った時やスレッドを回された時) と自分のタイマーでだけ起きる */
+	bool parked = ydk_vpark_parked();
 	/*
 	 * syscall の速い経路で utake だけで受け取った後なら、眠らずに upoll を一度呼んで戻る (user_ydk.c の
 	 * took_since_poll。ホストの idle_wait が比べる数をそろえる。起こしたスレッドがあれば、アイドルのループが走らせる)
 	 */
-	if (ydk_user_before_halt()) {
+	if (!parked && ydk_user_before_halt()) {
 		ydk_timer_check();
 		(void)ml_set_interrupts_enabled(TRUE);
 		return;
@@ -188,9 +198,9 @@ ydk_cpu_halt(void)
 			dumped = true;
 			ydk_dump_threads("idle with no timer");
 		}
-		ydk_host->idle_wait(UINT64_MAX);
+		(parked ? ydk_host->idle_park : ydk_host->idle_wait)(UINT64_MAX);
 	} else if (dl > now) {
-		ydk_host->idle_wait(dl - now);
+		(parked ? ydk_host->idle_park : ydk_host->idle_wait)(dl - now);
 	}
 	ydk_dump_if_requested();
 	ydk_timer_check();

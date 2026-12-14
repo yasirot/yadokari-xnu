@@ -926,6 +926,8 @@ struct ydk_uthread {
 	/* 起動の引数 ydk_scstat: 今の syscall の表の番号 + 1 (0 は数えていない) と入った時刻 */
 	uint32_t sc_idx;
 	uint64_t sc_t0;
+	/* ydk_scstat: ulock (515 / 516 / 544) なら operation の表 (ul_tab) の番号 + 1 (0 は ulock でない) */
+	uint32_t sc_ul;
 	/* 長いフォルトの見本 (fs_*): 入れた表の番号 + 1 (0 は入れていない) */
 	int fs_slot;
 	/* レジスタを後で取ったフォルトの rip (戻る時に PCB の rip と比べる。lazy_* の所) */
@@ -935,6 +937,16 @@ struct ydk_uthread {
 	uint64_t lazy_last_err;
 	/* VEH/Hybrid + ydk_lazy_sync: このスレッドで ydkproc へ同期済みのスタック範囲 [lo, hi) */
 	uint64_t veh_stack_lo, veh_stack_hi;
+	/* ydk_kslot=1: 見張る枠の state の番地 (host の uslot が返したもの) と、それを引いた時の upid / utid */
+	volatile int32_t *ks_state;
+	int32_t ks_upid, ks_utid;
+	/*
+	 * ydk_kspin_adapt=1: urun した時刻 (rdtsc。0 は測っていない)、urun から次のトラップまでの間隔のならし (rdtsc の数。0 は
+	 * 分からない)、長いと見て空回りを飛ばした回数 (16 回に 1 回は試す)
+	 */
+	uint64_t ks_t_run;
+	uint64_t ks_gap;
+	uint32_t ks_probe;
 };
 
 /*
@@ -2985,6 +2997,11 @@ ut_get(thread_t th, boolean_t create)
 			free->fc_n = 0;
 			free->fc_rec = 0;
 			free->ct_pre = 0;
+			/* ydk_kslot と ydk_kspin_adapt の覚え (前のスレッドの ydkproc の枠を指したまま使わないように) */
+			free->ks_state = NULL;
+			free->ks_upid = free->ks_utid = 0;
+			free->ks_t_run = free->ks_gap = 0;
+			free->ks_probe = 0;
 			/* upid と utid を書く (呼び手が返った後で書く) より前に上端を上げる: ut_find が見落とさない */
 			uthread_hi_raise((int)(free - uthread) + 1);
 			uint64_t now = mach_absolute_time(), lastp = __atomic_load_n(&ut_last_print, __ATOMIC_RELAXED);
@@ -3287,6 +3304,63 @@ extern uint64_t ydk_timer_deadline[MAX_CPUS];
 static uint64_t ydk_kspin_ticks = UINT64_MAX; /* rdtsc の数。UINT64_MAX はまだ決めていない */
 static uint64_t ydk_tsc_per_us;
 
+/*
+ * 空回り (ydk_user_spin_take) の数え: CPU ごとに、回って届いた (hit)、回って時間切れ (miss)、長いと見て回らなかった (skip、
+ * ydk_kspin_adapt=1 の時だけ)、回った時間 (rdtsc)。CPU 0 が 60 秒ごとに合わせて出す (ydk: kspin の行)
+ */
+static struct {
+	uint64_t hit, miss, skip, ticks;
+	char pad[32];
+} ks_stat[MAX_CPUS] __attribute__((aligned(64)));
+static uint64_t ks_last_report;
+
+static void
+ks_stat_report(void)
+{
+	if (cpu_number() != 0) {
+		return;
+	}
+	uint64_t now = mach_absolute_time();
+	if (ks_last_report == 0) {
+		ks_last_report = now;
+		return;
+	}
+	if (now - ks_last_report < 60ull * NSEC_PER_SEC) {
+		return;
+	}
+	ks_last_report = now;
+	uint64_t h = 0, m = 0, s = 0, t = 0;
+	for (int i = 0; i < MAX_CPUS; i++) {
+		h += ks_stat[i].hit;
+		m += ks_stat[i].miss;
+		s += ks_stat[i].skip;
+		t += ks_stat[i].ticks;
+	}
+	kprintf("ydk: kspin: 届いた %llu、時間切れ %llu、回らなかった %llu、回った時間 %llu ms (起動から)\n", h, m, s,
+	    ydk_tsc_per_us ? t / ydk_tsc_per_us / 1000 : 0);
+}
+
+static int ydk_user_spin_take_wait(struct ydk_uthread *u, volatile int32_t *mb, bool smp, uint64_t limit);
+
+/*
+ * 起動の引数 ydk_unoreport=1 (12-14、todo の simcpu): ユーザーのコードを走らせている間の待ち (urun の後の assert_wait) を
+ * THREAD_WAIT_NOREPORT_USER にする。知らせる待ちのままだと、workqueue のスレッドはユーザーで走っている間ずっと sched_call で
+ * 「止まった」と数えられ (workq_sched_callback の SCHED_CALL_BLOCK で thactive が減る)、constrained の頼みの上限 (vCPU の数。
+ * workq_constrained_allowance) が効かずに 1 プロセス 64 本まで足される。本物の Mac ではユーザーで走るスレッドは「動いている」
+ * ので、その形にそろえる。syscall の中で本当に眠る待ちは今までどおり知らせる
+ */
+static wait_interrupt_t
+ydk_user_wait_flags(wait_interrupt_t w)
+{
+	static int ydk_unoreport = -1;
+	if (ydk_unoreport < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("ydk_unoreport", &v, sizeof(v));
+		ydk_unoreport = v;
+	}
+	return ydk_unoreport > 0 ? (w | THREAD_WAIT_NOREPORT_USER) : w;
+}
+
 static inline uint64_t
 ydk_rdtsc(void)
 {
@@ -3379,6 +3453,88 @@ ydk_user_spin_take(struct ydk_uthread *u)
 			limit = (dl - now) / 1000 * ydk_tsc_per_us;
 		}
 	}
+	/*
+	 * 起動の引数 ydk_kspin_adapt=1 (12-13、todo の simcpu): 空回りを、そのスレッドが早く戻ってきそうな時だけにする。空回りは
+	 * 「urun したスレッドはすぐ次の syscall を出す」と決めつけて vCPU を最大 ydk_kspin µs 持ち続ける。詰まったループ (busybox の
+	 * cpuload) では当たるが、iOS シミュレーターの起動では vCPU 12 個で働いた時間の 38% がこの空回りだった (6 個では 5.5%。CPU の
+	 * 待ち行列が空の時だけ回るので、vCPU が多いほど回る。YDK_PROFILE=mark の 223411 と 223806)。urun から次のトラップまでの
+	 * 間隔をスレッドごとにならして覚え (ks_gap。ydk_user_continue で取る)、上限の半分より長ければ回らずに CPU を手放す
+	 * (16 回に 1 回は回って覚え直す)。短ければ、その 2 倍 + 2 µs だけ回る
+	 */
+	static int ydk_kspin_adapt = -1;
+	if (ydk_kspin_adapt < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("ydk_kspin_adapt", &v, sizeof(v));
+		ydk_kspin_adapt = v;
+	}
+	int kc = cpu_number();
+	if (ydk_kspin_adapt > 0) {
+		u->ks_t_run = ydk_rdtsc();
+		uint64_t g = u->ks_gap;
+		if (g > limit / 2 && (++u->ks_probe & 15) != 0) {
+			ks_stat[kc].skip++;
+			ks_stat_report();
+			return 0;
+		}
+		if (g != 0 && g <= limit / 2) {
+			limit = 2 * g + 2 * ydk_tsc_per_us;
+		}
+	}
+	uint64_t ks0 = ydk_rdtsc();
+	int ks_r = ydk_user_spin_take_wait(u, mb, smp, limit);
+	ks_stat[kc].ticks += ydk_rdtsc() - ks0;
+	if (ks_r) {
+		ks_stat[kc].hit++;
+	} else {
+		ks_stat[kc].miss++;
+	}
+	ks_stat_report();
+	return ks_r;
+}
+
+/* ydk_user_spin_take の空回りそのもの (limit は rdtsc の数) */
+static int
+ydk_user_spin_take_wait(struct ydk_uthread *u, volatile int32_t *mb, bool smp, uint64_t limit)
+{
+	/*
+	 * 起動の引数 ydk_kslot=1 (12-13、todo の simcpu): 全部の CPU と ydkproc に共通の mailbox の数 (1 本のキャッシュライン) では
+	 * なく、走らせたスレッドの枠の state だけを見る。共通の数を見ると、ほかのプロセスの syscall のたびに全部の CPU の読みが
+	 * 外れ、書く側 (ydkproc の lock の付いた足し算) と取り合って、プロセスを 8 つ並べると 1 回の往復が 0.5 → 5 µs になった
+	 * (vCPU を 12 にしても全体の速さは 1 個の時の 1.7 倍)。見張っている間は枠の kernel_watching を 1 にし、ydkproc は共通の
+	 * mailbox に触らない。下ろした後に state を読み直す (ydkproc は state を書いてから kernel_watching を読む)
+	 */
+	static int ydk_kslot = -1;
+	if (ydk_kslot < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("ydk_kslot", &v, sizeof(v));
+		ydk_kslot = v;
+	}
+	if (ydk_kslot > 0 && ydk_host->uslot != NULL) {
+		if (u->ks_state == NULL || u->ks_upid != u->upid || u->ks_utid != u->utid) {
+			u->ks_state = ydk_host->uslot(u->upid, u->utid);
+			u->ks_upid = u->upid;
+			u->ks_utid = u->utid;
+		}
+		volatile int32_t *st = u->ks_state;
+		if (st != NULL) {
+			volatile int32_t *watch = (volatile int32_t *)((volatile char *)st + 20); /* ushared.h の kernel_watching */
+			const int32_t us_pending = 2;                                             /* ushared.h の US_PENDING */
+			__atomic_exchange_n(watch, 1, __ATOMIC_SEQ_CST);
+			uint64_t k0 = ydk_rdtsc();
+			while (__atomic_load_n(st, __ATOMIC_RELAXED) != us_pending && ydk_rdtsc() - k0 < limit) {
+				__builtin_ia32_pause();
+			}
+			__atomic_exchange_n(watch, 0, __ATOMIC_SEQ_CST);
+			kt_step(4);
+			/* 時間切れ: ここで下ろした後の読み直しで PENDING なら受け取る (ydkproc が見張りを見て共通の数を増やさなかった分) */
+			if (__atomic_load_n(st, __ATOMIC_SEQ_CST) != us_pending || !ydk_host->utake(u->upid, u->utid, &u->ev)) {
+				return 0;
+			}
+			u->pending = 1;
+			kt_step(5);
+			return 1;
+		}
+	}
 	/* 空回りしている CPU の数 (ホストの idle_wait の空回りと同じく足して引く。0 か 1 を書くと数が崩れる) */
 	__atomic_fetch_add(mb + 1, 1, __ATOMIC_SEQ_CST);
 	__atomic_fetch_add(mb + 2, 1, __ATOMIC_SEQ_CST); /* ushared.h の kernel_taking */
@@ -3468,6 +3624,39 @@ static struct {
 	uint64_t n, ns, max, quick; /* quick: 入ってから戻るまで 20 µs 未満 (眠らなかった見込み) */
 } sc_tab[SC_N];
 
+/*
+ * ydk_scstat: ulock_wait (515)、ulock_wake (516)、ulock_wait2 (544) を operation (rdi。opcode と ULF_* の印) ごとに数える
+ * (12-14、todo の simcpu。ydkproc の中で済ませられる形がどれだけあるかを見るため)。印 key: 上 4 ビットが種類 (1 = 515、
+ * 2 = 516、3 = 544)、ビット 27 が待ちの時間切れあり (r10 が 0 でない)、残りが operation。0 は空き
+ */
+#define UL_N 64
+static struct {
+	uint32_t key;
+	uint64_t n, ns, quick;
+} ul_tab[UL_N];
+
+static uint32_t
+ul_slot(uint32_t no, x86_saved_state64_t *ss)
+{
+	uint32_t key = (no == 515 ? 1u : no == 516 ? 2u : 3u) << 28 | ((uint32_t)ss->rdi & 0x07ffffffu);
+	if (no != 516 && ss->r10 != 0) {
+		key |= 1u << 27;
+	}
+	uint32_t h = (key ^ (key >> 16) ^ (key >> 28)) & (UL_N - 1);
+	for (uint32_t k = 0; k < UL_N; k++) {
+		uint32_t i = (h + k) & (UL_N - 1), e = 0;
+		uint32_t cur = __atomic_load_n(&ul_tab[i].key, __ATOMIC_ACQUIRE);
+		if (cur == key) {
+			return i + 1;
+		}
+		if (cur == 0 && (__atomic_compare_exchange_n(&ul_tab[i].key, &e, key, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ||
+		    e == key)) {
+			return i + 1;
+		}
+	}
+	return 0; /* 表が一杯 */
+}
+
 static void
 sc_enter(struct ydk_uthread *u, x86_saved_state64_t *ss, uint32_t cls)
 {
@@ -3507,6 +3696,7 @@ sc_enter(struct ydk_uthread *u, x86_saved_state64_t *ss, uint32_t cls)
 		idx = no < 100 ? 900 + no : SC_N - 1;
 	}
 	u->sc_idx = idx + 1;
+	u->sc_ul = cls == SYSCALL_CLASS_UNIX && (no == 515 || no == 516 || no == 544) ? ul_slot(no, ss) : 0;
 	u->sc_t0 = mach_absolute_time();
 }
 
@@ -3527,6 +3717,15 @@ sc_leave(struct ydk_uthread *u)
 	}
 	if (ns > sc_tab[i].max) {
 		sc_tab[i].max = ns;
+	}
+	if (u->sc_ul != 0) {
+		uint32_t k = u->sc_ul - 1;
+		u->sc_ul = 0;
+		__atomic_fetch_add(&ul_tab[k].n, 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&ul_tab[k].ns, ns, __ATOMIC_RELAXED);
+		if (ns < 20000) {
+			__atomic_fetch_add(&ul_tab[k].quick, 1, __ATOMIC_RELAXED);
+		}
 	}
 }
 
@@ -3562,6 +3761,18 @@ sc_dump(void)
 		    (unsigned long long)(sc_tab[best].ns / sc_tab[best].n / 1000),
 		    (unsigned long long)(sc_tab[best].ns / sc_tab[best].n / 100 % 10), (unsigned long long)(sc_tab[best].max / 1000),
 		    (unsigned long long)sc_tab[best].quick);
+	}
+	kprintf("ydk_scstat: ulock (種類 operation 回数 合計ms 20µs未満の回数。operation の下 8 ビットが opcode: 1 COMPARE_AND_WAIT、2 UNFAIR_LOCK、"
+	    "3 CAW_SHARED、5 CAW64。+T は時間切れあり)\n");
+	for (int i = 0; i < UL_N; i++) {
+		uint32_t key = ul_tab[i].key;
+		if (key == 0 || ul_tab[i].n == 0) {
+			continue;
+		}
+		uint32_t w = key >> 28;
+		kprintf("ydk_scstat:   ul %s %#010x%s %8llu %8llu %8llu\n", w == 1 ? "U515" : w == 2 ? "U516" : "U544", key & 0x07ffffffu,
+		    (key & (1u << 27)) ? " +T" : "   ", (unsigned long long)ul_tab[i].n, (unsigned long long)(ul_tab[i].ns / 1000000),
+		    (unsigned long long)ul_tab[i].quick);
 	}
 }
 
@@ -3830,7 +4041,7 @@ urun_retry:;
 		 */
 		call_continuation(ydk_user_continue, NULL, THREAD_AWAKENED, u->ev.kind != YDK_UEV_SYSCALL);
 	}
-	assert_wait((event_t)u, THREAD_ABORTSAFE);
+	assert_wait((event_t)u, ydk_user_wait_flags(THREAD_ABORTSAFE));
 	/*
 	 * CPU が複数なら、urun から assert_wait までの間に、ほかの CPU の ydk_user_poll がこのスレッドのトラップを受け取り、
 	 * pending を立てて thread_wakeup したかもしれない (まだ待っていないので、その起こしは無駄になる)。待ちに入った後で
@@ -5327,6 +5538,13 @@ ydk_user_continue(void *param, wait_result_t wr)
 	x86_saved_state_t *state = th->machine.iss; /* USER_STATE() を通さない (後で取る印を見て埋めないように) */
 	x86_saved_state64_t *ss = saved_state64(state);
 
+	/* ydk_kspin_adapt=1: urun から、このトラップが届いて走り出すまでの間隔をならして覚える (ydk_user_spin_take が使う) */
+	if (u != NULL && u->ks_t_run != 0 && u->pending) {
+		uint64_t gap = ydk_rdtsc() - u->ks_t_run;
+		u->ks_t_run = 0;
+		u->ks_gap = u->ks_gap ? (3 * u->ks_gap + gap) / 4 : gap;
+	}
+
 	if (u != NULL && u->utid && !u->pending) {
 		/*
 		 * ユーザーのモードの間に待ちが中断された (thread_abort: シグナル、終わらせる、止める)。ホストのスレッドを
@@ -5345,7 +5563,7 @@ ydk_user_continue(void *param, wait_result_t wr)
 			 * 先に待ちに入ってから pending を見る (ほかの CPU の ydk_user_poll が、見た後で pending を立てて起こすと
 			 * 取りこぼすため)。もう届いていれば待ちを取り消す
 			 */
-			assert_wait((event_t)u, THREAD_UNINT);
+			assert_wait((event_t)u, ydk_user_wait_flags(THREAD_UNINT));
 			if (!__atomic_load_n(&u->pending, __ATOMIC_ACQUIRE)) {
 				thread_block(ydk_user_continue);
 				/* NOTREACHED */
@@ -5584,7 +5802,31 @@ int
 ydk_user_pending(void)
 {
 	volatile int32_t *mb = ydk_host->umailbox;
-	return mb != NULL && (*mb != mailbox_seen || force_poll);
+	if (mb == NULL) {
+		return 0;
+	}
+	if (force_poll) {
+		return 1;
+	}
+	int32_t c = *mb, s = mailbox_seen;
+	if (c == s) {
+		return 0;
+	}
+	/*
+	 * 起動の引数 ydk_pollclaim=1 (12-13、todo の simcpu): 数の変化を見た CPU が全部 upoll しに行かないように、mailbox_seen を
+	 * cmpxchg で進めた CPU だけが受け取る (呼び手の ydk_timer_check は、取ったら必ず ydk_user_poll を呼ぶ)。ydk_user_poll は
+	 * 待ちを全部受け取るので、取った後に届いた分は次の変化で次の CPU が取る
+	 */
+	static int pollclaim = -1;
+	if (pollclaim < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("ydk_pollclaim", &v, sizeof(v));
+		pollclaim = v;
+	}
+	if (pollclaim <= 0 || ydk_host->ncpus <= 1) {
+		return 1;
+	}
+	return __atomic_compare_exchange_n(&mailbox_seen, &s, c, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
 /* idle_ydk.c の ydk_cpu_halt から、眠る前に。upoll を呼ばせる (took_since_poll) なら 1 */

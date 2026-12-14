@@ -80,6 +80,14 @@ struct ydk_uslot {
 	 * sys_done)。終わったスレッドの Windows のスレッドを次のゲストのスレッドに使い回すとき (uproc.c の run_new_thread)
 	 */
 	volatile uint32_t fresh_fp;
+	/*
+	 * (12-13、前の詰め物の 4 バイト。形は変わらないので版はそのまま) カーネルの CPU がこの枠のトラップを空回りで見張っている
+	 * (arch 層の ydk_user_spin_take、起動の引数 ydk_kslot=1)。ydkproc は state を US_PENDING にした後にこれを読み、1 なら
+	 * 全部の CPU に共通の mailbox (pend のビット、count、wake_child のイベント) に触らない (見張っている CPU が state を見て
+	 * 受け取る)。両側とも「自分の側を Interlocked で書く → 相手の側を読む」なので取りこぼさない (見張りを下ろした CPU は
+	 * state を読み直す)
+	 */
+	volatile int32_t kernel_watching;
 	uint64_t addr, err;
 	struct ydk_uregs regs;
 	uint64_t ev_child; /* 枠のイベント (ydkproc の中のハンドルの値) */
@@ -113,7 +121,10 @@ struct ydk_ushared {
 	uint32_t trap_debug;
 	volatile int32_t slot1_ready; /* 枠 1 の guest_entry が stack_touch/xsave/hctx 初期化を終えたら 1 (img_scan 用) */
 	uint64_t park_rip;
-	/* 版 11: YDK_ULOCK_LOCAL (1/2) と YDK_SYSCALL_CACHE (1/2)、ulock アドレス読み取り失敗時の安全復帰範囲 */
+	/*
+	 * 版 11: YDK_ULOCK_LOCAL (1/2: COMPARE_AND_WAIT、3: UNFAIR_LOCK も。12-14) と YDK_SYSCALL_CACHE (1/2)、ulock アドレス
+	 * 読み取り失敗時の安全復帰範囲
+	 */
 	uint32_t ulock_local, sc_cache;
 	uint64_t ulock_probe_lo, ulock_probe_hi, ulock_probe_fail;
 	/* 版 5: syscall の速い経路の入口から戻りの jmp までの番地の範囲 (ydkproc が書く。uproc_stop が見る) */

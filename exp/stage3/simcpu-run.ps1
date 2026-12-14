@@ -9,10 +9,17 @@
 #   比べは環境変数で (例 $env:YDK_USPIN_US = '1' = ydkproc の空回りをほぼ無くす)。この pwsh から ydkd-xnu まで引き継がれる。
 #   pwsh -File exp\stage3\simcpu-run.ps1 [-Udid <ID>] [-Settle 30] [-After 60] [-SimWait 300] [-Tag 名前]
 param([string]$Udid = 'B32F44F2-0BFF-4295-AA2E-64FA4BF27D03', [int]$Settle = 30, [int]$After = 60, [int]$SimWait = 300,
-	[int]$MaxWait = 900, [string]$Tag = '', [switch]$Perf)
+	[int]$MaxWait = 900, [string]$Tag = '', [switch]$Perf, [string]$BootArgs = '', [string]$AfterCmd = '', [int]$AfterCmdAt = 20,
+	[string]$Fetch = '', [int]$Cpus = 0)
+# -Cpus: vCPU の数 (start-macos.ps1 -Cpus。0 は既定)
+# -AfterCmd: iPad が上がってから -AfterCmdAt 秒後に、ydkclip に頼むもう 1 つのコマンド (; は書けない。&& でつなぐ)。
+#   -Fetch: 止めた後にゲストの ~/ydk から取り出すファイル (カンマ区切り。記録のフォルダに guest-<名前>)
+# -BootArgs: start-macos.ps1 -BootArgs に渡す (例 'ydk_scstat=1 ydk_scstat_name=diagnosticd'。表はシステム終了の時に console-1.log へ)
 # -Perf: start-macos.ps1 -Perf (YDK_PERF と ydk_pfkind=*) で起こす。印 sim (頼んだ) と boot (返った) の間の内訳を
 #   python -I -X utf8 exp\stage3\markunit.py <記録>\play-1.log と exp\stage3\markdelta.py で読む。測りの上乗せがあるので、秒とコア秒は -Perf なしの回と比べない
 $ErrorActionPreference = 'Stop'
+# -AfterCmd @<ファイル>: コマンドをファイルの 1 行目から読む (pwsh -File で引用符を渡さずに済む)
+if ($AfterCmd.StartsWith('@')) { $AfterCmd = (Get-Content $AfterCmd.Substring(1) -TotalCount 1).Trim() }
 Set-Location (Resolve-Path "$PSScriptRoot\..\..")
 if (Get-Process ydkd-xnu -ErrorAction SilentlyContinue) { throw 'ydkd-xnu がもう動いている' }
 if (-not (Test-Path '.env')) { throw '.env (user= と pass=) が無いとログインできない' }
@@ -25,6 +32,8 @@ $ncpu = [Environment]::ProcessorCount
 $old = @(Get-ChildItem 'build\logs\daily' -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
 $sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Fast')
 if ($Perf) { $sa += '-Perf' }
+if ($BootArgs) { $sa += @('-BootArgs', "`"$BootArgs`"") }
+if ($Cpus) { $sa += @('-Cpus', "$Cpus") }
 $proc = Start-Process pwsh -ArgumentList $sa -PassThru
 $log = $null; $t0 = $null
 for ($i = 0; $i -lt 300 -and -not ($log -and $t0); $i++) {
@@ -47,13 +56,15 @@ $el = { ((Get-Date) - $t0).TotalSeconds }
 # 1 秒おきの測り。行: 起動からの秒、区間 (pre / boot / after)、PC の %、ydkproc の CPU 秒の合計、ydkd-xnu の CPU 秒、ydkproc の数
 $pc = New-Object System.Diagnostics.PerformanceCounter('Processor', '% Processor Time', '_Total')
 [void]$pc.NextValue()
+# CPU を待っているスレッドの数 (走れるのにコアが空かないもの。12-13: vCPU の数でコアの取り合いが変わるかを見る)
+$pq = New-Object System.Diagnostics.PerformanceCounter('System', 'Processor Queue Length')
 $samples = New-Object System.Collections.Generic.List[object]
 function Take-Sample([string]$phase) {
 	$ps = @(Get-Process ydkproc -ErrorAction SilentlyContinue)
 	$up = 0.0; foreach ($x in $ps) { try { $up += $x.TotalProcessorTime.TotalSeconds } catch {} }
 	$xp = Get-Process ydkd-xnu -ErrorAction SilentlyContinue | Select-Object -First 1
 	$samples.Add([pscustomobject]@{ t = [math]::Round((& $el), 1); phase = $phase; pc = [math]::Round($pc.NextValue(), 1); uproc = [math]::Round($up, 1);
-		xnu = $(if ($xp) { [math]::Round($xp.TotalProcessorTime.TotalSeconds, 1) } else { 0 }); n = $ps.Count })
+		xnu = $(if ($xp) { [math]::Round($xp.TotalProcessorTime.TotalSeconds, 1) } else { 0 }); n = $ps.Count; q = [int]$pq.NextValue() })
 }
 
 $lwAt = $null; $sent = 0; $dock = $null
@@ -92,7 +103,11 @@ if ($dock) {
 		Write-Host ("iPad: {0} ({1:N1} 秒)" -f $why, ((& $el) - $s0))
 		$a0 = & $el
 		# 後の区間は -After 秒以上、かつ頼んでから -SimWait 秒まで (回ごとに起動の秒が違っても、頼んでからの区間の長さをそろえる)
-		while ((& $el) - $a0 -lt $After -or (& $el) - $s0 -lt $SimWait) { Take-Sample 'after'; Start-Sleep 1 }
+		$cmdSent = -not $AfterCmd
+		while ((& $el) - $a0 -lt $After -or (& $el) - $s0 -lt $SimWait -or -not $cmdSent) {
+			if (-not $cmdSent -and (& $el) - $a0 -ge $AfterCmdAt) { Add-Content -Path $in -Value "R$AfterCmd"; $cmdSent = $true; Write-Host "頼んだ: $AfterCmd" }
+			Take-Sample 'after'; Start-Sleep 1
+		}
 	} catch {
 		Write-Host "測っている途中で転んだ: $_ ($($_.InvocationInfo.ScriptLineNumber) 行目)"
 	}
@@ -105,6 +120,19 @@ if ($dock) {
 	}
 }
 $proc.WaitForExit(600000) | Out-Null
+# 止めた後: ゲストのホームの ~/ydk からファイルを取り出す (guest-cmds.ps1 と同じ形)
+$FetchList = @($Fetch -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($FetchList.Count) {
+	$img = (Get-Content 'download\macos-image.txt' -TotalCount 1).Trim().Trim('"')
+	$info = @{}
+	foreach ($l in @(python -I exp\stage3\apfsr.py $img bootinfo 2>&1)) { if ("$l" -match '^(\w+)=(.*)$') { $info[$Matches[1]] = $Matches[2] } }
+	if ($info.off) { $env:APFSR_OFF = $info.off }
+	foreach ($f in $FetchList) {
+		$out = Join-Path $log.FullName "guest-$f"
+		$r = @(python -I exp\stage3\apfsr.py $img get "$($info.name) - Data" "/Users/$env:YDK_INPUT_USER/ydk/$f" $out 2>&1)
+		if (Test-Path $out) { Write-Host ("取り出した: {0} ({1:N0} バイト)" -f $out, (Get-Item $out).Length) } else { Write-Host "取り出せない: $f ($($r -join ' '))" }
+	}
+}
 
 $samples | ForEach-Object { "$($_.t)`t$($_.phase)`t$($_.pc)`t$($_.uproc)`t$($_.xnu)`t$($_.n)" } | Set-Content (Join-Path $log.FullName 'cpu.tsv') -Encoding utf8
 $out = New-Object System.Collections.Generic.List[string]
@@ -118,8 +146,9 @@ foreach ($ph in 'pre', 'boot', 'after', 'boot+after') {
 	$core = 0.0; for ($i = 1; $i -lt $s.Count; $i++) { $core += ($s[$i].t - $s[$i - 1].t) * $s[$i].pc / 100 * $ncpu }
 	$avg = ($s | Measure-Object pc -Average).Average
 	$hi = @($s | Where-Object { $_.pc -ge 90 }).Count
-	$out.Add(("{0}: {1:N0} 秒、PC の平均 {2:N0}%、90% 以上 {3} 回 / {4}、PC のコア秒 {5:N0}、ydkd-xnu の CPU +{6:N1} 秒、ydkproc (生きているもの) の CPU +{7:N1} 秒、ydkproc の数 {8}〜{9}" -f
-		$ph, $dur, $avg, $hi, $s.Count, $core, ($s[-1].xnu - $s[0].xnu), ($s[-1].uproc - $s[0].uproc), ($s | Measure-Object n -Minimum).Minimum, ($s | Measure-Object n -Maximum).Maximum))
+	$qa = ($s | Measure-Object q -Average).Average; $qm = ($s | Measure-Object q -Maximum).Maximum
+	$out.Add(("{0}: {1:N0} 秒、PC の平均 {2:N0}%、90% 以上 {3} 回 / {4}、PC のコア秒 {5:N0}、ydkd-xnu の CPU +{6:N1} 秒、ydkproc (生きているもの) の CPU +{7:N1} 秒、ydkproc の数 {8}〜{9}、CPU 待ちのスレッド 平均 {10:N1} 最大 {11}" -f
+		$ph, $dur, $avg, $hi, $s.Count, $core, ($s[-1].xnu - $s[0].xnu), ($s[-1].uproc - $s[0].uproc), ($s | Measure-Object n -Minimum).Minimum, ($s | Measure-Object n -Maximum).Maximum, $qa, $qm))
 }
 $out | Set-Content (Join-Path $log.FullName 'summary.txt') -Encoding utf8
 $out

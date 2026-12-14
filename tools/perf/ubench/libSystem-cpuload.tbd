@@ -1,0 +1,13 @@
+--- !tapi-tbd
+# yadokari-xnu: cpuload を SDK なしで結ぶのに要る libSystem の書き出しの一部 (本物の libSystem は共有キャッシュにある)
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1351
+exports:
+  - targets:         [ x86_64-macos ]
+    symbols:         [ _snprintf, _strcmp, _strlen, _memset, _atol, _atoi, _open, _close, _write, _mmap, _munmap,
+                       _fork, _wait, _getrusage, _gettimeofday, _getppid, __exit,
+                       _pthread_create, _pthread_join, _pthread_mutex_lock, _pthread_mutex_unlock,
+                       _pthread_cond_wait, _pthread_cond_signal, ___stack_chk_guard, ___stack_chk_fail ]
+...

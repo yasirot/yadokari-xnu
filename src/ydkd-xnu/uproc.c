@@ -4194,8 +4194,13 @@ static int uproc_reuse_can(struct uproc *u, int *from_kern_out)
 		InterlockedIncrement64(&perf_reuse_fail_full);
 		return 0;
 	}
+	/*
+	 * YDK_ULOCK_LOCAL の表 (ydkproc の ulock_waiters と ulock_xnu_ever) は持ち越してよい: スレッド 1 本で、そのスレッドが
+	 * プロセス内の待ちに居ない (下の s->ulock_wait) なら待ちの数は 0 に戻っていて、残るのは「XNU へ通す」印だけ (遅い方へ
+	 * 倒れるだけで正しい)。YDK_SYSCALL_CACHE は getpid などを覚えているので使い回さない
+	 */
 	if (!u->proc || !u->sh || !u->busy_ok || u->nwa || u->nwspill || u->rzc || u->dbgs_n || u->ndr ||
-	    u->dbg_req || u->want_veh || u->sh->mk_head != 0 || u->sh->sc_cache || u->sh->ulock_local || spare_warm_on() ||
+	    u->dbg_req || u->want_veh || u->sh->mk_head != 0 || u->sh->sc_cache || spare_warm_on() ||
 	    u->use_debug != (trap_debug ? 1 : 0)) {
 		InterlockedIncrement64(&perf_reuse_fail_misc);
 		return 0;
@@ -6123,6 +6128,9 @@ int32_t uproc_poll(struct ydk_uevent *ev)
 			for (int t = 1; t < YDK_USLOTS; t++) {
 				if (u->sh->slot[t].state != US_PENDING)
 					continue;
+				/* 見張られている枠 (ydk_kslot=1) は pend のビットを立てない形 (見張っている CPU が受け取る) */
+				if (u->sh->slot[t].kernel_watching)
+					continue;
 				if (!(mailbox->pend[id >> 6] & ((LONG64)1 << (id & 63)))) {
 					static volatile LONG fixed;
 					LONG n = InterlockedIncrement(&fixed);
@@ -6153,6 +6161,18 @@ int32_t uproc_poll(struct ydk_uevent *ev)
 		}
 	}
 	return 0;
+}
+
+/*
+ * host ops 版 39 の uslot (ydk_kslot=1): upid / utid の枠の state の番地。arch 層が直に呼ぶ (host_call を通らない。表を引く
+ * だけ)。返した番地は、その ydkproc が消えるまで使える (arch 層はスレッドの upid / utid が変われば引き直す)
+ */
+volatile int32_t *uproc_uslot(int32_t upid, int32_t utid)
+{
+	struct uproc *u = get(upid);
+	if (!u || !u->sh || utid <= 0 || utid >= YDK_USLOTS)
+		return NULL;
+	return &u->sh->slot[utid].state;
 }
 
 /* upid / utid の枠に届いたトラップだけを受け取る (host ops 版 18 の utake)。あれば 1 */

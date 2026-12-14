@@ -114,10 +114,13 @@ static void __attribute__((noreturn)) host_wait(int idx)
 		htrap[idx] = 0;
 		s->t_post = tsc_now();
 		InterlockedExchange((volatile LONG *)&s->state, US_PENDING);
-		YDK_PEND_SET(mb, sh->upid);
-		InterlockedIncrement((volatile LONG *)&mb->count);
-		if (!mb->kernel_spinning)
-			SetEvent((HANDLE)(uintptr_t)sh->wake_child);
+		/* 見張っている CPU がいれば共通の mailbox に触らない (sys_post と同じ。ydk_kslot=1) */
+		if (!InterlockedCompareExchange((volatile LONG *)&s->kernel_watching, 0, 0)) {
+			YDK_PEND_SET(mb, sh->upid);
+			InterlockedIncrement((volatile LONG *)&mb->count);
+			if (!mb->kernel_spinning)
+				SetEvent((HANDLE)(uintptr_t)sh->wake_child);
+		}
 	}
 	/* 答え (state が US_USER) を少しの間、空回りで待ち、来なければイベントで眠る (ushared.h の YDK_SPIN_US) */
 	if (s->state != US_USER && sys_spin_ticks) {
@@ -467,10 +470,11 @@ struct ydk_sysblk {
 	int idx;                /* 32 */
 	int local_ok;           /* 36: sys_slow(3) がローカルで完結したら 1 */
 	uint32_t learn_sc;      /* 40: XNU から戻ったらキャッシュに覚える syscall 番号 */
-	uint32_t pad_sc;
+	uint32_t ul_wake_all;   /* 44: sys_slow(3) の ulock_wake で、同じアドレスのローカルの待ちを全部起こしてから XNU へも渡す */
 	uint64_t cached_tid;    /* 48: thread_selfid のキャッシュ (0 は未学習) */
 };
 _Static_assert(offsetof(struct ydk_uslot, regs) == 40, "ydk_uslot.regs");
+_Static_assert(offsetof(struct ydk_uslot, kernel_watching) == 20 && offsetof(struct ydk_uslot, addr) == 24, "ydk_uslot.kernel_watching");
 _Static_assert(offsetof(struct ydk_uregs, rip) == 128 && offsetof(struct ydk_uregs, rflags) == 136, "ydk_uregs");
 _Static_assert(offsetof(struct ydk_sysblk, hstack) == 8 && offsetof(struct ydk_sysblk, xsave) == 24 &&
 	       offsetof(struct ydk_sysblk, local_ok) == 36, "ydk_sysblk");
@@ -543,6 +547,13 @@ GRO int sys_post(struct ydk_sysblk *b)
 	s->err = 0;
 	s->t_post = __builtin_ia32_rdtsc();
 	xchg32(&s->state, US_PENDING);
+	/*
+	 * カーネルの CPU がこの枠を見張っていれば (ydk_kslot=1)、共通の mailbox に触らない: 書く数とビットは全部の CPU と
+	 * ydkproc が取り合う 1 本のキャッシュラインで、プロセスを並べると 1 回の往復が数 µs に膨らんでいた (todo の simcpu)。
+	 * state の xchg の後に読むので、見張りを下ろした CPU は必ずこの PENDING を読み直す
+	 */
+	if (__atomic_load_n(&s->kernel_watching, __ATOMIC_SEQ_CST))
+		return 0;
 	YDK_PEND_SET(mb, sh->upid);
 	__atomic_add_fetch(&mb->count, 1, __ATOMIC_SEQ_CST);
 	return !mb->kernel_spinning;
@@ -589,6 +600,7 @@ GRO int sys_try_local(struct ydk_sysblk *b)
 	struct ydk_uslot *s = b->slot;
 	b->learn_sc = 0;
 	b->local_ok = 0;
+	b->ul_wake_all = 0;
 	uint64_t num = s->regs.gpr[0];
 	if ((num >> 24) != 2u) /* BSD syscall (0x2000000) のみ対象 */
 		return 0;
@@ -637,7 +649,7 @@ GRO int sys_try_local(struct ydk_sysblk *b)
 		}
 	}
 
-	/* 2. プロセス内 ulock (YDK_ULOCK_LOCAL=1) */
+	/* 2. プロセス内 ulock (YDK_ULOCK_LOCAL=1、3) */
 	uint32_t ul = sh->ulock_local;
 	if (!ul || !fn_wait_on_addr || !fn_wake_single || !fn_wake_all)
 		return 0;
@@ -649,19 +661,50 @@ GRO int sys_try_local(struct ydk_sysblk *b)
 	uint32_t base = op & 0xffu;
 	uint32_t fl = op & ~0xffu;
 	/*
-	 * 純粋な UL_COMPARE_AND_WAIT (1) / UL_COMPARE_AND_WAIT64 (5) のみ対象。
-	 * UL_UNFAIR_LOCK (2) は XNU の turnstile・厳密な待機数引き継ぎに依存するため常に XNU へ。
-	 * また ULF_NO_ERRNO (0x01000000) / ULF_WAKE_ALL (0x00000100) 以外のフラグ (SHARED / WORKQ / CANCEL / WAKE_THREAD 等) が
-	 * 付いたアドレスバケットは ulock_xnu_ever[bkt]=1 にして以後は XNU へ通し、wake 取りこぼしによるデッドロックを完全に防ぐ。
+	 * 対象は UL_COMPARE_AND_WAIT (1) と UL_COMPARE_AND_WAIT64 (5)。YDK_ULOCK_LOCAL=3 では UL_UNFAIR_LOCK (2。os_unfair_lock、
+	 * pthread の mutex、dispatch の unfair lock) も (12-14、todo の simcpu。iOS シミュレーターの起動で ulock_wait2 が 300 万回、
+	 * ほぼ全部 20 µs 未満で返る短い取り合い。XNU へ渡すと 1 回ごとに vCPU への往復と別の vCPU の起こしになる)。
+	 * UNFAIR_LOCK を XNU が特に扱うのは、持ち主のスレッドへの turnstile の押し上げ (ここではユーザーのコードは Windows の
+	 * スレッドで走るので効かない)、持ち主の番号が死んだ時の EOWNERDEAD (ここでは見ない。壊れたロックは落ちずに待ち続ける)、
+	 * 起こす側が持ち主でない時に起こさないこと (起こし過ぎは使う側が数え直すので害が無い) だけで、待ちの値の比べと「まだ
+	 * 待っている者が居るか」の返り値 (1 以上なら取った側が待ち印を残す) は COMPARE_AND_WAIT と同じに扱える。
+	 * 受けない印 (ULF_DEADLINE、ULF_WAKE_THREAD、SHARED の opcode など) の待ちは、そのアドレスのバケットを
+	 * ulock_xnu_ever[bkt]=1 にして以後は XNU へ通す (起こしの取りこぼしを防ぐ)
 	 */
 	size_t sz = (base == 5u) ? 8 : 4;
 	if (addr < 0x10000ull || addr >= 0x7ff800000000ull || (addr & (sz - 1)))
 		return 0;
 	uint32_t bkt = (uint32_t)((addr >> 2) & (ULOCK_BUCKETS - 1));
-	uint32_t allowed_fl = (no == 516) ? (0x01000000u | 0x00000100u) : (0x01000000u | 0x00020000u | 0x00040000u);
-	if ((base != 1u && base != 5u) || (fl & ~allowed_fl)) {
-		if (no != 516)
+	int unfair = ul >= 3;
+	/*
+	 * ULF_WAIT_WORKQ_DATA_CONTENTION (dispatch のロックの待ち) は YDK_ULOCK_LOCAL=4 の時だけ受ける。XNU はこの待ちを workqueue に
+	 * 「止まった」と知らせない (THREAD_WAIT_NOREPORT) が、arch 層はユーザーのコードを走らせている間のスレッドを知らせる待ちで
+	 * 眠らせるので、ここで待たせると workqueue には止まったスレッドに見え、代わりのスレッドを足しうる (12-14 の 121854 は =4 の形で
+	 * iPad の起動が 34〜38 → 47.9 秒)
+	 */
+	uint32_t allowed_fl = (no == 516) ? (0x01000000u | 0x00000100u | (unfair && base == 2u ? 0x00000400u : 0u)) /* NO_ERRNO、WAKE_ALL、ALLOW_NON_OWNER */
+					  : (0x01000000u | 0x00020000u | 0x00040000u | (ul >= 4 ? 0x00010000u : 0u)); /* NO_ERRNO、CANCEL_POINT、ADAPTIVE_SPIN、WORKQ_DATA_CONTENTION */
+	if (no == 516) {
+		/*
+		 * 起こす側: ゲストが値を変えた書き込み (release の store は x86 では普通の mov) を、待ちの数を読む前に見えるようにする。
+		 * 待つ側は数を lock 付きで増やしてから WaitOnAddress で値を比べるので、両側に全部の順序の壁があれば取りこぼさない
+		 * (XNU は ull の lock がこの役をする)
+		 */
+		__asm__ volatile("lock orq $0, (%%rsp)" : : : "memory", "cc"); /* mfence は general-regs-only で使えないので */
+	}
+	if ((base != 1u && base != 5u && !(unfair && base == 2u)) || (fl & ~allowed_fl)) {
+		if (no != 516) {
 			__atomic_store_n(&ulock_xnu_ever[bkt], 1, __ATOMIC_RELEASE);
+			return 0;
+		}
+		/*
+		 * 受けない形の起こし (ULF_WAKE_THREAD など): XNU へ渡すが、このバケットにローカルの待ちが居れば、同じアドレスの
+		 * ローカルの待ちを全部起こしてから渡す (起こし過ぎは使う側が値を見直すので害が無い。前は 5 ms の見回りまで眠っていた)
+		 */
+		if (unfair && __atomic_load_n(&ulock_waiters[bkt], __ATOMIC_SEQ_CST) > 0) {
+			b->ul_wake_all = 1;
+			return 2;
+		}
 		return 0;
 	}
 	if (__atomic_load_n(&ulock_xnu_ever[bkt], __ATOMIC_ACQUIRE)) {
@@ -728,11 +771,11 @@ __attribute__((used)) void sys_slow(struct ydk_sysblk *b, int op)
 		size_t sz = (base == 5u) ? 8 : 4;
 		uint32_t bkt = (uint32_t)((addr >> 2) & (ULOCK_BUCKETS - 1));
 		if (no == 516) { /* ulock_wake */
-			if (uop & 0x00000100u) /* ULF_WAKE_ALL */
+			if ((uop & 0x00000100u) || b->ul_wake_all) /* ULF_WAKE_ALL、または受けない形の起こし */
 				fn_wake_all((PVOID)(uintptr_t)addr);
 			else
 				fn_wake_single((PVOID)(uintptr_t)addr);
-			if (__atomic_load_n(&ulock_xnu_ever[bkt], __ATOMIC_ACQUIRE)) {
+			if (b->ul_wake_all || __atomic_load_n(&ulock_xnu_ever[bkt], __ATOMIC_ACQUIRE)) {
 				/* XNU 待機者が居る可能性があるため XNU 側にも wake を届ける */
 				b->local_ok = 0;
 				return;

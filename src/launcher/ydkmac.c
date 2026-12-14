@@ -756,6 +756,12 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 			   /* macOS の共有キャッシュを band に page-in し、影のファイルを使わない (band_ydk.c、パッチ 0040。ydkd-xnu の YDK_DSCBAND=1 と組。
 			    * 影の回と同じ条件で交互に測って同じ所: Safari 3.47 / 2.64 秒 (影 3.72 / 2.71)、umap 530 万 (影 538 万)。12-11) */
 			   L" ydk_band=1"
+			   /* vCPU と ydkproc のやり取りの競合・空回りを削る (todo の simcpu、12-13〜14):
+			    * - ydk_kslot=1: 共通 mailbox を取り合わずスレッドの枠の state だけを見る (busybox 8 並列で syscall 160 → 880 万回/秒)
+			    * - ydk_kspin_adapt=1: urun 後の空回りを早く戻りそうなスレッドだけにする (空回り 38% → 12%)
+			    * - ydk_pollclaim=1: 数の変化ごとに cmpxchg で取った 1 CPU だけ upoll (YDK_IDLE_CLAIM=1・YDK_IDLE_SPINNERS=2 と組。
+			    *   iPad 起動 37.6 秒 638 コア秒 → 34.1 秒 543 コア秒) */
+			   L" ydk_kslot=1 ydk_kspin_adapt=1 ydk_pollclaim=1"
 			 : L"",
 		 p->real_amfi ? L" ydk_realamfi=1" : L"", p->real_sbx ? L" ydk_realsbx=1" : L"");
 	/* 速さの記録: 全部のプロセスの名前ごとにフォルトの種類 (共有キャッシュ / ファイル / 無名) も数える (replay_ydk.c の ydk_pfkind=*) */
@@ -903,6 +909,9 @@ static const wchar_t *fast_env[][2] = {
 	 * 届かず、起動の時の先読みが macOS の Dock までを数秒遅くする)
 	 */
 	{L"YDK_DSCBAND", L"1"},
+	/* idle の群れの起こしと空回り見張りの上限 (起動の引数 ydk_pollclaim=1 と組。12-13〜14、todo の simcpu) */
+	{L"YDK_IDLE_CLAIM", L"1"},
+	{L"YDK_IDLE_SPINNERS", L"2"},
 };
 
 static int env_name_cmp(const void *a, const void *b)
@@ -925,7 +934,7 @@ static wchar_t *build_env(const struct cfg *c, const wchar_t *logdir, int print)
 	size_t nbase = 0;
 	for (wchar_t *e = base; *e; e += wcslen(e) + 1)
 		nbase++;
-	size_t cap = nbase + 32, n = 0;
+	size_t cap = nbase + 64 + (size_t)c->nenv, n = 0;
 	wchar_t **v = calloc(cap, sizeof *v);
 	for (wchar_t *e = base; *e && v; e += wcslen(e) + 1)
 		v[n++] = _wcsdup(e);

@@ -18,7 +18,7 @@
 
 #define YDK_SYSV __attribute__((sysv_abi))
 
-#define YDK_HOST_OPS_VERSION 38
+#define YDK_HOST_OPS_VERSION 39
 
 /* CPU の数の上限 (XNU の x86 の MAX_CPUS と同じ) */
 #define YDK_MAX_CPUS 64
@@ -395,6 +395,18 @@ struct ydk_host_ops {
 	 * op は YDK_WANON_*
 	 */
 	int32_t (YDK_SYSV *win_anon)(uint32_t op, int32_t upid, uint64_t va, uint64_t size, uint64_t arg);
+	/*
+	 * 版 39 (起動の引数 ydk_kslot=1。todo の simcpu、12-13): upid / utid の枠の state の番地 (ushared.h の struct ydk_uslot の
+	 * 頭。その 20 バイト先が kernel_watching)。枠が無ければ NULL。host_call を通さずに直に呼ぶ (表を引くだけで Windows の
+	 * API を呼ばない)。arch 層の ydk_user_spin_take が、全部の CPU に共通の mailbox の数ではなく、走らせたスレッドの枠だけを見る
+	 */
+	volatile int32_t *(YDK_SYSV *uslot)(int32_t upid, int32_t utid);
+	/*
+	 * 版 39 (起動の引数 ydk_vpark。src/xnu-arch/vpark_ydk.c): 休む CPU の待ち。idle_wait と同じく ns まで (UINT64_MAX は
+	 * 時間切れなし) 待つが、ユーザーのトラップ (mailbox の数) を見張らず、全部の CPU に共通の起こし (wake_event) でも起きない。
+	 * cpu_wake (IPI) と時間切れでだけ戻る。勧めていない CPU がトラップの受け取りを取り合わないように
+	 */
+	void (YDK_SYSV *idle_park)(uint64_t ns);
 };
 
 /* 版 38: win_anon の操作 */
