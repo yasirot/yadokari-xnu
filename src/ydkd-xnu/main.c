@@ -959,12 +959,13 @@ enum { HC_WRITE, HC_TLS_SET, HC_HALT, HC_ADDR2SYM, HC_KMAP, HC_KUNMAP, HC_KPROTE
        HC_UTC_TIME, HC_USTOP, HC_HFILE_READ, HC_UFREE, HC_UBUSY, HC_DISK_IO, HC_PAGE_PATCH, HC_CPU_START, HC_CPU_WAKE,
        HC_CODE_INGEST, HC_NET_SEND, HC_NVRAM_IO, HC_DISK_UNMAP, HC_SHADOW_OPEN, HC_SHADOW_SAME, HC_USHADOW_SYNC, HC_SMC_IO,
        HC_UGETREGS, HC_GPU_CFG, HC_SHARE_CALL, HC_CLIP_CALL, HC_UDBG_SITE, HC_BLOB_GET, HC_BLOB_PUT, HC_SHADOW_BAND,
-       HC_DISK_IO_SUBMIT, HC_DISK_IO_POLL, HC_WIN_ANON, HC_COUNT };
+       HC_DISK_IO_SUBMIT, HC_DISK_IO_POLL, HC_WIN_ANON, HC_UMAP_BATCH, HC_USHADOW_SYNC_UNITS, HC_COUNT };
 static const char *const hc_names[HC_COUNT] = {"write", "tls_set", "halt", "addr2sym", "kmap", "kunmap", "kprotect",
 	"idle_wait", "uproc_create", "uproc_destroy", "umap", "uunmap", "uprotect", "urun", "upoll", "utake", "uthread_exit",
 	"cons_getc", "utc_time", "ustop", "hfile_read", "ufree", "ubusy", "disk_io", "page_patch", "cpu_start", "cpu_wake",
 	"code_ingest", "net_send", "nvram_io", "disk_unmap", "shadow_open", "shadow_same", "ushadow_sync", "smc_io", "ugetregs", "gpu_cfg",
-	"share_call", "clip_call", "udbg_site", "blob_get", "blob_put", "shadow_band", "disk_io_submit", "disk_io_poll", "win_anon"};
+	"share_call", "clip_call", "udbg_site", "blob_get", "blob_put", "shadow_band", "disk_io_submit", "disk_io_poll", "win_anon",
+	"umap_batch", "ushadow_sync_units"};
 
 /* --nvram=ファイル: 再起動しても消えない NVRAM の像 (版 22) */
 static const char *nvram_path;
@@ -1434,13 +1435,16 @@ static void host_dispatch_body(struct host_call *h)
 		h->ret = physmem_kprotect(h->a, h->b, (uint32_t)h->c);
 		break;
 	case HC_UPROC_CREATE:
-		h->ret = uproc_create();
+		h->ret = h->a ? uproc_create_ex((uint32_t)h->a) : uproc_create();
 		break;
 	case HC_UPROC_DESTROY:
 		uproc_destroy((int32_t)h->a);
 		break;
 	case HC_UMAP:
 		h->ret = uproc_map((int32_t)h->a, h->b, h->c, h->d, (uint32_t)h->e);
+		break;
+	case HC_UMAP_BATCH:
+		h->ret = uproc_map_batch((int32_t)h->a, (const struct ydk_umap_ent *)(uintptr_t)h->b, (uint32_t)h->c, (uint32_t)h->d);
 		break;
 	case HC_UUNMAP:
 		h->ret = uproc_unmap((int32_t)h->a, h->b, h->c);
@@ -1744,6 +1748,9 @@ static void host_dispatch_body(struct host_call *h)
 		h->ret = uproc_shadow_sync((int32_t)(uint32_t)h->a, (int32_t)(h->a >> 32), h->b, h->c, h->d,
 					   (uint8_t *)(uintptr_t)h->e);
 		break;
+	case HC_USHADOW_SYNC_UNITS:
+		h->ret = uproc_shadow_sync_units((const struct ydk_sh_units_req *)(uintptr_t)h->a);
+		break;
 	}
 }
 
@@ -1896,6 +1903,10 @@ static int32_t YDK_SYSV host_uproc_create(void)
 {
 	return (int32_t)host_call(HC_UPROC_CREATE, 0, 0, 0, 0);
 }
+static int32_t YDK_SYSV host_uproc_create_ex(uint32_t flags)
+{
+	return (int32_t)host_call(HC_UPROC_CREATE, flags, 0, 0, 0);
+}
 
 static void YDK_SYSV host_uproc_destroy(int32_t upid)
 {
@@ -1905,6 +1916,11 @@ static void YDK_SYSV host_uproc_destroy(int32_t upid)
 static int32_t YDK_SYSV host_umap(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
 {
 	return (int32_t)host_call5(HC_UMAP, (uint64_t)(uint32_t)upid, va, pa, size, prot);
+}
+
+static int32_t YDK_SYSV host_umap_batch(int32_t upid, const struct ydk_umap_ent *ents, uint32_t n, uint32_t flags)
+{
+	return (int32_t)host_call(HC_UMAP_BATCH, (uint64_t)(uint32_t)upid, (uint64_t)(uintptr_t)ents, n, flags);
 }
 
 static int32_t YDK_SYSV host_uunmap(int32_t upid, uint64_t va, uint64_t size)
@@ -1990,6 +2006,11 @@ static int32_t YDK_SYSV host_ushadow_sync(int32_t upid, int32_t sid, uint64_t sl
 {
 	return (int32_t)host_call5(HC_USHADOW_SYNC, (uint64_t)(uint32_t)upid | ((uint64_t)(uint32_t)sid << 32), slide, va, size,
 				   (uint64_t)(uintptr_t)holes);
+}
+
+static int32_t YDK_SYSV host_ushadow_sync_units(const struct ydk_sh_units_req *req)
+{
+	return (int32_t)host_call(HC_USHADOW_SYNC_UNITS, (uint64_t)(uintptr_t)req, 0, 0, 0);
 }
 
 /* ディスクの使わなくなった所を穴にする (版 23。hostdisk.c) */
@@ -3162,6 +3183,9 @@ int main(int argc, char **argv)
 		.win_anon = host_win_anon,
 		.uslot = host_uslot,
 		.idle_park = host_idle_park,
+		.uproc_create_ex = host_uproc_create_ex,
+		.umap_batch = host_umap_batch,
+		.ushadow_sync_units = host_ushadow_sync_units,
 	};
 	hostinput_init(input_wake);
 	hostdisk_set_wake(input_wake);

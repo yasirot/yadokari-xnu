@@ -52,6 +52,7 @@ int32_t physmem_unmap_known(HANDLE p, uint64_t va);
 int physmem_ph_known_on(void);
 int32_t physmem_map_in_ph(HANDLE p, uint64_t va, uint64_t pa, uint32_t prot);
 int32_t physmem_protect_known(HANDLE p, uint64_t va, uint32_t prot);
+int32_t physmem_protect_known_range(HANDLE p, uint64_t va, uint64_t size, uint32_t prot);
 int32_t physmem_map_big(HANDLE p, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot);
 int32_t physmem_map_big_ph(HANDLE p, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot);
 int32_t physmem_map_new_64k(HANDLE p, uint64_t va, uint64_t pa, uint32_t prot);

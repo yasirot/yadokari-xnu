@@ -57,12 +57,17 @@
 #include <vm/vm_map_lock_internal.h>
 #include <vm/vm_object_internal.h>
 #include <pexpert/pexpert.h>
+#include <ydk_xnu/host.h>
 
 extern void kprintf(const char *fmt, ...) __printflike(1, 2);
 extern void proc_selfname(char *buf, int size);
 extern int ydk_sr_kind(uint64_t va); /* user_ydk.c: 共有キャッシュの mapping の中なら 0〜3 */
 extern int ydk_proc_did_exec(void *p); /* threadname_ydk.c: p_flag の P_EXEC */
 extern int ydk_proc_ppid(void *p);     /* threadname_ydk.c: p_ppid */
+extern int ydk_replay_sync_begin(pmap_t pmap);
+extern void ydk_replay_sync_flush(int slot, pmap_t pmap, uint64_t *vas, uint32_t n);
+extern void ydk_replay_sync_flush_ex(int slot, pmap_t pmap, uint64_t *vas, uint32_t n, int prefetch);
+extern void ydk_shadow_covers_batch(pmap_t pmap, const uint64_t *va_fl, uint32_t n, uint8_t *out);
 
 #define RP_CAP 384          /* 1 プロセスで覚えるフォルト */
 #define RP_SLOTS 64         /* 同時に記録するプロセス */
@@ -95,11 +100,19 @@ struct rp_name {
 };
 
 /* ファイルのページの記録 1 件: 領域 (vnode、vid、長さ) と、その頭からの位置 (下の 12 ビットに RP_W / RP_X) */
+#define FP_BSS_BIT 0x80000000u
 struct fp_ent {
 	uint64_t vp;
 	uint64_t rel;
 	uint32_t vid;
-	uint32_t npg; /* 領域の長さ (ページ) */
+	uint32_t npg; /* 領域の長さ (ページ)。FP_BSS_BIT が立つ時は先頭イメージからの無名 BSS 相対位置 */
+};
+
+struct fp_img {
+	uint64_t vp;
+	uint64_t start;
+	uint32_t vid;
+	uint32_t npg;
 };
 
 struct fp_slot {
@@ -109,6 +122,8 @@ struct fp_slot {
 	volatile uint32_t n;
 	volatile uint32_t closed;
 	uint32_t merge;
+	uint32_t nimgs;
+	struct fp_img imgs[4];
 	struct fp_ent ent[FP_CAP];
 };
 
@@ -334,24 +349,22 @@ ydk_replay_attach(task_t task)
 		return;
 	}
 	uint64_t now = mach_absolute_time();
-	uint64_t *va = kalloc_data(RP_CAP * sizeof(uint64_t), Z_WAITOK);
+	uint64_t va[RP_CAP];
 	uint32_t n = 0, merge = 0;
 	lck_mtx_lock(&ydk_replay_mtx);
 	st.attach++;
 	reap_locked(now);
-	if (va != NULL) {
-		for (int i = 0; i < RP_NAMES; i++) {
-			if (names[i].name[0] && strncmp(names[i].name, name, sizeof(names[i].name)) == 0) {
-				names[i].used = ++name_clock;
-				if (names[i].runs++ % rp_probe != 0) {
-					n = names[i].n;
-					memcpy(va, names[i].va, n * sizeof(uint64_t));
-					merge = 1;
-				} else {
-					st.probes++;
-				}
-				break;
+	for (int i = 0; i < RP_NAMES; i++) {
+		if (names[i].name[0] && strncmp(names[i].name, name, sizeof(names[i].name)) == 0) {
+			names[i].used = ++name_clock;
+			if (names[i].runs++ % rp_probe != 0) {
+				n = names[i].n;
+				memcpy(va, names[i].va, n * sizeof(uint64_t));
+				merge = 1;
+			} else {
+				st.probes++;
 			}
+			break;
 		}
 	}
 	/* 記録のスロット (同じ pmap がもうあれば入れ直す: 同じタスクがつなぎ直した) */
@@ -378,9 +391,6 @@ ydk_replay_attach(task_t task)
 		st.noslot++;
 	}
 	lck_mtx_unlock(&ydk_replay_mtx);
-	if (va == NULL) {
-		return;
-	}
 	if (n > 0) {
 		__atomic_fetch_add(&st.hit, 1, __ATOMIC_RELAXED);
 	}
@@ -392,9 +402,20 @@ ydk_replay_attach(task_t task)
 			kprintf("ydk_replay_dbg:   R %#llx\n", (unsigned long long)va[i]);
 		}
 	}
+	uint8_t sh_cov[RP_CAP];
+	if (n > 0) {
+		ydk_shadow_covers_batch(pmap, va, n, sh_cov);
+	}
+	int dslot = ydk_replay_sync_begin(pmap);
+	uint64_t done[RP_CAP + 1];
+	uint32_t ndone = 0;
 	for (uint32_t i = 0; i < n; i++) {
 		uint64_t a = va[i] & ~(uint64_t)PAGE_MASK, fl = va[i] & PAGE_MASK;
 		if (a < RP_LO || a >= RP_HI || ydk_sr_kind(a) < 0) {
+			continue;
+		}
+		if (sh_cov[i]) {
+			__atomic_fetch_add(&st.skipped, 1, __ATOMIC_RELAXED);
 			continue;
 		}
 		if (mapped_enough(pmap, a, fl)) {
@@ -404,11 +425,19 @@ ydk_replay_attach(task_t task)
 		vm_prot_t prot = VM_PROT_READ | ((fl & RP_W) ? VM_PROT_WRITE : 0) | ((fl & RP_X) ? VM_PROT_EXECUTE : 0);
 		if (vm_fault(map, a, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
 			__atomic_fetch_add(&st.pages, 1, __ATOMIC_RELAXED);
+			if (ndone < RP_CAP) {
+				done[ndone++] = a;
+			}
 		} else {
 			__atomic_fetch_add(&st.failed, 1, __ATOMIC_RELAXED);
 		}
 	}
-	kfree_data(va, RP_CAP * sizeof(uint64_t));
+	/* commpage (0x7fffffe00000) も同じ一括同期に乗せる (12-14) */
+	if (!mapped_enough(pmap, 0x00007FFFFFE00000ull, 0) &&
+	    vm_fault(map, 0x00007FFFFFE00000ull, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
+		done[ndone++] = 0x00007FFFFFE00000ull;
+	}
+	ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 1);
 }
 
 /* --- ファイルのページ (ydk_srreplay_file=1) --- */
@@ -489,6 +518,10 @@ file_replay(task_t task, vm_map_t map, const struct fp_ent *pl, uint32_t n, bool
 	pmap_t pmap = vm_map_pmap(map);
 	uint8_t hit[FP_CAP];
 	memset(hit, 0, sizeof(hit));
+	extern int ydk_execband_pa(uint64_t pa);
+	int dslot = ydk_replay_sync_begin(pmap);
+	uint64_t done[FP_CAP + 512];
+	uint32_t ndone = 0;
 	uint64_t off = 0;
 	for (int r = 0; r < FP_REGIONS; r++) {
 		uintptr_t vp = 0;
@@ -504,21 +537,32 @@ file_replay(task_t task, vm_map_t map, const struct fp_ent *pl, uint32_t n, bool
 			kprintf("ydk_replay_dbg:   領域 %#llx +%#llx vp %#lx vid %u\n", (unsigned long long)start,
 			    (unsigned long long)len, (unsigned long)vp, vid);
 		}
+		uint32_t reg_hits = 0;
 		for (uint32_t i = 0; i < n; i++) {
-			if (pl[i].vp != (uint64_t)vp || pl[i].vid != vid || pl[i].npg != npg) {
+			if (pl[i].vp != (uint64_t)vp || pl[i].vid != vid) {
+				continue;
+			}
+			bool is_bss = (pl[i].npg == (npg | FP_BSS_BIT));
+			if (!is_bss && pl[i].npg != npg) {
 				continue;
 			}
 			uint64_t rel = pl[i].rel & ~(uint64_t)PAGE_MASK, fl = pl[i].rel & PAGE_MASK;
-			if (rel >= len) {
+			if (!is_bss ? (rel >= len) : (rel >= 0x400000ull || start + rel >= RP_LO)) {
 				continue;
 			}
 			hit[i] = 1;
+			if (!is_bss) {
+				reg_hits++;
+			}
 			uint64_t a = start + rel;
 			if (mapped_enough(pmap, a, fl)) {
 				__atomic_fetch_add(&st.fskipped, 1, __ATOMIC_RELAXED);
 				continue;
 			}
 			vm_prot_t prot = VM_PROT_READ | ((fl & RP_W) ? VM_PROT_WRITE : 0) | ((fl & RP_X) ? VM_PROT_EXECUTE : 0);
+			if (is_bss && !vm_map_check_protection(map, a, a + PAGE_SIZE, prot, VM_SANITIZE_CALLER_USERACC)) {
+				continue;
+			}
 			kern_return_t kr = vm_fault(map, a, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
 			if (kr != KERN_SUCCESS && prot != VM_PROT_READ) {
 				/* 書けない時もある (dyld が後で mach_vm_protect で書けるようにするページ): 読みだけでも置く */
@@ -529,8 +573,71 @@ file_replay(task_t task, vm_map_t map, const struct fp_ent *pl, uint32_t n, bool
 			}
 			if (kr == KERN_SUCCESS) {
 				__atomic_fetch_add(&st.fpages, 1, __ATOMIC_RELAXED);
+				if (ndone < FP_CAP + 511) {
+					done[ndone++] = a;
+				}
 			} else {
 				__atomic_fetch_add(&st.ffailed, 1, __ATOMIC_RELAXED);
+			}
+		}
+		/*
+		 * eband 連続物理ファイル補完 (12-14): 読み取り専用領域内の 64KB 境界塊で 2 枚以上が eband 上に
+		 * 物理連続で入っていれば残りのページも先に解いて 64KB/大ビュー 1 発で map & munmap させる
+		 */
+		if (reg_hits >= 2 && len >= 0x10000ull && start < 0x7FF800000000ull) {
+			uint64_t c0 = (start + 0xffffull) & ~0xffffull;
+			for (uint64_t blk = c0; blk + 0x10000ull <= start + len && blk + 0x10000ull <= 0x7FF800000000ull;
+			    blk += 0x10000ull) {
+				pd_entry_t *pde = pmap_pde(pmap, blk);
+				if (pde == NULL || !(*pde & INTEL_PTE_VALID) || (*pde & INTEL_PTE_PS)) {
+					continue;
+				}
+				pt_entry_t *pt = pmap_pte(pmap, blk);
+				if (pt == NULL) {
+					continue;
+				}
+				uint32_t cnt = 0;
+				uint64_t diff = 0, nx = 0;
+				int ok = 1;
+				for (uint32_t pi = 0; pi < 16; pi++) {
+					pt_entry_t v = pt[pi];
+					if (!(v & INTEL_PTE_VALID)) {
+						continue;
+					}
+					if (v & INTEL_PTE_WRITE) {
+						ok = 0;
+						break;
+					}
+					uint64_t pa = pte_to_pa(v);
+					if (!ydk_execband_pa(pa)) {
+						ok = 0;
+						break;
+					}
+					uint64_t va = blk + (uint64_t)pi * PAGE_SIZE;
+					if (cnt == 0) {
+						diff = pa - va;
+						nx = v & INTEL_PTE_NX;
+					} else if (pa - va != diff || (v & INTEL_PTE_NX) != nx) {
+						ok = 0;
+						break;
+					}
+					cnt++;
+				}
+				if (!ok || cnt < 2 || cnt == 16) {
+					continue;
+				}
+				vm_prot_t cprot = VM_PROT_READ | (!nx ? VM_PROT_EXECUTE : 0);
+				for (uint32_t pi = 0; pi < 16; pi++) {
+					if (pt[pi] & INTEL_PTE_VALID) {
+						continue;
+					}
+					uint64_t va = blk + (uint64_t)pi * PAGE_SIZE;
+					if (vm_fault(map, va, cprot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
+						if (ndone < FP_CAP + 511) {
+							done[ndone++] = va;
+						}
+					}
+				}
 			}
 		}
 		off = start + len;
@@ -540,6 +647,12 @@ file_replay(task_t task, vm_map_t map, const struct fp_ent *pl, uint32_t n, bool
 		un += !hit[i];
 	}
 	__atomic_fetch_add(&st.funmatched, un, __ATOMIC_RELAXED);
+	/* commpage (0x7fffffe00000) は全プロセスが初めに必ず読むので先に置く (12-14) */
+	if (!mapped_enough(pmap, 0x00007FFFFFE00000ull, 0) &&
+	    vm_fault(map, 0x00007FFFFFE00000ull, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
+		done[ndone++] = 0x00007FFFFFE00000ull;
+	}
+	ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 0);
 }
 
 /* exec したプロセスの初めての走り: ファイルのページの記録を始め、前の同じ名前の記録を先に解く */
@@ -554,6 +667,35 @@ file_exec(task_t task)
 		return;
 	}
 	uint64_t now = mach_absolute_time();
+	/* exec 直後の Mach-O 先頭イメージ (本体と /usr/lib/dyld) を控え、無名 BSS も相対位置で記録・再生する (12-14) */
+	struct fp_img imgs[4];
+	uint32_t nimgs = 0;
+	uint64_t ioff = 0;
+	for (int r = 0; r < 16 && nimgs < 4; r++) {
+		uintptr_t ivp = 0;
+		uint32_t ivid = 0;
+		bool ish = false;
+		uint64_t ist = 0, ilen = 0;
+		if (!task_find_region_details(task, ioff, 0, &ivp, &ivid, &ish, &ist, &ilen) || ivp == 0 || ilen == 0 ||
+		    ist >= RP_LO || ist + ilen <= ioff) {
+			break;
+		}
+		bool dup = false;
+		for (uint32_t k = 0; k < nimgs; k++) {
+			if (imgs[k].vp == (uint64_t)ivp && imgs[k].vid == ivid) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup) {
+			imgs[nimgs].vp = (uint64_t)ivp;
+			imgs[nimgs].start = ist;
+			imgs[nimgs].vid = ivid;
+			imgs[nimgs].npg = (uint32_t)(ilen >> PAGE_SHIFT);
+			nimgs++;
+		}
+		ioff = ist + ilen;
+	}
 	struct fp_ent *pl = kalloc_data(FP_CAP * sizeof(struct fp_ent), Z_WAITOK);
 	uint32_t n = 0, merge = 0;
 	lck_mtx_lock(&ydk_replay_mtx);
@@ -591,6 +733,10 @@ file_exec(task_t task)
 		s->t0 = now;
 		s->merge = merge;
 		s->closed = 0;
+		s->nimgs = nimgs;
+		if (nimgs > 0) {
+			memcpy(s->imgs, imgs, nimgs * sizeof(imgs[0]));
+		}
 		memset(s->ent, 0, sizeof(s->ent));
 		s->n = 0;
 		__atomic_store_n(&s->pmap, pmap, __ATOMIC_RELEASE);
@@ -689,24 +835,22 @@ fork_start(task_t task, int32_t ppid)
 		return;
 	}
 	uint64_t now = mach_absolute_time();
-	uint64_t *va = kalloc_data(RP_CAP * sizeof(uint64_t), Z_WAITOK);
+	uint64_t va[RP_CAP];
 	uint32_t n = 0, merge = 0;
 	lck_mtx_lock(&ydk_replay_mtx);
 	st.kfork++;
 	kreap_locked(now);
-	if (va != NULL) {
-		for (int i = 0; i < RP_NAMES; i++) {
-			if (knames[i].name[0] && knames[i].ppid == ppid && strncmp(knames[i].name, name, sizeof(knames[i].name)) == 0) {
-				knames[i].used = ++kname_clock;
-				if (knames[i].runs++ % rp_probe != 0) {
-					n = knames[i].n;
-					memcpy(va, knames[i].va, n * sizeof(uint64_t));
-					merge = 1;
-				} else {
-					st.kprobes++;
-				}
-				break;
+	for (int i = 0; i < RP_NAMES; i++) {
+		if (knames[i].name[0] && knames[i].ppid == ppid && strncmp(knames[i].name, name, sizeof(knames[i].name)) == 0) {
+			knames[i].used = ++kname_clock;
+			if (knames[i].runs++ % rp_probe != 0) {
+				n = knames[i].n;
+				memcpy(va, knames[i].va, n * sizeof(uint64_t));
+				merge = 1;
+			} else {
+				st.kprobes++;
 			}
+			break;
 		}
 	}
 	struct kp_slot *s = NULL;
@@ -734,47 +878,36 @@ fork_start(task_t task, int32_t ppid)
 		st.knoslot++;
 	}
 	lck_mtx_unlock(&ydk_replay_mtx);
-	if (va == NULL) {
-		return;
-	}
 	if (n > 0) {
 		__atomic_fetch_add(&st.khit, 1, __ATOMIC_RELAXED);
 	}
-	/*
-	 * 共有領域より下のファイルの領域を並べる (書きの記録でも、ファイルの領域では読みに落とす: 親から受け継いだ共有の
-	 * ファイルの写し (MAP_SHARED) に書きで先置きすると、書かない子がファイルを汚しうる。私的な写しとは見分けない)
-	 */
-	uint64_t fr[2 * 32];
-	uint32_t nfr = 0;
-	for (uint64_t off = 0; n > 0 && nfr < 32;) {
-		uintptr_t vp = 0;
-		uint32_t vid = 0;
-		bool sh = false;
-		uint64_t start = 0, len = 0;
-		if (!task_find_region_details(task, off, 0, &vp, &vid, &sh, &start, &len) || vp == 0 || len == 0 ||
-		    start + len <= off || start >= RP_LO) {
-			break;
-		}
-		fr[2 * nfr] = start;
-		fr[2 * nfr + 1] = start + len;
-		nfr++;
-		off = start + len;
+	uint8_t sh_cov[RP_CAP];
+	if (n > 0) {
+		ydk_shadow_covers_batch(pmap, va, n, sh_cov);
 	}
+	int dslot = ydk_replay_sync_begin(pmap);
+	uint64_t done[RP_CAP + 1];
+	uint32_t ndone = 0;
 	for (uint32_t i = 0; i < n; i++) {
 		uint64_t a = va[i] & ~(uint64_t)PAGE_MASK, fl = va[i] & PAGE_MASK;
 		if (a == 0 || a >= RP_HI) {
 			continue;
 		}
-		if (fl & RP_W) {
-			for (uint32_t j = 0; j < nfr; j++) {
-				if (a >= fr[2 * j] && a < fr[2 * j + 1]) {
+		if (sh_cov[i]) {
+			__atomic_fetch_add(&st.kskipped, 1, __ATOMIC_RELAXED);
+			continue;
+		}
+		if ((fl & RP_W) && a < RP_LO) {
+			/* 親から受け継いだ共有ファイル (MAP_SHARED) を書かない子で汚さないよう高速確認して読みへ落とす */
+			vm_map_entry_t ent = VM_MAP_ENTRY_NULL;
+			vm_map_ilk_lock_shared(map);
+			if (vm_map_lookup_or_next(map, (vm_map_address_t)a, &ent) && !ent->is_sub_map) {
+				vm_object_t o = VME_OBJECT(ent);
+				if (o != VM_OBJECT_NULL && !o->internal && !ent->needs_copy) {
 					fl &= ~RP_W;
-					break;
 				}
 			}
-			if (nfr == 32 && a < RP_LO) {
-				fl &= ~RP_W; /* 並べきれなかった: 下の帯は書かない */
-			}
+			vm_map_ilk_unlock_shared(map);
 		}
 		if (mapped_enough(pmap, a, fl)) {
 			__atomic_fetch_add(&st.kskipped, 1, __ATOMIC_RELAXED);
@@ -787,11 +920,19 @@ fork_start(task_t task, int32_t ppid)
 		}
 		if (kr == KERN_SUCCESS) {
 			__atomic_fetch_add(&st.kpages, 1, __ATOMIC_RELAXED);
+			if (ndone < RP_CAP) {
+				done[ndone++] = a;
+			}
 		} else {
 			__atomic_fetch_add(&st.kfailed, 1, __ATOMIC_RELAXED);
 		}
 	}
-	kfree_data(va, RP_CAP * sizeof(uint64_t));
+	/* fork の子も commpage (0x7fffffe00000) を必ず読むので先に置く (12-14) */
+	if (!mapped_enough(pmap, 0x00007FFFFFE00000ull, 0) &&
+	    vm_fault(map, 0x00007FFFFFE00000ull, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
+		done[ndone++] = 0x00007FFFFFE00000ull;
+	}
+	ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 1);
 }
 
 /* フォルトの道から: 記録中の fork の子のフォルト (番地を全部)。記録中の子なら 1 */
@@ -871,6 +1012,44 @@ file_note(pmap_t pmap, uint64_t va, uint64_t err)
 		uint64_t start = 0, len = 0;
 		/* AT_OFFSET: va を含む領域だけ (vnode の参照は取らない) */
 		if (!task_find_region_details(current_task(), va, 1, &vp, &vid, &sh, &start, &len) || vp == 0 || len == 0) {
+			/* exec 時の本体 / dyld に付随する無名 BSS (tag 0, 先頭から 4MB 以内) も相対位置で覚える (12-14) */
+			uint64_t pg = va & ~(uint64_t)PAGE_MASK;
+			int bi = -1;
+			for (uint32_t j = 0; j < s->nimgs; j++) {
+				if (pg >= s->imgs[j].start && pg < s->imgs[j].start + 0x400000ull) {
+					if (bi < 0 || s->imgs[j].start > s->imgs[bi].start) {
+						bi = (int)j;
+					}
+				}
+			}
+			if (bi >= 0) {
+				bool is_tag0_anon = false;
+				vm_map_t map = current_map();
+				vm_map_entry_t ent = VM_MAP_ENTRY_NULL;
+				vm_map_ilk_lock_shared(map);
+				if (vm_map_lookup_or_next(map, (vm_map_address_t)pg, &ent) && !ent->is_sub_map &&
+				    ((int)VME_ALIAS(ent) & 0xff) == 0) {
+					vm_object_t o = VME_OBJECT(ent);
+					if (o == VM_OBJECT_NULL || o->internal) {
+						is_tag0_anon = true;
+					}
+				}
+				vm_map_ilk_unlock_shared(map);
+				if (is_tag0_anon) {
+					uint32_t k = __atomic_fetch_add(&s->n, 1, __ATOMIC_RELAXED);
+					if (k < FP_CAP) {
+						struct fp_ent r = {
+							.vp = s->imgs[bi].vp,
+							.rel = (pg - s->imgs[bi].start) | ((err & 2) ? RP_W : 0) | ((err & 0x10) ? RP_X : 0),
+							.vid = s->imgs[bi].vid,
+							.npg = s->imgs[bi].npg | FP_BSS_BIT,
+						};
+						s->ent[k] = r;
+						__atomic_fetch_add(&st.frecorded, 1, __ATOMIC_RELAXED);
+					}
+					return;
+				}
+			}
 			__atomic_fetch_add(&st.fanon, 1, __ATOMIC_RELAXED);
 			return;
 		}
@@ -1103,6 +1282,14 @@ ydk_replay_note(pmap_t pmap, uint64_t va, uint64_t err)
 	}
 	if (rp_on <= 0 || va < RP_LO || va >= RP_HI || ydk_sr_kind(va) < 0) {
 		return;
+	}
+	/* 既に影ビューで覆われる RO/RX ページを RP_CAP 枠に溜めて __DATA 記録を圧迫するのを防ぐ (12-14) */
+	if (!(err & 2)) {
+		extern bool ydk_shadow_covers(pmap_t pmap, uint64_t va, uint32_t need_prot);
+		uint32_t need = YDK_PROT_READ | ((err & 0x10) ? YDK_PROT_EXEC : 0);
+		if (ydk_shadow_covers(pmap, va & ~(uint64_t)PAGE_MASK, need)) {
+			return;
+		}
 	}
 	for (int i = 0; i < RP_SLOTS; i++) {
 		struct rp_slot *s = &slots[i];

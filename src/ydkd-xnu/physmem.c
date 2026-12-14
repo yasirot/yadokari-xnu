@@ -380,7 +380,7 @@ static int page_state(HANDLE p, uint8_t *va)
 	if (!qr)
 		return -1;
 	if (mbi.Type == MEM_MAPPED)
-		return 2;
+		return ((uint8_t *)mbi.AllocationBase == va && mbi.RegionSize == PG) ? 2 : 4;
 	if (mbi.State == MEM_FREE)
 		return 3;
 	if (mbi.State == MEM_RESERVE && mbi.Type == MEM_PRIVATE)
@@ -407,10 +407,10 @@ static int to_placeholder(HANDLE p, uint8_t *va)
 {
 	int trust = physmem_ph_known_on();
 	int st = page_state(p, va);
-	if (st == 2) {
+	if (st == 2 || st == 4) {
 		if (!pUV2(p, va, MEM_PRESERVE_PLACEHOLDER))
 			return -1;
-		st = page_state(p, va);
+		st = (st == 2 && trust) ? 0 : page_state(p, va);
 	}
 	if (st == 3) {
 		/*
@@ -627,6 +627,11 @@ int32_t physmem_protect_known(HANDLE p, uint64_t va, uint32_t prot)
 	DWORD old;
 	return VirtualProtectEx(p, (void *)(uintptr_t)va, PG, win_prot(prot), &old) ? 0 : -2;
 }
+int32_t physmem_protect_known_range(HANDLE p, uint64_t va, uint64_t size, uint32_t prot)
+{
+	DWORD old;
+	return VirtualProtectEx(p, (void *)(uintptr_t)va, (SIZE_T)size, win_prot(prot), &old) ? 0 : -2;
+}
 int physmem_is_mapped(uint64_t va)
 {
 	return page_state(GetCurrentProcess(), (uint8_t *)(uintptr_t)(va & ~(PG - 1))) == 2;
@@ -715,10 +720,14 @@ int32_t physmem_unmap(HANDLE p, uint64_t va, uint64_t size)
 		mmio_forget(va, size);
 	uint64_t end = va + size;
 	/* Windows のプロセスに置けるのは [64KB, 上限) だけ (その外は VirtualQueryEx でも引けない。置いた物も無い) */
-	SYSTEM_INFO si;
-	GetSystemInfo(&si);
-	uint64_t lo = (uint64_t)(uintptr_t)si.lpMinimumApplicationAddress;
-	uint64_t hi = (uint64_t)(uintptr_t)si.lpMaximumApplicationAddress + 1;
+	static uint64_t cached_lo, cached_hi;
+	if (!cached_hi) {
+		SYSTEM_INFO si;
+		GetSystemInfo(&si);
+		cached_lo = (uint64_t)(uintptr_t)si.lpMinimumApplicationAddress;
+		cached_hi = (uint64_t)(uintptr_t)si.lpMaximumApplicationAddress + 1;
+	}
+	uint64_t lo = cached_lo, hi = cached_hi;
 	if (va < lo)
 		va = lo;
 	if (end > hi)
@@ -776,10 +785,11 @@ int32_t physmem_protect(HANDLE p, uint64_t va, uint64_t size, uint32_t prot)
  * 全部置き直すので、変わっていないページを外して置き直していた (posix_spawn 1 回あたり kmap 約 445 回、1 回 8 µs)。
  * 同じ物理ページを同じ保護で置いてあれば何もしない。環境変数 YDK_KMAP_SAME=0 で前の形
  */
-static struct pageset kps;
+static struct pageset kps, kph, kph64;
 static SRWLOCK kps_lock = SRWLOCK_INIT;
 static int kps_on = -1;
 static volatile LONG64 kps_same;
+#define KPH64_KNOWN 0x10000ull
 
 int32_t physmem_kmap(uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
 {
@@ -787,34 +797,101 @@ int32_t physmem_kmap(uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
 		const char *e = getenv("YDK_KMAP_SAME");
 		kps_on = !(e && *e == '0');
 	}
-	if (kps_on) {
+	if (!kps_on)
+		return physmem_map(GetCurrentProcess(), va, pa, size, prot);
+	HANDLE self = GetCurrentProcess();
+	int trust = physmem_ph_known_on();
+	int32_t ret = 0;
+	for (uint64_t o = 0; o < size; o += PG) {
+		uint64_t v = va + o, p = pa + o, base = v & ~0xffffull;
+		uint64_t want = PS_VAL(p, prot);
+		unsigned k = (unsigned)((v >> 12) & 15);
+		int st = -1;
+		uint64_t cur = 0, mask = 0;
+		int has_ph64 = 0;
 		AcquireSRWLockShared(&kps_lock);
-		uint64_t o = 0;
-		while (o < size && ps_val(&kps, va + o) == PS_VAL(pa + o, prot))
-			o += PG;
-		ReleaseSRWLockShared(&kps_lock);
-		if (o >= size) {
-			InterlockedIncrement64(&kps_same);
-			return 0;
+		size_t ki = ps_find(&kps, v);
+		if (ki != SIZE_MAX) {
+			cur = kps.val[ki];
+			st = 2;
+		} else if (ps_has(&kph, v)) {
+			st = 0;
+		} else if (trust) {
+			size_t p6 = ps_find(&kph64, base);
+			if (p6 != SIZE_MAX) {
+				has_ph64 = 1;
+				mask = kph64.val[p6];
+			}
 		}
-	}
-	int32_t r = physmem_map(GetCurrentProcess(), va, pa, size, prot);
-	if (kps_on) {
+		ReleaseSRWLockShared(&kps_lock);
+		if (st == 2 && cur == want) {
+			InterlockedIncrement64(&kps_same);
+			continue;
+		}
+		int32_t rr = -2;
+		if (st == 2 && (cur & ~0xfffull) == p)
+			rr = physmem_protect_known(self, v, prot);
+		if (rr == -2 && st >= 0)
+			rr = physmem_map_known(self, v, p, prot, st);
+		if (rr == -2 && st < 0 && has_ph64) {
+			int exact = (mask & KPH64_KNOWN) &&
+				    ((k == 0 || ((mask >> (k - 1)) & 1)) && (k == 15 || ((mask >> (k + 1)) & 1)));
+			rr = exact ? physmem_map_known(self, v, p, prot, 0) : physmem_map_in_ph(self, v, p, prot);
+		}
+		int new64 = 0;
+		if (rr == -2) {
+			rr = physmem_map(self, v, p, PG, prot);
+			if (rr == 0 && trust && !has_ph64)
+				new64 = 1;
+		}
 		AcquireSRWLockExclusive(&kps_lock);
-		for (uint64_t o = 0; o < size; o += PG)
-			(void)ps_set(&kps, va + o, r == 0 ? PS_VAL(pa + o, prot) : 0);
+		ps_del(&kph, v);
+		(void)ps_set(&kps, v, rr == 0 ? want : 0);
+		if (rr == 0 && trust) {
+			size_t p6 = ps_find(&kph64, base);
+			if (p6 != SIZE_MAX) {
+				if (kph64.val[p6] & KPH64_KNOWN)
+					kph64.val[p6] |= (1ull << k);
+			} else if (new64) {
+				/* physmem_map で新しく 64KB placeholder を作ったか既存だったか不確かなので 0 (安全側) */
+				(void)ps_set(&kph64, base, 0);
+			}
+		}
 		ReleaseSRWLockExclusive(&kps_lock);
+		if (rr != 0)
+			ret = rr;
 	}
-	return r;
+	return ret;
 }
 int32_t physmem_kunmap(uint64_t va, uint64_t size)
 {
-	if (kps_on > 0) {
+	if ((va | size) & (PG - 1))
+		return -1;
+	HANDLE self = GetCurrentProcess();
+	if (ndevs)
+		mmio_forget(va, size);
+	if (kps_on <= 0)
+		return physmem_unmap(self, va, size);
+	int32_t ret = 0;
+	for (uint64_t o = 0; o < size; o += PG) {
+		uint64_t v = va + o;
+		int known = 0;
 		AcquireSRWLockExclusive(&kps_lock);
-		ps_range(&kps, va, va + size, 1);
+		size_t ki = ps_find(&kps, v);
+		if (ki != SIZE_MAX) {
+			known = kps.val[ki] != 0;
+			ps_del(&kps, v);
+		}
 		ReleaseSRWLockExclusive(&kps_lock);
+		if (known && physmem_unmap_known(self, v) == 0) {
+			AcquireSRWLockExclusive(&kps_lock);
+			(void)ps_add(&kph, v);
+			ReleaseSRWLockExclusive(&kps_lock);
+		} else if (physmem_unmap(self, v, PG) != 0) {
+			ret = -1;
+		}
 	}
-	return physmem_unmap(GetCurrentProcess(), va, size);
+	return ret;
 }
 int32_t physmem_kprotect(uint64_t va, uint64_t size, uint32_t prot)
 {

@@ -12,8 +12,10 @@ void uproc_no_throttle(HANDLE p);
 int uproc_init(HANDLE wake_event, char *err, size_t errlen);
 volatile int32_t *uproc_mailbox(void);
 int32_t uproc_create(void);
+int32_t uproc_create_ex(uint32_t flags);
 void uproc_destroy(int32_t upid);
 int32_t uproc_map(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot);
+int32_t uproc_map_batch(int32_t upid, const struct ydk_umap_ent *ents, uint32_t n, uint32_t flags);
 int32_t uproc_unmap(int32_t upid, uint64_t va, uint64_t size);
 int32_t uproc_protect(int32_t upid, uint64_t va, uint64_t size, uint32_t prot);
 int32_t uproc_range_free(int32_t upid, uint64_t va, uint64_t size);
@@ -50,8 +52,9 @@ extern volatile uint64_t uproc_last_wake;
 extern volatile int32_t uproc_poll_seen;
 int32_t uproc_take(int32_t upid, int32_t utid, struct ydk_uevent *ev);
 volatile int32_t *uproc_uslot(int32_t upid, int32_t utid); /* host ops 版 39 (ydk_kslot=1) */
-/* 共有キャッシュのビュー (host ops 版 24 の ushadow_sync。shadow.c の区画を ydkproc に置く) */
+/* 共有キャッシュのビュー (host ops 版 24 の ushadow_sync、版 41 の ushadow_sync_units) */
 int32_t uproc_shadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va, uint64_t size, uint8_t *holes);
+int32_t uproc_shadow_sync_units(const struct ydk_sh_units_req *req);
 /* 版 38: 無名メモリの Windows ネイティブ委譲 (ydk_win_anon=1) */
 int32_t uproc_win_anon(uint32_t op, int32_t upid, uint64_t va, uint64_t size, uint64_t arg);
 void uproc_shadow_perf_dump(double tsc_per_us);

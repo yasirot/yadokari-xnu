@@ -37,7 +37,8 @@
 
 /* struct uproc の used */
 enum { UP_FREE = 0, UP_READY = 1, UP_BUSY = 2 /* 作っている途中か、消している途中 (表の外の扱い) */,
-       UP_SPARE = 3 /* 作り置き (uproc_create が渡すまで表の外の扱い) */ };
+       UP_SPARE = 3 /* 作り置き (uproc_create が渡すまで表の外の扱い) */,
+       UP_SPARE_VEH = 4 /* YDK_TRAP=hybrid 用 VEH 専用作り置きプール (デバッガーなし) */ };
 
 /*
  * ydkproc に置いたページ (4KB の番地) の集まり。arch 層の user_sync は PTE の無いページごとに uunmap を呼び
@@ -158,6 +159,7 @@ struct uproc {
 	int nbusy, busy_ok;
 	uint8_t busy_has_t1; /* 枠 1 (spare_prethread) の初期化後に img_scan 済み */
 	uint8_t reuse_from_kern; /* 非同期リサイクル用: US_KERNEL からの回収 */
+	uint8_t reuse_to_veh;    /* 非同期リサイクル用: UP_SPARE_VEH プールへ戻す */
 	volatile LONG use_debug; /* プロセス単位のデバッガー接続状態 (YDK_TRAP=hybrid で切り離し後 0) */
 	volatile LONG want_veh;  /* YDK_TRAP=hybrid: 非 GUI / 非デバッグ対象プロセスなので VEH へ切り離す */
 	uint8_t hybrid_checked;
@@ -193,6 +195,7 @@ struct uproc {
 	 */
 	struct sview {
 		uint64_t lo, hi;
+		uint8_t confirmed; /* 1: 今のプロセスが ushadow_sync で確定済み。0: 使い回しで持ち越した未確定ビュー */
 	} *sv;
 	size_t nsv, capsv;
 	int32_t sv_sid;
@@ -625,65 +628,8 @@ static void perf_fold(struct uproc *u, struct pname *p, int live)
  *   (トラップの途中のスレッドを止めた形にしない)
  */
 static int trap_debug;
-static int trap_hybrid; /* YDK_TRAP=hybrid: 初期はデバッガー、安全な CLI / spawn / xpcproxy プロセスは DebugActiveProcessStop で VEH 化 */
+static int trap_hybrid; /* YDK_TRAP=hybrid: XNU 側の許可リストに基づき uproc_create_ex(YDK_UCREATE_VEH) で VEH 専用プールを使う */
 static volatile LONG64 perf_hybrid_detach;
-
-/*
- * YDK_TRAP=hybrid:
- * 既定は安全・高効果な許可リスト (xpcproxy / シェル / コンパイラ / ビルドツール / UNIX CLI / ubench 等) のみ VEH へ切り離す。
- * 長寿命なマルチスレッド macOS デーモン (mds / logd / WindowServer / Finder 等) はデバッガー接続を維持し、
- * 64KB スタッククッション超過による VEH 側 0xc0000005 を確実に防ぐ。
- * 環境変数 YDK_HYBRID_ALL=1 で従来の除外リスト (非 GUI 全プロセス VEH 化) にも切替可能。
- */
-static int hybrid_allow_veh(const char *nm)
-{
-	if (!nm || !nm[0] || nm[0] == '?')
-		return 0;
-	static int mode_all = -1;
-	if (mode_all < 0) {
-		const char *e = getenv("YDK_HYBRID_ALL");
-		mode_all = e && *e == '1';
-	}
-	if (mode_all) {
-		static const char *const deny[] = {
-			"launchd", "WindowServer", "iconservicesagent", "Installer Progress", "loginwindow",
-			"Finder", "Dock", "SystemUIServer", "ControlCenter", "NotificationCenter",
-			"Safari", "com.apple.WebKit", "CoreServicesUIAgent", "Wallpaper", "Spotlight",
-			"Xcode", "Simulator", "debugserver", "lldb", "analyticsd", "QuickLook",
-			"Preview", "Photos", "VTDecoder", "ImageIO", "mds", "logd", "diskarbitrationd",
-			"CoreAudio", "TextInput", "AccessibilityUI", "CursorUI", "AirPlay",
-			"ScreenCapture", "ScreenSaver", "UIKit", "SpringBoard", "backboardd", "mediaserverd",
-		};
-		for (size_t i = 0; i < sizeof(deny) / sizeof(deny[0]); i++) {
-			size_t l = strlen(deny[i]);
-			if (strncmp(nm, deny[i], l) == 0)
-				return 0;
-		}
-		return 1;
-	}
-	static const char *const allow[] = {
-		"xpcproxy", "xpcproxy_sim",
-		"sh", "zsh", "bash", "dash", "csh", "tcsh",
-		"ubench", "true", "false", "echo", "test", "printf",
-		"ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "chmod", "chown", "touch",
-		"sed", "awk", "grep", "egrep", "fgrep", "find", "xargs", "tr", "cut", "sort", "uniq",
-		"wc", "head", "tail", "diff", "patch", "env", "dirname", "basename", "realpath", "readlink",
-		"tar", "gzip", "gunzip", "bzip2", "xz", "zip", "unzip", "ditto", "rsync", "curl",
-		"git", "make", "gmake", "cmake", "ninja", "pkg-config",
-		"clang", "cc", "c++", "ld", "lld", "swift", "swiftc", "swift-frontend",
-		"xcrun", "xcodebuild", "codesign", "dsymutil", "libtool", "lipo", "install_name_tool",
-		"strip", "otool", "nm", "ar", "ranlib", "mig", "plutil", "PlistBuddy", "defaults",
-		"python", "ruby", "perl", "node", "npm", "sw_vers", "uname", "sysctl", "launchctl",
-		"scutil", "diskutil", "pkgutil", "osascript", "open", "pbcopy", "pbpaste",
-	};
-	for (size_t i = 0; i < sizeof(allow) / sizeof(allow[0]); i++) {
-		size_t l = strlen(allow[i]);
-		if (strcmp(nm, allow[i]) == 0 ||
-		    (strncmp(nm, allow[i], l) == 0 && (nm[l] == '-' || nm[l] == '_' || (nm[l] >= '0' && nm[l] <= '9'))))
-			return 1;
-	}
-	return 0;
-}
 /* デバッガーの口に来た int3 (書き換えた syscall の int3; nop を除く) と、そのうち sidt の数 (uproc_dump が出す) */
 static volatile LONG64 n_int3, n_sidt_int3;
 #define DBG_DONE_ALREADY 0xffffffffu
@@ -1429,8 +1375,7 @@ static int lazy_ok(struct uproc *u, const EXCEPTION_RECORD *er)
 	}
 	return on && er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2 &&
 	       er->ExceptionInformation[1] != UINT64_MAX && !u->rzc &&
-	       !(trap_hybrid && (!u->hybrid_checked || u->want_veh)) &&
-	       !((ydk_perf || trap_hybrid) && u->name_tried < 4 && (!u->name[0] || u->name[0] == '?'));
+	       !(ydk_perf && u->name_tried < 4 && (!u->name[0] || u->name[0] == '?'));
 }
 
 /*
@@ -1738,13 +1683,8 @@ static DWORD dbg_exception(struct uproc *u, DEBUG_EVENT *ev)
 	default:
 		return dbg_unhandled(u, ev, t, "知らない種類の例外");
 	}
-	if ((ydk_perf || trap_hybrid) && u->name_tried < 4 && (!u->name[0] || u->name[0] == '?'))
+	if (ydk_perf && u->name_tried < 4 && (!u->name[0] || u->name[0] == '?'))
 		perf_scan_name(u, c.Rsp);
-	if (trap_hybrid && !u->hybrid_checked && u->name[0] && u->name[0] != '?' && u->dbgs_n == 0) {
-		u->hybrid_checked = 1;
-		if (hybrid_allow_veh(u->name))
-			InterlockedExchange(&u->want_veh, 1);
-	}
 	if (ydk_perf) {
 		u->tcls[t] = (uint8_t)cls;
 		u->tc_n[cls]++;
@@ -1944,7 +1884,9 @@ static DWORD WINAPI dbg_thread(void *arg)
 		if (u->dbg_req && dbg_serve_stop(u))
 			break;
 		if (u->want_veh && u->use_debug && !u->destroying && u->dbgs_n == 0) {
-			EnterCriticalSection(&u->cs);
+			/* uproc_stop が u->cs を持って dbg_done を待つ時の AB-BA デッドロックを防ぐ */
+			if (!TryEnterCriticalSection(&u->cs))
+				continue;
 			int busy = u->dbg_req != 0;
 			int hi = u->slot_hi;
 			for (int i = 1; !busy && i <= hi; i++)
@@ -2185,7 +2127,7 @@ static VOID CALLBACK on_exit(void *ctx, BOOLEAN timed_out)
 	uproc_crash_code = code;
 	InterlockedExchange(&uproc_crash_upid, id);
 }
-static int32_t uproc_create_unlocked(struct uproc *u);
+static int32_t uproc_create_unlocked(struct uproc *u, int use_dbg);
 
 /*
  * 作り置きの ydkproc (環境変数 YDK_SPARE=数、既定 2。0 で作らない)。ydkproc を作るのは 1 個 数 ms〜20 ms かかり (Windows の
@@ -2196,7 +2138,7 @@ static int spare_target;
 static HANDLE spare_wake;
 static volatile LONG spare_count;
 static volatile LONG64 perf_spare_hit;
-static int32_t create_one(int final_state);
+static int32_t create_one(int final_state, int use_dbg);
 
 /*
  * 作っている途中の数 (作り手が複数の時に作り過ぎないため)。環境変数 YDK_SPARE_WORKERS=数 で作り手のスレッドを増やす
@@ -2205,6 +2147,13 @@ static int32_t create_one(int final_state);
  */
 static volatile LONG spare_pending;
 static volatile LONG reuse_pending;
+
+/* YDK_TRAP=hybrid 用の VEH 専用作り置きプール (UP_SPARE_VEH。デバッガーなし、使い回し対応) */
+static int veh_spare_target;
+static HANDLE veh_spare_wake;
+static volatile LONG veh_spare_count;
+static volatile LONG veh_spare_pending;
+static volatile LONG veh_reuse_pending;
 
 static int proc_reuse_mode(void)
 {
@@ -2255,10 +2204,33 @@ static DWORD WINAPI spare_thread(void *arg)
 				InterlockedDecrement(&spare_pending);
 				break;
 			}
-			int32_t r = create_one(UP_SPARE);
+			int32_t r = create_one(UP_SPARE, trap_debug ? 1 : 0);
 			if (r >= 0)
 				InterlockedIncrement(&spare_count);
 			InterlockedDecrement(&spare_pending);
+			if (r < 0)
+				break;
+		}
+	}
+	return 0;
+}
+
+static DWORD WINAPI veh_spare_thread(void *arg)
+{
+	(void)arg;
+	if (spare_lowprio_on())
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+	for (;;) {
+		WaitForSingleObject(veh_spare_wake, INFINITE);
+		for (;;) {
+			if (InterlockedIncrement(&veh_spare_pending) + veh_spare_count > veh_spare_target) {
+				InterlockedDecrement(&veh_spare_pending);
+				break;
+			}
+			int32_t r = create_one(UP_SPARE_VEH, 0);
+			if (r >= 0)
+				InterlockedIncrement(&veh_spare_count);
+			InterlockedDecrement(&veh_spare_pending);
 			if (r < 0)
 				break;
 		}
@@ -2276,11 +2248,6 @@ static void spare_init(void)
 	int workers = w && *w ? atoi(w) : 1;
 	if (workers < 1)
 		workers = 1;
-	/*
-	 * 上限 32 (12-13。前は 8)。macOS 全体では ydkproc 1 個を作るのに平均 約 60 ms (起動 46.6 + 準備待ち 13.1 ms。小さな環境の約 5 ms の
-	 * 10 倍) 掛かり、作り手 8 本では 1 個 約 7.5 ms ごとにしか足せなかった。ubench の fork_exit は作り置きが尽きた後 その速さで
-	 * 頭打ちになり、平均 7.0 ms (最初の 32 回の中央値は 2.4 ms)
-	 */
 	if (workers > 32)
 		workers = 32;
 	spare_wake = CreateEventA(NULL, FALSE, TRUE, NULL); /* 最初から鳴らしておく (起動してすぐ作り始める) */
@@ -2296,27 +2263,40 @@ static void spare_init(void)
 		}
 		CloseHandle(th);
 	}
+	if (trap_hybrid) {
+		veh_spare_target = spare_target >= 8 ? 8 : (spare_target >= 2 ? spare_target : 4);
+		veh_spare_wake = CreateEventA(NULL, FALSE, TRUE, NULL);
+		int vworkers = workers >= 2 ? 2 : 1;
+		for (int i = 0; i < vworkers && veh_spare_wake; i++) {
+			HANDLE th = CreateThread(NULL, 0, veh_spare_thread, NULL, 0, NULL);
+			if (th)
+				CloseHandle(th);
+		}
+	}
 }
 
 int32_t uproc_create(void)
 {
 	if (spare_target > 0) {
-		int32_t id = 0;
+		int32_t id = 0, cold = 0;
 		uproc_lock();
 		for (int32_t i = 1; i <= MAX_UPROC; i++) {
 			if (up[i].used == UP_SPARE) {
-				up[i].used = UP_READY;
-				id = i;
-				break;
+				if (up[i].nsv > 0) {
+					id = i;
+					break;
+				}
+				if (!cold)
+					cold = i;
 			}
 		}
+		if (!id)
+			id = cold;
+		if (id)
+			up[id].used = UP_READY;
 		uproc_unlock();
 		/* 数を減らしてから鳴らす (逆だと、作り足しのスレッドが減る前の数を見て眠り、1 個足りないままになる) */
 		LONG rem = id ? InterlockedDecrement(&spare_count) : spare_count;
-		/*
-		 * YDK_PROC_REUSE=1: 使い回しで在庫がすぐ戻るので、半分以下になるまで新規 CreateProcess を起こさない
-		 * (fork_exit / fork_exec の輪で余計な CreateProcess が走ってホスト CPU とロックを奪うのを防ぐ)
-		 */
 		int low = proc_reuse_on() && spare_target >= 4 ? spare_target / 2 : spare_target;
 		if (!id || rem + reuse_pending < low)
 			SetEvent(spare_wake);
@@ -2330,7 +2310,51 @@ int32_t uproc_create(void)
 			return id;
 		}
 	}
-	return create_one(UP_READY);
+	return create_one(UP_READY, trap_debug ? 1 : 0);
+}
+
+/* 版 40: YDK_UCREATE_VEH なら YDK_TRAP=hybrid の VEH 専用作り置きプール (UP_SPARE_VEH) から返す */
+int32_t uproc_create_ex(uint32_t flags)
+{
+	if (!(flags & YDK_UCREATE_VEH) || !trap_hybrid)
+		return uproc_create();
+	if (veh_spare_target > 0) {
+		int32_t id = 0, cold = 0;
+		uproc_lock();
+		for (int32_t i = 1; i <= MAX_UPROC; i++) {
+			if (up[i].used == UP_SPARE_VEH) {
+				if (up[i].nsv > 0) {
+					id = i;
+					break;
+				}
+				if (!cold)
+					cold = i;
+			}
+		}
+		if (!id)
+			id = cold;
+		if (id)
+			up[id].used = UP_READY;
+		uproc_unlock();
+		LONG rem = id ? InterlockedDecrement(&veh_spare_count) : veh_spare_count;
+		int low = proc_reuse_on() && veh_spare_target >= 4 ? veh_spare_target / 2 : veh_spare_target;
+		if ((!id || rem + veh_reuse_pending < low) && veh_spare_wake)
+			SetEvent(veh_spare_wake);
+		if (id) {
+			InterlockedIncrement64(&perf_hybrid_detach);
+			if (ydk_perf) {
+				InterlockedIncrement64(&perf_spare_hit);
+				PROCESS_MEMORY_COUNTERS pmc = {.cb = sizeof pmc};
+				if (K32GetProcessMemoryInfo(up[id].proc, &pmc, sizeof pmc))
+					up[id].pf_handout = (uint32_t)pmc.PageFaultCount;
+			}
+			return id;
+		}
+	}
+	int32_t r = create_one(UP_READY, 0);
+	if (r > 0)
+		InterlockedIncrement64(&perf_hybrid_detach);
+	return r;
 }
 
 /*
@@ -2346,9 +2370,11 @@ static void gsabs_setup(struct uproc *u);
 static void gsabs_fill(struct uproc *u, uint64_t va, uint64_t pa, uint64_t size);
 static void spare_warm(struct uproc *u);
 static void sv_unmap_in(struct uproc *u, uint64_t lo, uint64_t hi);
+static int sv_covers(const struct uproc *u, uint64_t lo, uint64_t hi);
+static int sv_evict_unconfirmed(struct uproc *u, uint64_t lo, uint64_t hi);
 void uproc_gsabs_perf(void);
 
-static int32_t create_one(int final_state)
+static int32_t create_one(int final_state, int use_dbg)
 {
 	int32_t id = 0;
 	uproc_lock();
@@ -2371,8 +2397,8 @@ static int32_t create_one(int final_state)
 	u->used = UP_BUSY;
 	uproc_unlock();
 	uint64_t t0 = __rdtsc();
-	int32_t r = uproc_create_unlocked(u);
-	if (r >= 0 && final_state == UP_SPARE) {
+	int32_t r = uproc_create_unlocked(u, use_dbg);
+	if (r >= 0 && (final_state == UP_SPARE || final_state == UP_SPARE_VEH || proc_reuse_on())) {
 		spare_prethread(u);
 		if (u->th[1] && u->sh) {
 			/* 枠 1 の guest_entry が stack_touch/xsave/hctx を確保し終えてから busy_lo..hi を取り直す */
@@ -2383,7 +2409,7 @@ static int32_t create_one(int final_state)
 				u->busy_has_t1 = 1;
 			}
 		}
-		if (spare_warm_on())
+		if ((final_state == UP_SPARE || final_state == UP_SPARE_VEH) && spare_warm_on())
 			spare_warm(u);
 	}
 	u->create_tsc = __rdtsc() - t0;
@@ -2418,7 +2444,7 @@ static uint64_t child_spin_ticks(void)
 	return t ? t : 1;
 }
 
-static int32_t uproc_create_unlocked(struct uproc *u)
+static int32_t uproc_create_unlocked(struct uproc *u, int use_dbg)
 {
 	uint64_t t_start = __rdtsc();
 	SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
@@ -2430,9 +2456,9 @@ static int32_t uproc_create_unlocked(struct uproc *u)
 	u->sh->magic = YDK_USHARED_MAGIC;
 	u->sh->version = YDK_USHARED_VERSION;
 	u->sh->upid = (int32_t)(u - up);
-	u->use_debug = trap_debug ? 1 : 0;
+	u->use_debug = use_dbg ? 1 : 0;
 	u->want_veh = 0;
-	u->hybrid_checked = 0;
+	u->hybrid_checked = 1;
 	u->sh->trap_debug = (uint32_t)u->use_debug;
 	u->sh->spin_ticks = child_spin_ticks();
 	u->sh->ulock_local = ulock_local_mode();
@@ -2451,7 +2477,7 @@ static int32_t uproc_create_unlocked(struct uproc *u)
 	u->inh[1] = mailbox_section;
 	u->inh[2] = ready_ev;
 	PROCESS_INFORMATION pi;
-	if (trap_debug) {
+	if (use_dbg) {
 		/* デバッガーの口: 例外の知らせは起動したスレッドに届くので、デバッグのスレッドが起動する */
 		strcpy(u->cmd, cmd);
 		u->dbg_created = CreateEventA(NULL, FALSE, FALSE, NULL);
@@ -2507,7 +2533,7 @@ static int32_t uproc_create_unlocked(struct uproc *u)
 		CloseHandle(u->shm);
 		return -1;
 	}
-	if (!trap_debug)
+	if (!use_dbg)
 		CloseHandle(pi.hThread); /* デバッガーの口では、知らせの終わりにシステムが閉じる */
 	u->proc = pi.hProcess;
 	uint64_t j0 = __rdtsc();
@@ -2553,7 +2579,7 @@ static int32_t uproc_create_unlocked(struct uproc *u)
 	/* in_guest_code の表 (ゲストのページを置く前に。作り置きでは作り置きのスレッドが歩く) */
 	img_scan(u);
 	int32_t id = (int32_t)(u - up);
-	u->rzc = rzc_open(GetProcessId(u->proc), trap_debug ? 2 : 0);
+	u->rzc = rzc_open(GetProcessId(u->proc), use_dbg ? 2 : 0);
 	if (u->rzc)
 		u->rzc->upid = id;
 	if (!RegisterWaitForSingleObject(&u->exit_wait, u->proc, on_exit, (void *)(intptr_t)id, INFINITE,
@@ -2732,14 +2758,22 @@ static size_t sv_first(const struct uproc *u, uint64_t lo)
 	return a;
 }
 
+/* [lo, hi) が影のビューに掛かるか (sv_lock 保持中または UP_BUSY) */
+static int sv_hit_locked(const struct uproc *u, uint64_t lo, uint64_t hi)
+{
+	if (!u->nsv)
+		return 0;
+	size_t i = sv_first(u, lo);
+	return i < u->nsv && u->sv[i].lo < hi;
+}
+
 /* [lo, hi) が影のビューに掛かるか */
 static int sv_hit(struct uproc *u, uint64_t lo, uint64_t hi)
 {
 	if (!u->nsv)
 		return 0;
 	AcquireSRWLockShared(&u->sv_lock);
-	size_t i = sv_first(u, lo);
-	int r = i < u->nsv && u->sv[i].lo < hi;
+	int r = sv_hit_locked(u, lo, hi);
 	ReleaseSRWLockShared(&u->sv_lock);
 	return r;
 }
@@ -2822,6 +2856,13 @@ static int32_t big_map_try(struct uproc *u, uint64_t va, uint64_t pa, uint32_t p
 		ph4 |= ps_has(u->ph, va + (uint64_t)k * 0x1000);
 	}
 	int done = 0;
+	if (ph4 && u->ph64 && ps_has(u->ph64, va) &&
+	    VirtualFreeEx(u->proc, (void *)(uintptr_t)va, 0x10000, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) {
+		if (u->ph)
+			ps_range(u->ph, va, va + 0x10000, 1);
+		(void)ps_set(u->ph64, va, 0x10000ull);
+		ph4 = 0;
+	}
 	if (bigph_on() && !ph4 && ps_has(u->ph64, va)) {
 		done = physmem_map_big_ph(u->proc, va, pa, 0x10000, prot) == 0;
 		InterlockedIncrement64(done ? &perf_bigph_hit : &perf_bigph_miss);
@@ -2885,6 +2926,14 @@ static int32_t huge_map_try(struct uproc *u, uint64_t va, uint64_t pa, uint64_t 
 	if (!u->hv && !(u->hv = calloc(1, sizeof *u->hv)))
 		return -2;
 	int done = 0;
+	if (ph4 && all64 &&
+	    VirtualFreeEx(u->proc, (void *)(uintptr_t)va, (SIZE_T)size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) {
+		if (u->ph)
+			ps_range(u->ph, va, va + size, 1);
+		for (uint64_t o = 0; o < size; o += 0x10000)
+			(void)ps_set(u->ph64, va + o, 0x10000ull);
+		ph4 = 0;
+	}
 	if (bigph_on() && !ph4 && all64) {
 		done = physmem_map_big_ph(u->proc, va, pa, size, prot) == 0;
 		InterlockedIncrement64(done ? &perf_bigph_hit : &perf_bigph_miss);
@@ -3038,7 +3087,7 @@ static int32_t big_unmap_view(struct uproc *u, uint64_t head, uint64_t size)
 		if (u->hv)
 			ps_del(u->hv, head + o);
 		if (u->ph64 || (u->ph64 = calloc(1, sizeof *u->ph64)))
-			(void)ps_add(u->ph64, head + o);
+			(void)ps_set(u->ph64, head + o, size == 0x10000 ? 0x10000ull : 0);
 	}
 	InterlockedIncrement64(size > 0x10000 ? &perf_huge_unmap : &perf_big_unmap);
 	return 0;
@@ -3156,6 +3205,65 @@ int32_t uproc_map(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_
 	return r;
 }
 
+typedef struct {
+	PVOID VirtualAddress;
+	SIZE_T NumberOfBytes;
+} uproc_prefetch_entry_t;
+typedef BOOL(WINAPI *uproc_prefetch_fn_t)(HANDLE, ULONG_PTR, uproc_prefetch_entry_t *, ULONG);
+static uproc_prefetch_fn_t uproc_prefetch_fn;
+static int uproc_prefetch_mode = -1;
+
+static int uproc_prefetch_on(void)
+{
+	if (uproc_prefetch_mode < 0) {
+		const char *e = getenv("YDK_PREFETCH");
+		uproc_prefetch_mode = e ? atoi(e) : 2;
+		if (uproc_prefetch_mode > 0) {
+			HMODULE k = GetModuleHandleA("kernel32.dll");
+			uproc_prefetch_fn = k ? (uproc_prefetch_fn_t)(void *)GetProcAddress(k, "PrefetchVirtualMemory") : NULL;
+		}
+	}
+	return uproc_prefetch_mode > 0 && uproc_prefetch_fn != NULL;
+}
+
+int32_t uproc_map_batch(int32_t upid, const struct ydk_umap_ent *ents, uint32_t n, uint32_t flags)
+{
+	struct uproc *u = get(upid);
+	if (!u)
+		return -1;
+	int32_t r = 0;
+	int do_pf = (flags & YDK_UMAP_F_PREFETCH) && uproc_prefetch_on();
+	uproc_prefetch_entry_t pfe[128];
+	ULONG_PTR npf = 0;
+	int gsabs = hostfs_gsabs_on();
+	for (uint32_t i = 0; i < n; i++) {
+		uint64_t va = ents[i].va, pa = ents[i].pa, size = ents[i].size;
+		uint32_t prot = ents[i].prot;
+		if ((prot & YDK_PROT_EXEC) && gsabs)
+			gsabs_fill(u, va, pa, size);
+		int32_t rr = uproc_map_inner(upid, va, pa, size, prot);
+		if (rr != 0)
+			r = rr;
+		else {
+			if (drp_any && (prot & YDK_PROT_EXEC))
+				dr_check_map(u, va, pa, size);
+			if (do_pf && (uproc_prefetch_mode >= 2 || !(prot & YDK_PROT_WRITE))) {
+				if (npf > 0 &&
+				    (uintptr_t)pfe[npf - 1].VirtualAddress + pfe[npf - 1].NumberOfBytes == (uintptr_t)va) {
+					pfe[npf - 1].NumberOfBytes += (SIZE_T)size;
+				} else if (npf < 128) {
+					pfe[npf].VirtualAddress = (PVOID)(uintptr_t)va;
+					pfe[npf].NumberOfBytes = (SIZE_T)size;
+					npf++;
+				}
+			}
+		}
+	}
+	if (do_pf && npf > 0)
+		(void)uproc_prefetch_fn(u->proc, npf, pfe, 0);
+	return r;
+}
+
 static int32_t uproc_map_inner(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
 {
 	if (!ydk_perf)
@@ -3223,26 +3331,49 @@ static int32_t umap_do(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, ui
 	/* YDK_DSCFILL=sim: 影の本体の帯の中の、まだ埋まっていない粒に置く 4KB (穴の道)。数えて、初めてならその粒を埋めさせる */
 	if (sim_on() > 0 && u->sv_sid && va < u->sv_bhi && va + size > u->sv_blo)
 		sim_touch(u, va, size);
-	if (sv_hit(u, va, va + size)) {
-		if (u->warm_unconfirmed) {
-			/* YDK_SPARE_WARM: 事前 map した影が未確定のまま umap が当たった -> 事前 map を剥がして通す */
-			AcquireSRWLockExclusive(&u->sv_lock);
-			if (u->warm_unconfirmed) {
-				sv_unmap_in(u, 0, UINT64_MAX);
-				u->warm_unconfirmed = 0;
-			}
-			ReleaseSRWLockExclusive(&u->sv_lock);
-		} else {
-			/* arch 層は影の上 (穴でない粒) に置かない約束。置くとビューの中を VirtualQueryEx で問うことになる */
-			eprintf("ydkd-xnu: ydkproc %d: 共有キャッシュのビューの上に置こうとした (va %#llx size %#llx)\n", upid,
-				(unsigned long long)va, (unsigned long long)size);
-			return -1;
-		}
+	if (sv_evict_unconfirmed(u, va, va + size)) {
+		/* arch 層は影の上 (穴でない粒) に置かない約束。置くとビューの中を VirtualQueryEx で問うことになる */
+		eprintf("ydkd-xnu: ydkproc %d: 共有キャッシュのビューの上に置こうとした (va %#llx size %#llx)\n", upid,
+			(unsigned long long)va, (unsigned long long)size);
+		return -1;
 	}
 	/*
 	 * 1 ページずつ。今の状態が帳簿で分かっていれば問い合わせずに置く (自分の置いたビューなら外してから置く、外した後の
 	 * 4KB の placeholder ならそのまま置く)。分からないか、思った状態でなかった時は physmem_map (問い合わせる形)
 	 */
+	if (bigview_on() && size >= 0x10000 && !(va & 0xffff) && !(size & 0xffff) && uprot_on() &&
+	    (ps_val(u->mapped, va) & PS_BIG)) {
+		/* 既存の PS_BIG ビューと同じ物理ページで保護だけ違う: ビュー単位で VirtualProtectEx を 1 回ずつ呼ぶ */
+		int all_match = 1;
+		for (uint64_t o = 0; o < size; o += 0x1000) {
+			uint64_t cv = ps_val(u->mapped, va + o);
+			if (!(cv & PS_BIG) || (cv & ~0xfffull) != pa + o) {
+				all_match = 0;
+				break;
+			}
+		}
+		if (all_match) {
+			int ok = 1;
+			for (uint64_t cur = va; cur < va + size;) {
+				uint64_t vsz = 0, vh = big_head(u, cur, &vsz);
+				uint64_t seg_end = vh + vsz;
+				if (seg_end > va + size)
+					seg_end = va + size;
+				if (physmem_protect_known_range(u->proc, cur, seg_end - cur, prot) != 0) {
+					ok = 0;
+					break;
+				}
+				for (uint64_t v = cur; v < seg_end; v += 0x1000)
+					(void)ps_set(u->mapped, v, PS_VAL(pa + (v - va), prot) | PS_BIG);
+				InterlockedAdd64(&perf_umap_prot, (LONG64)((seg_end - cur) >> 12));
+				cur = seg_end;
+			}
+			if (ok) {
+				umap_path |= UP_PROT;
+				return 0;
+			}
+		}
+	}
 	if (bigview_on() && size > 0x10000 && !(va & 0xffff) && !(size & 0xffff)) {
 		/* 64KB の倍数 (arch 層の ydk_bigrun=1): ビュー 1 つで置けなければ 64KB ごとに */
 		umap_path |= UP_HUGE;
@@ -3297,11 +3428,30 @@ static int32_t umap_do(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, ui
 			if (rr == 0)
 				InterlockedIncrement64(&perf_umap_prot);
 		}
-		if (rr == -2 && st < 0 && ph_known && ps_has(u->ph64, v & ~0xffffull)) {
-			rr = physmem_map_in_ph(u->proc, v, p, prot);
-			umap_path |= UP_IN_PH;
-			if (rr == 0)
-				InterlockedIncrement64(&perf_umap_in_ph);
+		uint64_t base64 = v & ~0xffffull;
+		unsigned k64 = (unsigned)((v >> 12) & 15);
+		size_t p64i = (rr == -2 && st < 0 && ph_known && u->ph64) ? ps_find(u->ph64, base64) : SIZE_MAX;
+		if (p64i != SIZE_MAX) {
+			uint64_t mask = u->ph64->val[p64i];
+			/* 16-bit split mask (bit 16 = 既知の 64KB placeholder): 両隣が切り出し済みか端なら 4KB ちょうどなので切り出しを省く */
+			int exact4k = (mask & 0x10000ull) &&
+				      ((k64 == 0 || ((mask >> (k64 - 1)) & 1)) && (k64 == 15 || ((mask >> (k64 + 1)) & 1)));
+			if (exact4k) {
+				rr = physmem_map_known(u->proc, v, p, prot, 0);
+				umap_path |= UP_KNOWN_PH;
+				if (rr == 0) {
+					u->ph64->val[p64i] = mask | (1ull << k64);
+					InterlockedIncrement64(&perf_umap_known_ph);
+				}
+			} else {
+				rr = physmem_map_in_ph(u->proc, v, p, prot);
+				umap_path |= UP_IN_PH;
+				if (rr == 0) {
+					if (mask & 0x10000ull)
+						u->ph64->val[p64i] = mask | (1ull << k64);
+					InterlockedIncrement64(&perf_umap_in_ph);
+				}
+			}
 		}
 		if (rr == -2 && st >= 0) {
 			rr = physmem_map_known(u->proc, v, p, prot, st);
@@ -3309,20 +3459,25 @@ static int32_t umap_do(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, ui
 			if (rr == 0)
 				InterlockedIncrement64(st == 2 ? &perf_umap_known_view : &perf_umap_known_ph);
 		}
-		if (rr == -2 && st < 0 && vad_track_on() && u->busy_ok && !ps_has(u->ph64, v & ~0xffffull) &&
-		    !busy_hit(u, v & ~0xffffull, (v & ~0xffffull) + 0x10000)) {
+		if (rr == -2 && st < 0 && vad_track_on() && u->busy_ok && !ps_has(u->ph64, base64) &&
+		    !busy_hit(u, base64, base64 + 0x10000)) {
 			rr = physmem_map_new_64k(u->proc, v, p, prot);
 			if (rr == 0) {
 				InterlockedIncrement64(&perf_vad_new64);
 				if (u->ph64 || (u->ph64 = calloc(1, sizeof *u->ph64)))
-					(void)ps_add(u->ph64, v & ~0xffffull);
+					(void)ps_set(u->ph64, base64, 0x10000ull | (1ull << k64));
 			}
 		}
 		if (rr == -2) {
 			umap_path |= UP_ASK;
 			rr = physmem_map(u->proc, v, p, 0x1000, prot);
-			if (rr == 0 && ph_known && (u->ph64 || (u->ph64 = calloc(1, sizeof *u->ph64))))
-				(void)ps_add(u->ph64, v & ~0xffffull);
+			if (rr == 0 && ph_known && (u->ph64 || (u->ph64 = calloc(1, sizeof *u->ph64)))) {
+				size_t idx64 = ps_find(u->ph64, base64);
+				if (idx64 == SIZE_MAX)
+					(void)ps_set(u->ph64, base64, 0);
+				else if (u->ph64->val[idx64] & 0x10000ull)
+					u->ph64->val[idx64] |= (1ull << k64);
+			}
 		}
 		if (u->ph)
 			ps_del(u->ph, v);
@@ -3485,6 +3640,9 @@ static int32_t uunmap_do(int32_t upid, uint64_t va, uint64_t size)
 	uint64_t end = va + size;
 	if (!u->nsv)
 		return unmap_piece(u, va, end);
+	/* 使い回しで持ち越した未確定の影ビューが [va, end) に掛かっていれば MEM_FREE へ戻す (確定済みは残す) */
+	if (u->warm_unconfirmed)
+		(void)sv_evict_unconfirmed(u, va, end);
 	/* 影のビューの所を除いて外す (ビューの中は 4KB のページを置いていない) */
 	AcquireSRWLockShared(&u->sv_lock);
 	int32_t r = 0;
@@ -3514,7 +3672,7 @@ int32_t uproc_busy(int32_t upid, uint64_t *ranges, uint32_t max)
 	struct uproc *u = get(upid);
 	if (!u)
 		return -1;
-	if (vad_track_on() && u->busy_ok && (!u->mapped || u->mapped->n == 0)) {
+	if (vad_track_on() && u->busy_ok) {
 		uint32_t n = (uint32_t)u->nbusy < max ? (uint32_t)u->nbusy : max;
 		for (uint32_t i = 0; i < n; i++) {
 			ranges[2 * i] = u->busy_lo[i];
@@ -3561,7 +3719,7 @@ int32_t uproc_range_free(int32_t upid, uint64_t va, uint64_t size)
 	if (!u)
 		return -1;
 	uint64_t end = va + size;
-	if (sv_hit(u, va, end))
+	if (sv_evict_unconfirmed(u, va, end))
 		return 1;
 	while (va < end) {
 		MEMORY_BASIC_INFORMATION m;
@@ -3580,30 +3738,79 @@ int32_t uproc_range_free(int32_t upid, uint64_t va, uint64_t size)
 int32_t uproc_protect(int32_t upid, uint64_t va, uint64_t size, uint32_t prot)
 {
 	struct uproc *u = get(upid);
-	if (!u || sv_hit(u, va, va + size))
+	if (!u)
 		return -1;
-	/* YDK_BIGVIEW=1: 控えを消すと大きいビューの印も消えて外せなくなるので、範囲に掛かる大きいビューを先に割る */
-	if (bigview_on() && u->mapped) {
-		for (uint64_t b = va & ~0xffffull; b < va + size; b += 0x10000) {
-			for (int k = 0; k < 16; k++) {
-				if (ps_val(u->mapped, b + (uint64_t)k * 0x1000) & PS_BIG) {
-					(void)big_split(u, b);
-					break;
+	if (!u->mapped || u->mapped->n == 0 || size == 0)
+		return 0;
+	if (u->nwa || u->nwspill)
+		return -2;
+	/*
+	 * pmap_protect_options (保護を下げる側のみ) の 1 hostcall 高速経路:
+	 * prot を keep_mask として u->mapped の既存ビューに newp = oldp & prot を適用する。
+	 * PS_BIG ビューは割らずに連続区間を 1 回の VirtualProtectEx で更新し、未マップ領域は飛ばす。
+	 * 失敗時は -2 を返し、呼ぶ側が従来の user_sync_range にフォールバックする
+	 */
+	struct pageset *s = u->mapped;
+	uint64_t end = va + size;
+	if (((end - va) >> 12) <= s->cap) {
+		for (uint64_t a = va; a < end; a += 0x1000) {
+			size_t idx = ps_find(s, a);
+			if (idx == SIZE_MAX)
+				continue;
+			uint64_t cur = s->val[idx];
+			if (!cur)
+				continue;
+			uint32_t oldp = (uint32_t)(cur & 7);
+			uint32_t newp = oldp & prot;
+			if (newp == oldp)
+				continue;
+			if (cur & PS_BIG) {
+				uint64_t vsz = 0, vh = big_head(u, a, &vsz);
+				uint64_t limit = vh + vsz;
+				if (limit > end)
+					limit = end;
+				uint64_t run_end = a + 0x1000;
+				while (run_end < limit) {
+					uint64_t nv = ps_val(s, run_end);
+					if (!(nv & PS_BIG) || ((uint32_t)(nv & 7) & prot) != newp)
+						break;
+					run_end += 0x1000;
 				}
+				if (physmem_protect_known_range(u->proc, a, run_end - a, newp) != 0)
+					return -2;
+				for (uint64_t v = a; v < run_end; v += 0x1000) {
+					size_t vi = ps_find(s, v);
+					if (vi != SIZE_MAX)
+						s->val[vi] = PS_VAL(s->val[vi] & ~0xfffull, newp) | PS_BIG;
+				}
+				InterlockedAdd64(&perf_umap_prot, (LONG64)((run_end - a) >> 12));
+				a = run_end - 0x1000;
+				continue;
 			}
+			if (physmem_protect_known(u->proc, a, newp) != 0)
+				return -2;
+			s->val[idx] = PS_VAL(cur & ~0xfffull, newp);
+			InterlockedIncrement64(&perf_umap_prot);
 		}
+		return 0;
 	}
-	/* 実行できる形にする: 置いてあるページのサイトの戻りの欄を先に書く (低い番地の置き場) */
-	if ((prot & YDK_PROT_EXEC) && hostfs_gsabs_on() && u->mapped) {
-		for (uint64_t o = 0; o < size; o += 0x1000) {
-			uint64_t v = ps_val(u->mapped, va + o);
-			if (v)
-				gsabs_fill(u, va + o, v & ~0xfffull, 0x1000);
-		}
+	for (size_t j = 0; j < s->cap; j++) {
+		uint64_t a = s->slot[j];
+		if (a <= 1 || a < va || a >= end)
+			continue;
+		uint64_t cur = s->val[j];
+		if (!cur)
+			continue;
+		uint32_t oldp = (uint32_t)(cur & 7);
+		uint32_t newp = oldp & prot;
+		if (newp == oldp)
+			continue;
+		if (physmem_protect_known(u->proc, a, newp) != 0)
+			return -2;
+		s->val[j] = PS_VAL(cur & ~0xfffull, newp) | (cur & PS_BIG);
+		InterlockedIncrement64(&perf_umap_prot);
 	}
-	/* 保護が変わるので、置いたものの控えを消す (次の uproc_map は置き直す) */
-	ps_forget_vals(u->mapped, va, va + size);
-	return physmem_protect(u->proc, va, size, prot);
+	return 0;
 }
 
 /*
@@ -3752,6 +3959,7 @@ static int sv_add(struct uproc *u, uint64_t lo, uint64_t hi)
 	memmove(&u->sv[i + 1], &u->sv[i], (u->nsv - i) * sizeof *u->sv);
 	u->sv[i].lo = lo;
 	u->sv[i].hi = hi;
+	u->sv[i].confirmed = 1;
 	u->nsv++;
 	return 0;
 }
@@ -4180,6 +4388,44 @@ static void sv_unmap_in(struct uproc *u, uint64_t lo, uint64_t hi)
 		memmove(&u->sv[i], &u->sv[i + 1], (u->nsv - i - 1) * sizeof *u->sv);
 		u->nsv--;
 	}
+	if (!u->nsv)
+		u->warm_unconfirmed = 0;
+}
+
+/*
+ * [lo, hi) に掛かる未確定 (confirmed==0) の影ビューだけを MEM_FREE へ戻して表から消す。
+ * 確定済み (confirmed==1) の影ビューが 1 つでも掛かっていれば 1、なければ 0 を返す
+ */
+static int sv_evict_unconfirmed(struct uproc *u, uint64_t lo, uint64_t hi)
+{
+	if (!u->nsv || !sv_hit(u, lo, hi))
+		return 0;
+	if (!u->warm_unconfirmed)
+		return 1;
+	int conf = 0;
+	AcquireSRWLockExclusive(&u->sv_lock);
+	size_t i = sv_first(u, lo);
+	while (i < u->nsv && u->sv[i].lo < hi) {
+		if (u->sv[i].confirmed) {
+			conf = 1;
+			i++;
+			continue;
+		}
+		uint64_t t0 = ydk_perf ? __rdtsc() : 0;
+		if (!sv_uv2(u->proc, (void *)(uintptr_t)u->sv[i].lo, 0))
+			eprintf("ydkd-xnu: 未確定の影ビューを外せない: %#llx (err=%lu)\n",
+				(unsigned long long)u->sv[i].lo, GetLastError());
+		if (ydk_perf) {
+			InterlockedIncrement64(&perf_sv_unmap_n);
+			InterlockedAdd64(&perf_sv_unmap_tsc, (LONG64)(__rdtsc() - t0));
+		}
+		memmove(&u->sv[i], &u->sv[i + 1], (u->nsv - i - 1) * sizeof *u->sv);
+		u->nsv--;
+	}
+	if (!u->nsv)
+		u->warm_unconfirmed = 0;
+	ReleaseSRWLockExclusive(&u->sv_lock);
+	return conf;
 }
 
 /*
@@ -4188,11 +4434,19 @@ static void sv_unmap_in(struct uproc *u, uint64_t lo, uint64_t hi)
  * placeholder を初期スナップショット (busy_lo..hi) の外側からすべて解放して UP_SPARE に返す。
  * 少しでも条件から外れるか、未知の領域があれば即 0 を返して従来の TerminateProcess にフォールバックする。
  */
-static int uproc_reuse_can(struct uproc *u, int *from_kern_out)
+static int uproc_reuse_can(struct uproc *u, int *from_kern_out, int *to_veh_out)
 {
-	if (spare_target <= 0 || spare_count + reuse_pending >= spare_target) {
-		InterlockedIncrement64(&perf_reuse_fail_full);
-		return 0;
+	int to_veh = (trap_hybrid && !u->use_debug) ? 1 : 0;
+	if (to_veh) {
+		if (veh_spare_target <= 0 || veh_spare_count + veh_reuse_pending >= veh_spare_target) {
+			InterlockedIncrement64(&perf_reuse_fail_full);
+			return 0;
+		}
+	} else {
+		if (spare_target <= 0 || spare_count + reuse_pending >= spare_target) {
+			InterlockedIncrement64(&perf_reuse_fail_full);
+			return 0;
+		}
 	}
 	/*
 	 * YDK_ULOCK_LOCAL の表 (ydkproc の ulock_waiters と ulock_xnu_ever) は持ち越してよい: スレッド 1 本で、そのスレッドが
@@ -4201,10 +4455,11 @@ static int uproc_reuse_can(struct uproc *u, int *from_kern_out)
 	 */
 	if (!u->proc || !u->sh || !u->busy_ok || u->nwa || u->nwspill || u->rzc || u->dbgs_n || u->ndr ||
 	    u->dbg_req || u->want_veh || u->sh->mk_head != 0 || u->sh->sc_cache || spare_warm_on() ||
-	    u->use_debug != (trap_debug ? 1 : 0)) {
+	    (!to_veh && u->use_debug != (trap_debug ? 1 : 0))) {
 		InterlockedIncrement64(&perf_reuse_fail_misc);
 		return 0;
 	}
+	*to_veh_out = to_veh;
 	if (u->slot_hi > 1 || u->dead_n != 0) {
 		InterlockedIncrement64(&perf_reuse_fail_slot);
 		return 0;
@@ -4248,27 +4503,37 @@ static int uproc_reuse_can(struct uproc *u, int *from_kern_out)
 	return 1;
 }
 
-static int uproc_reuse_exec(struct uproc *u, int from_kern)
+static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 {
 	uint64_t t0 = __rdtsc();
 	int64_t n_views = 0, n_phs = 0;
 
-	/* 1. 共有キャッシュの影のビューを Flags=0 (placeholder を残さず直接 MEM_FREE) で外す */
+	/*
+	 * 1. 共有キャッシュの影のビュー (u->sv): 使い回しでそのまま残し (confirmed=0, warm_unconfirmed=1)、
+	 * 次の fork/spawn が同じ (sid, slide) なら 1,700〜2,800 個の unmap/remap を丸ごと省く (12-14)
+	 */
+	int keep_sv = 0;
 	if (u->nsv) {
 		AcquireSRWLockExclusive(&u->sv_lock);
-		for (size_t i = 0; i < u->nsv; i++) {
-			if (!sv_uv2(u->proc, (void *)(uintptr_t)u->sv[i].lo, 0)) {
-				ReleaseSRWLockExclusive(&u->sv_lock);
-				InterlockedIncrement64(&perf_reuse_fail_mem);
-				return 0;
+		if (u->sv_sid > 0) {
+			for (size_t i = 0; i < u->nsv; i++)
+				u->sv[i].confirmed = 0;
+			keep_sv = 1;
+		} else {
+			for (size_t i = 0; i < u->nsv; i++) {
+				if (!sv_uv2(u->proc, (void *)(uintptr_t)u->sv[i].lo, 0)) {
+					ReleaseSRWLockExclusive(&u->sv_lock);
+					InterlockedIncrement64(&perf_reuse_fail_mem);
+					return 0;
+				}
+				n_views++;
 			}
-			n_views++;
+			u->nsv = 0;
+			u->sv_sid = 0;
+			u->sv_slide = 0;
+			u->sv_blo = 0;
+			u->sv_bhi = 0;
 		}
-		u->nsv = 0;
-		u->sv_sid = 0;
-		u->sv_slide = 0;
-		u->sv_blo = 0;
-		u->sv_bhi = 0;
 		ReleaseSRWLockExclusive(&u->sv_lock);
 	}
 
@@ -4287,29 +4552,81 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern)
 		}
 	}
 
-	/* 3. アドレス空間を 1 パス歩き、初期スナップショット (busy_lo..hi) の外側のビューと placeholder を全解放 */
+	/*
+	 * 3. アドレス空間を 1 パス歩き、初期スナップショット (busy_lo..hi) の外側のビューと placeholder を全解放。
+	 * 共有キャッシュ固定帯 [0x7ff800000000, 0x7fffffe01000) に加え、このプロセスで実際に 4KB マップした
+	 * [0x100000000, 0x7ff800000000) 帯の熱い 64KB 塊も最大 384 塊まで 4KB placeholder を温存する (fork 子の
+	 * 同一番地での切り出し 0 化。使われなくなった ASLR 塊は次の回収で自動解放される)
+	 */
+#define REUSE_PH_ALL_LO 0x100000000ull
+#define REUSE_PH_NANO_LO 0x600000000000ull
+#define REUSE_PH_NANO_HI 0x600040000000ull
+#define REUSE_PH_LO 0x7ff800000000ull
+#define REUSE_PH_HI 0x7fffffe01000ull
+#define REUSE_PH_MAX64 384
+	struct pageset *kept_ph = NULL, *kept_ph64 = NULL;
 	uint64_t a = 0x10000;
 	MEMORY_BASIC_INFORMATION m;
-	while (a < 0x800000000000ull && VirtualQueryEx(u->proc, (void *)(uintptr_t)a, &m, sizeof m) == sizeof m) {
+	while (a < 0x800000000000ull) {
+		if (keep_sv) {
+			size_t vi = sv_first(u, a);
+			if (vi < u->nsv && u->sv[vi].lo <= a) {
+				a = u->sv[vi].hi;
+				continue;
+			}
+		}
+		if (VirtualQueryEx(u->proc, (void *)(uintptr_t)a, &m, sizeof m) != sizeof m)
+			break;
 		uint64_t b = (uint64_t)(uintptr_t)m.BaseAddress, e = b + m.RegionSize;
 		if (e <= a) {
 			InterlockedIncrement64(&perf_reuse_fail_mem);
-			return 0;
+			goto reuse_fail;
 		}
-		if (m.State == MEM_FREE || busy_contains(u, b, e)) {
+		if (m.State == MEM_FREE || busy_contains(u, b, e) || (keep_sv && sv_covers(u, b, e))) {
 			a = e;
 			continue;
 		}
-		if (busy_hit(u, b, e)) {
-			/* 初期領域と部分重なり: 安全のためリサイクルしない */
+		if (busy_hit(u, b, e) || (keep_sv && sv_hit_locked(u, b, e))) {
+			/* 初期領域または保持中影ビューと部分重なり: 安全のためリサイクルしない */
 			InterlockedIncrement64(&perf_reuse_fail_mem);
-			return 0;
+			goto reuse_fail;
 		}
+		uint64_t base64 = b & ~0xffffull;
+		int fixed_band = (b >= REUSE_PH_LO && e <= REUSE_PH_HI) ||
+				 (b >= REUSE_PH_NANO_LO && e <= REUSE_PH_NANO_HI);
+		int hot_band = fixed_band ||
+			       (b >= REUSE_PH_ALL_LO && e <= REUSE_PH_HI && u->mapped &&
+				ps_range(u->mapped, base64, base64 + 0x10000, 0));
+		int can_keep64 = keep_sv && hot_band &&
+				 base64 == ((e - 1) & ~0xffffull) &&
+				 u->ph64 && ps_has(u->ph64, base64) &&
+				 !busy_hit(u, base64, base64 + 0x10000) &&
+				 !sv_hit_locked(u, base64, base64 + 0x10000) &&
+				 (!kept_ph64 || kept_ph64->n < REUSE_PH_MAX64 || ps_has(kept_ph64, base64));
 		if (m.Type == MEM_MAPPED) {
 			uint64_t ab = (uint64_t)(uintptr_t)m.AllocationBase;
-			if (busy_hit(u, ab, ab + 0x1000) || !sv_uv2(u->proc, (void *)(uintptr_t)ab, 0)) {
+			if (busy_hit(u, ab, ab + 0x1000)) {
 				InterlockedIncrement64(&perf_reuse_fail_mem);
-				return 0;
+				goto reuse_fail;
+			}
+			if (can_keep64 && e - b == 0x1000 && b == ab) {
+				if (!sv_uv2(u->proc, (void *)(uintptr_t)ab, MEM_PRESERVE_PLACEHOLDER)) {
+					InterlockedIncrement64(&perf_reuse_fail_mem);
+					goto reuse_fail;
+				}
+				if ((kept_ph || (kept_ph = calloc(1, sizeof *kept_ph))) &&
+				    (kept_ph64 || (kept_ph64 = calloc(1, sizeof *kept_ph64)))) {
+					(void)ps_set(kept_ph, b, 1);
+					uint64_t cur = ps_val(kept_ph64, base64);
+					(void)ps_set(kept_ph64, base64, cur | 0x10000ull | (1ull << ((b >> 12) & 15)));
+				}
+				n_views++;
+				a = e;
+				continue;
+			}
+			if (!sv_uv2(u->proc, (void *)(uintptr_t)ab, 0)) {
+				InterlockedIncrement64(&perf_reuse_fail_mem);
+				goto reuse_fail;
 			}
 			n_views++;
 			a = e;
@@ -4317,6 +4634,19 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern)
 		}
 		if (m.State == MEM_RESERVE && m.Type == MEM_PRIVATE && b >= 0x100000000ull &&
 		    m.AllocationProtect == PAGE_NOACCESS && b == (uint64_t)(uintptr_t)m.AllocationBase) {
+			if (can_keep64) {
+				if ((kept_ph || (kept_ph = calloc(1, sizeof *kept_ph))) &&
+				    (kept_ph64 || (kept_ph64 = calloc(1, sizeof *kept_ph64)))) {
+					uint64_t cur = ps_val(kept_ph64, base64);
+					if (e - b == 0x1000) {
+						(void)ps_set(kept_ph, b, 1);
+						cur |= (1ull << ((b >> 12) & 15));
+					}
+					(void)ps_set(kept_ph64, base64, cur | 0x10000ull);
+				}
+				a = e;
+				continue;
+			}
 			/*
 			 * placeholder のみを解放する (4GB 未満の Windows スタック/ヒープ帯や PAGE_READWRITE 予約は絶対に触らない)。
 			 * 連続する placeholder を最大 64 個まとめて coalesce + MEM_RELEASE (失敗時は個別解放)。
@@ -4334,11 +4664,15 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern)
 				if (b2 == run_hi && (uint64_t)(uintptr_t)m2.AllocationBase == bases[cnt - 1]) {
 					/* 直前の MEM_RESERVE と同じ AllocationBase が続いている (= 部分コミットされた予約) */
 					InterlockedIncrement64(&perf_reuse_fail_mem);
-					return 0;
+					goto reuse_fail;
 				}
 				if (b2 != run_hi || e2 <= b2 || m2.State != MEM_RESERVE || m2.Type != MEM_PRIVATE ||
 				    m2.AllocationProtect != PAGE_NOACCESS || b2 != (uint64_t)(uintptr_t)m2.AllocationBase ||
-				    busy_hit(u, b2, e2))
+				    busy_hit(u, b2, e2) ||
+				    (keep_sv && b2 >= REUSE_PH_ALL_LO && e2 <= REUSE_PH_HI && u->ph64 &&
+				     ps_has(u->ph64, b2 & ~0xffffull) &&
+				     (b2 >= REUSE_PH_LO || (b2 >= REUSE_PH_NANO_LO && e2 <= REUSE_PH_NANO_HI) ||
+				      (u->mapped && ps_range(u->mapped, b2 & ~0xffffull, (b2 & ~0xffffull) + 0x10000, 0)))))
 					break;
 				bases[cnt++] = b2;
 				run_hi = e2;
@@ -4349,7 +4683,7 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern)
 				if (VirtualQueryEx(u->proc, (void *)(uintptr_t)run_hi, &m3, sizeof m3) == sizeof m3 &&
 				    (uint64_t)(uintptr_t)m3.AllocationBase == bases[cnt - 1]) {
 					InterlockedIncrement64(&perf_reuse_fail_mem);
-					return 0;
+					goto reuse_fail;
 				}
 			}
 			int freed = 0;
@@ -4364,7 +4698,7 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern)
 				for (int k = 0; k < cnt; k++) {
 					if (!VirtualFreeEx(u->proc, (void *)(uintptr_t)bases[k], 0, MEM_RELEASE)) {
 						InterlockedIncrement64(&perf_reuse_fail_mem);
-						return 0;
+						goto reuse_fail;
 					}
 					n_phs++;
 				}
@@ -4374,10 +4708,10 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern)
 		}
 		/* 初期スナップショットの外に未知の MEM_PRIVATE/MEM_IMAGE が増えている: 安全のため破棄 */
 		InterlockedIncrement64(&perf_reuse_fail_mem);
-		return 0;
+		goto reuse_fail;
 	}
 
-	/* 4. YDK_REUSE_VERIFY=1: 初期スナップショットの外側が 100% MEM_FREE になったことを全走査で検証 */
+	/* 4. YDK_REUSE_VERIFY=1: 初期スナップショット・温存影ビュー・温存 4KB placeholder の外側が 100% MEM_FREE であることを検証 */
 	if (reuse_verify_on()) {
 		uint64_t va = 0x10000;
 		MEMORY_BASIC_INFORMATION mv;
@@ -4385,12 +4719,15 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern)
 			uint64_t b = (uint64_t)(uintptr_t)mv.BaseAddress, e = b + mv.RegionSize;
 			if (e <= va)
 				break;
-			if (mv.State != MEM_FREE && !busy_contains(u, b, e)) {
+			int kept_ok = kept_ph64 && mv.State == MEM_RESERVE && mv.Type == MEM_PRIVATE &&
+				      mv.AllocationProtect == PAGE_NOACCESS && b >= REUSE_PH_ALL_LO && e <= REUSE_PH_HI &&
+				      (b & ~0xffffull) == ((e - 1) & ~0xffffull) && ps_has(kept_ph64, b & ~0xffffull);
+			if (mv.State != MEM_FREE && !busy_contains(u, b, e) && !(keep_sv && sv_covers(u, b, e)) && !kept_ok) {
 				eprintf("ydkd-xnu: REUSE_VERIFY 失敗: ydkproc %d に残存領域 [%#llx, %#llx) state=%#lx type=%#lx\n",
 					(int)(u - up), (unsigned long long)b, (unsigned long long)e, (unsigned long)mv.State,
 					(unsigned long)mv.Type);
 				InterlockedIncrement64(&perf_reuse_fail_verify);
-				return 0;
+				goto reuse_fail;
 			}
 			va = e;
 		}
@@ -4415,12 +4752,24 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern)
 	if (u->ph) {
 		ps_free(u->ph);
 		free(u->ph);
-		u->ph = NULL;
 	}
+	u->ph = kept_ph;
 	if (u->ph64) {
 		ps_free(u->ph64);
 		free(u->ph64);
-		u->ph64 = NULL;
+	}
+	u->ph64 = kept_ph64;
+	if (0) {
+	reuse_fail:
+		if (kept_ph) {
+			ps_free(kept_ph);
+			free(kept_ph);
+		}
+		if (kept_ph64) {
+			ps_free(kept_ph64);
+			free(kept_ph64);
+		}
+		return 0;
 	}
 	if (u->hv) {
 		ps_free(u->hv);
@@ -4450,8 +4799,8 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern)
 	u->m_trap_wait = 0;
 	u->m_trap_kern = 0;
 	u->pf_handout = 0;
-	u->warm_unconfirmed = 0;
-	u->hybrid_checked = 0;
+	u->warm_unconfirmed = keep_sv ? 1 : 0;
+	u->hybrid_checked = 1;
 	u->trace_left = 0;
 	u->nexc_all = 0;
 	memset(u->nexc_slot, 0, sizeof u->nexc_slot);
@@ -4495,9 +4844,12 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern)
 		InterlockedAnd64(&mailbox->pend[(uint32_t)id >> 6 & (YDK_PEND_WORDS - 1)], ~((LONG64)1 << (id & 63)));
 
 	uproc_lock();
-	u->used = UP_SPARE;
+	u->used = to_veh ? UP_SPARE_VEH : UP_SPARE;
 	uproc_unlock();
-	InterlockedIncrement(&spare_count);
+	if (to_veh)
+		InterlockedIncrement(&veh_spare_count);
+	else
+		InterlockedIncrement(&spare_count);
 
 	InterlockedIncrement64(&perf_reuse_ok);
 	if (from_kern)
@@ -4511,8 +4863,12 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern)
 static DWORD WINAPI reuse_async_work(void *arg)
 {
 	struct uproc *u = arg;
-	int ok = uproc_reuse_exec(u, u->reuse_from_kern);
-	InterlockedDecrement(&reuse_pending);
+	int to_veh = u->reuse_to_veh;
+	int ok = uproc_reuse_exec(u, u->reuse_from_kern, to_veh);
+	if (to_veh)
+		InterlockedDecrement(&veh_reuse_pending);
+	else
+		InterlockedDecrement(&reuse_pending);
 	if (!ok) {
 		/* 掃除失敗: 通常の破棄経路に安全フォールバック */
 		uint64_t td0 = __rdtsc();
@@ -4526,17 +4882,24 @@ static DWORD WINAPI reuse_async_work(void *arg)
 
 static int uproc_reuse_try(struct uproc *u)
 {
-	int from_kern = 0;
-	if (!uproc_reuse_can(u, &from_kern))
+	int from_kern = 0, to_veh = 0;
+	if (!uproc_reuse_can(u, &from_kern, &to_veh))
 		return 0;
 	if (proc_reuse_mode() >= 2) {
 		u->reuse_from_kern = (uint8_t)from_kern;
-		InterlockedIncrement(&reuse_pending);
+		u->reuse_to_veh = (uint8_t)to_veh;
+		if (to_veh)
+			InterlockedIncrement(&veh_reuse_pending);
+		else
+			InterlockedIncrement(&reuse_pending);
 		if (QueueUserWorkItem(reuse_async_work, u, WT_EXECUTELONGFUNCTION))
 			return 1;
-		InterlockedDecrement(&reuse_pending);
+		if (to_veh)
+			InterlockedDecrement(&veh_reuse_pending);
+		else
+			InterlockedDecrement(&reuse_pending);
 	}
-	return uproc_reuse_exec(u, from_kern);
+	return uproc_reuse_exec(u, from_kern, to_veh);
 }
 
 /*
@@ -4796,8 +5159,8 @@ int32_t uproc_shadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va
 	uint64_t t0 = ydk_perf ? __rdtsc() : 0;
 	uint32_t nn = 0;
 	int sim = sim_on();
-	/* YDK_SPARE_WARM: すでに同じ (sid, slide) で事前 map 済みで、埋まっている非穴粒がすべて一致していれば即返す */
-	if (spare_warm_on() && u->nsv && u->sv_sid == sid && u->sv_slide == slide) {
+	/* 使い回しで持ち越した影 / YDK_SPARE_WARM: すでに同じ (sid, slide) で事前 map 済みで一致していれば即返す */
+	if (u->nsv && u->sv_sid == sid && u->sv_slide == slide) {
 		uint64_t end0 = va + size;
 		int match = 1, any_need = 0;
 		uint32_t sim_nn = 0;
@@ -4824,18 +5187,23 @@ int32_t uproc_shadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va
 							break;
 						}
 					} else {
-						if (sv_hit(u, glo, ghi)) {
+						if (sv_hit_locked(u, glo, ghi)) {
 							match = 0;
 							break;
 						}
 					}
 				}
 			}
+			if (match && any_need) {
+				for (size_t i = sv_first(u, va); i < u->nsv && u->sv[i].lo < end0; i++)
+					u->sv[i].confirmed = 1;
+			}
 		}
 		ReleaseSRWLockShared(&u->sv_lock);
 		if (match && any_need) {
 			/* sim で未充填の粒を holes に印付けて返す */
 			if (sim) {
+				uint32_t sim_before = sim_nn;
 				for (uint32_t i = 0; i < d->nmaps; i++) {
 					uint64_t mlo = d->maps[i].addr + slide, mhi = mlo + d->maps[i].size;
 					if (mhi <= va || mlo >= end0 || (d->maps[i].flags & YDK_SHADOW_MAP_DC))
@@ -4844,13 +5212,12 @@ int32_t uproc_shadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va
 					uint32_t g0 = d->maps[i].gbase + (uint32_t)((clo - mlo) >> YDK_SHADOW_GRAN_SHIFT);
 					uint32_t ng = (uint32_t)((chi - clo) >> YDK_SHADOW_GRAN_SHIFT);
 					for (uint32_t k = 0; k < ng; k++)
-						if (!HOLE(holes, g0 + k) && !shadow_filled(sid, g0 + k)) {
+						if (!HOLE(holes, g0 + k) && !shadow_filled(sid, g0 + k))
 							set_hole(holes, g0 + k, &sim_nn);
-							InterlockedIncrement64(&perf_sim_holes);
-						}
 				}
+				if (sim_nn > sim_before)
+					InterlockedAdd64(&perf_sim_holes, (LONG64)(sim_nn - sim_before));
 			}
-			u->warm_unconfirmed = 0;
 			InterlockedIncrement64(&perf_warm_hit);
 			if (ydk_perf) {
 				InterlockedIncrement64(&perf_sv_sync_n);
@@ -4859,7 +5226,6 @@ int32_t uproc_shadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va
 			return (int32_t)sim_nn;
 		}
 	}
-	u->warm_unconfirmed = 0;
 	/* 影を置く所は placeholder をまとめ直すので、ちょうど 4KB の placeholder だという控えを忘れる */
 	if (u->ph)
 		ps_range(u->ph, va, va + size, 1);
@@ -4905,12 +5271,14 @@ int32_t uproc_shadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va
 			 * YDK_DSCFILL=sim: まだ埋まっていない粒は穴にしてから置く (ビューは埋まった並びにだけ)。ホストが足した穴は
 			 * arch 層の穴の数 (nholes) に入らないので、影をやめる上限に当たらない。arch 層はその粒の PTE のページを 4KB で写す
 			 */
-			if (sim && !(d->maps[i].flags & YDK_SHADOW_MAP_DC))
+			if (sim && !(d->maps[i].flags & YDK_SHADOW_MAP_DC)) {
+				uint32_t nn_before = nn;
 				for (uint32_t k = 0; k < ng; k++)
-					if (!HOLE(holes, g0 + k) && !shadow_filled(sid, g0 + k)) {
+					if (!HOLE(holes, g0 + k) && !shadow_filled(sid, g0 + k))
 						set_hole(holes, g0 + k, &nn);
-						InterlockedIncrement64(&perf_sim_holes);
-					}
+				if (nn > nn_before)
+					InterlockedAdd64(&perf_sim_holes, (LONG64)(nn - nn_before));
+			}
 			for (uint32_t k = 0; k < ng;) {
 				if (HOLE(holes, g0 + k)) {
 					k++;
@@ -4934,6 +5302,143 @@ int32_t uproc_shadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va
 		InterlockedAdd64(&perf_sv_sync_tsc, (LONG64)(__rdtsc() - t0));
 	}
 	return (int32_t)nn;
+}
+
+int32_t uproc_shadow_sync_units(const struct ydk_sh_units_req *req)
+{
+	if (!req || req->nranges == 0)
+		return 0;
+	int32_t upid = req->upid, sid = req->sid;
+	uint64_t slide = req->slide;
+	uint32_t nr = req->nranges;
+	const uint64_t *ranges = req->ranges;
+	uint8_t *holes = req->holes;
+	int32_t *res = req->res;
+	struct uproc *u = get(upid);
+	const struct ydk_shadow_desc *d = shadow_desc(sid);
+	HANDLE sec = shadow_section(sid);
+	if (!u || !d || !sec || sv_init() < 0) {
+		for (uint32_t j = 0; j < nr; j++)
+			res[j] = -1;
+		return -1;
+	}
+	uint64_t t0 = ydk_perf ? __rdtsc() : 0;
+	int sim = sim_on();
+	uint8_t hit_buf[512];
+	uint8_t *hit = nr <= sizeof(hit_buf) ? hit_buf : calloc(nr, 1);
+	if (!hit) {
+		for (uint32_t j = 0; j < nr; j++)
+			res[j] = uproc_shadow_sync(upid, sid, slide, ranges[2 * j], ranges[2 * j + 1], holes);
+		return 0;
+	}
+	if (nr <= sizeof(hit_buf))
+		memset(hit, 0, nr);
+
+	uint32_t nhits = 0;
+	if (u->nsv && u->sv_sid == sid && u->sv_slide == slide) {
+		AcquireSRWLockShared(&u->sv_lock);
+		if (u->sv_sid == sid && u->sv_slide == slide) {
+			uint32_t mi = 0;
+			size_t sv_cur = 0;
+			for (uint32_t j = 0; j < nr; j++) {
+				uint64_t va = ranges[2 * j], sz = ranges[2 * j + 1], end0 = va + sz;
+				int match = 1, any_need = 0;
+				while (mi < d->nmaps && d->maps[mi].addr + slide + d->maps[mi].size <= va)
+					mi++;
+				for (uint32_t i = mi; i < d->nmaps && match; i++) {
+					uint64_t mlo = d->maps[i].addr + slide, mhi = mlo + d->maps[i].size;
+					if (mlo >= end0)
+						break;
+					if (mhi <= va)
+						continue;
+					int is_dc = (d->maps[i].flags & YDK_SHADOW_MAP_DC) != 0;
+					uint64_t clo = va > mlo ? va : mlo, chi = end0 < mhi ? end0 : mhi;
+					uint32_t g0 = d->maps[i].gbase + (uint32_t)((clo - mlo) >> YDK_SHADOW_GRAN_SHIFT);
+					uint32_t ng = (uint32_t)((chi - clo) >> YDK_SHADOW_GRAN_SHIFT);
+					while (sv_cur < u->nsv && u->sv[sv_cur].hi <= clo)
+						sv_cur++;
+					size_t si = sv_cur;
+					for (uint32_t k = 0; k < ng; k++) {
+						uint64_t glo = clo + ((uint64_t)k << YDK_SHADOW_GRAN_SHIFT);
+						uint64_t ghi = glo + (1ull << YDK_SHADOW_GRAN_SHIFT);
+						while (si < u->nsv && u->sv[si].hi <= glo)
+							si++;
+						int want = !HOLE(holes, g0 + k) && (!sim || is_dc || shadow_filled(sid, g0 + k));
+						if (want) {
+							any_need = 1;
+							/* glo..ghi (64KB) が既存 sv で覆われているか (通常 1 エントリで完結) */
+							if (si >= u->nsv || u->sv[si].lo > glo || u->sv[si].hi < ghi) {
+								if (!sv_covers(u, glo, ghi)) {
+									match = 0;
+									break;
+								}
+							}
+						} else {
+							if (si < u->nsv && u->sv[si].lo < ghi) {
+								match = 0;
+								break;
+							}
+						}
+					}
+				}
+				if (match && any_need) {
+					size_t s0 = sv_cur;
+					while (s0 < u->nsv && u->sv[s0].hi <= va)
+						s0++;
+					for (size_t s1 = s0; s1 < u->nsv && u->sv[s1].lo < end0; s1++)
+						u->sv[s1].confirmed = 1;
+					hit[j] = 1;
+					nhits++;
+				}
+			}
+		}
+		ReleaseSRWLockShared(&u->sv_lock);
+	}
+
+	if (nhits) {
+		uint32_t mi = 0;
+		uint64_t sim_holes_add = 0;
+		for (uint32_t j = 0; j < nr; j++) {
+			if (!hit[j])
+				continue;
+			uint64_t va = ranges[2 * j], sz = ranges[2 * j + 1], end0 = va + sz;
+			uint32_t sim_nn = 0;
+			if (sim) {
+				while (mi < d->nmaps && d->maps[mi].addr + slide + d->maps[mi].size <= va)
+					mi++;
+				for (uint32_t i = mi; i < d->nmaps; i++) {
+					uint64_t mlo = d->maps[i].addr + slide, mhi = mlo + d->maps[i].size;
+					if (mlo >= end0)
+						break;
+					if (mhi <= va || (d->maps[i].flags & YDK_SHADOW_MAP_DC))
+						continue;
+					uint64_t clo = va > mlo ? va : mlo, chi = end0 < mhi ? end0 : mhi;
+					uint32_t g0 = d->maps[i].gbase + (uint32_t)((clo - mlo) >> YDK_SHADOW_GRAN_SHIFT);
+					uint32_t ng = (uint32_t)((chi - clo) >> YDK_SHADOW_GRAN_SHIFT);
+					for (uint32_t k = 0; k < ng; k++)
+						if (!HOLE(holes, g0 + k) && !shadow_filled(sid, g0 + k))
+							set_hole(holes, g0 + k, &sim_nn);
+				}
+				sim_holes_add += sim_nn;
+			}
+			res[j] = (int32_t)sim_nn;
+		}
+		if (sim_holes_add)
+			InterlockedAdd64(&perf_sim_holes, (LONG64)sim_holes_add);
+		InterlockedAdd64(&perf_warm_hit, (LONG64)nhits);
+		if (ydk_perf) {
+			InterlockedAdd64(&perf_sv_sync_n, (LONG64)nhits);
+			InterlockedAdd64(&perf_sv_sync_tsc, (LONG64)(__rdtsc() - t0));
+		}
+	}
+
+	for (uint32_t j = 0; j < nr; j++) {
+		if (!hit[j])
+			res[j] = uproc_shadow_sync(upid, sid, slide, ranges[2 * j], ranges[2 * j + 1], holes);
+	}
+	if (hit != hit_buf)
+		free(hit);
+	return 0;
 }
 
 /*
@@ -5206,7 +5711,7 @@ int32_t uproc_win_anon(uint32_t op, int32_t upid, uint64_t va, uint64_t size, ui
 		if ((va & 0xffffull) || (size & 0xffffull) || size == 0 || va < 0x100000000ull || va + size > 0x7ff800000000ull)
 			return -2;
 		uint64_t end = va + size;
-		if ((u->busy_ok && busy_hit(u, va, end)) || sv_hit(u, va, end))
+		if ((u->busy_ok && busy_hit(u, va, end)) || sv_evict_unconfirmed(u, va, end))
 			return -2;
 		if (wa_range_has_pageset(u->ph64, va, end, 0x10000) || wa_range_has_pageset(u->mapped, va, end, 0x1000) ||
 		    wa_range_has_pageset(u->ph, va, end, 0x1000))
@@ -5721,10 +6226,20 @@ static int32_t run_new_thread(struct uproc *u, int32_t *utid, const struct ydk_u
 	int32_t t = 0;
 	if (thread_pool_n())
 		pool_harvest(u); /* ydkproc が作り終えた作り置きを使い回し待ちに */
-	for (int i = 1; reuse_ok() && i < YDK_USLOTS; i++) {
-		if (u->idle[i] && u->th[i]) {
-			t = i;
-			break;
+	if (reuse_ok()) {
+		int hi = (int)u->slot_hi;
+		if (hi >= YDK_USLOTS)
+			hi = YDK_USLOTS - 1;
+		for (int i = 1; i <= hi; i++) {
+			if (u->idle[i] && u->th[i]) {
+				/* 空回り中 (child_spinning) のスレッドを優先: SetEvent と OS 起こしを省ける */
+				if (u->sh->slot[i].child_spinning) {
+					t = i;
+					break;
+				}
+				if (!t)
+					t = i;
+			}
 		}
 	}
 	if (t) {

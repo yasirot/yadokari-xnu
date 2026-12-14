@@ -228,6 +228,9 @@ ydk_code_ingest(struct vnode *vp)
 	if (size < 4096) {
 		return 0;               /* ホストの --patchdir も 4KB 未満は調べない */
 	}
+	/* 実行ファイル・dylib を 8MB 連続物理帯に登録 (band_ydk.c。初回 page-in 前) */
+	extern void ydk_execband_vnode(struct vnode *vp, int64_t size);
+	ydk_execband_vnode(vp, (int64_t)size);
 	uint8_t *buf = kalloc_data(YDK_INGEST_CHUNK, Z_WAITOK);
 	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
 	if (buf == NULL || path == NULL) {

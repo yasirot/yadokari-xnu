@@ -742,7 +742,7 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 			   /* ファイルの私的な写しへの書きの先置き (user_ydk.c。利用者「フォルトを減らしまくって」12-06)。
 			    * ファイルのコードの実行の先置き (ydk_faround_exec=16) は 12-12 に外した: 置いたページの約 27% しか使われず、ubench の spawn、
 			    * clang --version (約 3 割遅い)、Safari の主スレッドの trap (温かい回 65〜83 ms、初回 181 ms 多い) のどれでも損 (internal/todo/review-claude-2026-12-12.md) */
-			   L" ydk_facow=1"
+			   L" ydk_facow=1 ydk_forkcow=1"
 			   /* 名前ごとに前に踏んだ共有キャッシュの単位をまとめて置く (shadow_ydk.c。12-06) */
 			   L" ydk_shadow_byname=1"
 			   /* 初めて動くファイルの依存を裏で先に取り込む (ingest_ydk.c。todo の firstrun、12-06) */
@@ -912,6 +912,8 @@ static const wchar_t *fast_env[][2] = {
 	/* idle の群れの起こしと空回り見張りの上限 (起動の引数 ydk_pollclaim=1 と組。12-13〜14、todo の simcpu) */
 	{L"YDK_IDLE_CLAIM", L"1"},
 	{L"YDK_IDLE_SPINNERS", L"2"},
+	/* img_scan の busy_lo..hi を使い、初回 64KB 確保と uproc_busy の VirtualQueryEx を省く (12-14。衝突時は -2 で従来の道にフォールバック) */
+	{L"YDK_VAD_TRACK", L"1"},
 };
 
 static int env_name_cmp(const void *a, const void *b)

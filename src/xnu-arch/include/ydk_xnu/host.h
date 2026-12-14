@@ -18,7 +18,7 @@
 
 #define YDK_SYSV __attribute__((sysv_abi))
 
-#define YDK_HOST_OPS_VERSION 39
+#define YDK_HOST_OPS_VERSION 41
 
 /* CPU の数の上限 (XNU の x86 の MAX_CPUS と同じ) */
 #define YDK_MAX_CPUS 64
@@ -96,6 +96,8 @@ struct ydk_shadow_desc; /* 版 24 (下) */
 
 struct ydk_share_req; /* 版 30 (下で定義) */
 struct ydk_disk_req; /* 版 37 (下で定義) */
+struct ydk_umap_ent; /* 版 41 (下で定義) */
+struct ydk_sh_units_req; /* 版 41 (下で定義) */
 struct ydk_host_ops {
 	uint32_t size;          /* sizeof(struct ydk_host_ops) */
 	uint32_t version;       /* YDK_HOST_OPS_VERSION */
@@ -407,6 +409,42 @@ struct ydk_host_ops {
 	 * cpu_wake (IPI) と時間切れでだけ戻る。勧めていない CPU がトラップの受け取りを取り合わないように
 	 */
 	void (YDK_SYSV *idle_park)(uint64_t ns);
+	/*
+	 * 版 40 (YDK_TRAP=hybrid の VEH 専用作り置きプール。12-14): flags に YDK_UCREATE_VEH (1) を渡すと
+	 * デバッガーなし (VEH 専用) の作り置きプール (UP_SPARE_VEH) から ydkproc を返す
+	 */
+#define YDK_UCREATE_VEH 1u
+	int32_t (YDK_SYSV *uproc_create_ex)(uint32_t flags);
+	/*
+	 * 版 41 (12-14):
+	 * - umap_batch: 複数の umap を 1 回の host_call でまとめて行う。flags に YDK_UMAP_F_PREFETCH を立てると
+	 *   置いた範囲を PrefetchVirtualMemory で一括先読みして Windows soft PF を省く
+	 * - ushadow_sync_units: prof_place / hot_place の複数 2MB 単位を 1 回の host_call で一括確認・配置する
+	 */
+#define YDK_UMAP_F_PREFETCH 1u
+	int32_t (YDK_SYSV *umap_batch)(int32_t upid, const struct ydk_umap_ent *ents, uint32_t n, uint32_t flags);
+	int32_t (YDK_SYSV *ushadow_sync_units)(const struct ydk_sh_units_req *req);
+};
+
+/* 版 41: umap_batch の 1 項目 */
+struct ydk_umap_ent {
+	uint64_t va;
+	uint64_t pa;
+	uint64_t size;
+	uint32_t prot;
+	uint32_t pad;
+};
+
+/* 版 41: ushadow_sync_units の要求 */
+struct ydk_sh_units_req {
+	int32_t upid;
+	int32_t sid;
+	uint64_t slide;
+	const uint64_t *ranges; /* (ulo, len) ペア × nranges */
+	uint32_t nranges;
+	uint32_t pad;
+	uint8_t *holes;
+	int32_t *res;
 };
 
 /* 版 38: win_anon の操作 */

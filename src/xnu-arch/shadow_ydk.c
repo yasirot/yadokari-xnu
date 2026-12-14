@@ -59,6 +59,7 @@ extern void ydk_pmap_sync_lock(pmap_t pmap);
 extern void ydk_pmap_sync_unlock(pmap_t pmap);
 /* user_ydk.c */
 extern uint64_t ydk_user_sync_range(pmap_t pmap, int32_t upid, uint64_t start, uint64_t end);
+extern uint64_t ydk_user_sync_range_fresh(pmap_t pmap, int32_t upid, uint64_t start, uint64_t end);
 extern int32_t ydk_upid_of(pmap_t pmap);
 
 #define SH_MAX_SIDS 8
@@ -148,7 +149,24 @@ static uint64_t sh_band_upgrade, sh_band_upgrade_fail; /* band: 揃った穴の�
  */
 static pmap_t volatile shkey[SH_MAX_PM];
 static volatile uint32_t sh_hi;
+#define SH_PM_HASH 2048
+static int16_t sh_hash[SH_PM_HASH];
 static volatile uint64_t sh_glo = UINT64_MAX, sh_ghi; /* どの影の帯も含む範囲 (広がるだけ) */
+
+/* shadow_same のロックフリーキャッシュ (読み取り専用共有キャッシュ物理ページの 4KB 比較 2.17 µs/回を省く。12-14) */
+#define SH_SAME_CACHE 32768
+static struct {
+	uint64_t tag;
+	uint64_t pa;
+	uint64_t fp;
+} sh_same_cache[SH_SAME_CACHE];
+
+static inline uint64_t
+sh_page_fp(uint64_t kva)
+{
+	const uint64_t *w = (const uint64_t *)(uintptr_t)kva;
+	return w[0] ^ (w[128] * 0x9e3779b97f4a7c15ull) ^ (w[256] * 0xbf58476d1ce4e5b9ull) ^ (w[511] * 0x94d049bb133111ebull);
+}
 
 /*
  * 試すため: 起動の引数 ydk_shadow_inject=N で、比べて同じだったものを N 回に 1 回「違う」とみなす (穴を開ける道、
@@ -282,13 +300,47 @@ ydk_shadow_of(pmap_t pmap)
 	if (sh_active == 0) {
 		return NULL;
 	}
+	uint32_t h = (uint32_t)((((uintptr_t)pmap >> 6) * 0x9e3779b97f4a7c15ull) >> 53) & (SH_PM_HASH - 1);
+	int16_t c = __atomic_load_n(&sh_hash[h], __ATOMIC_RELAXED);
+	if (c > 0 && shkey[c - 1] == pmap) {
+		return &shpm[c - 1];
+	}
 	uint32_t hi = __atomic_load_n(&sh_hi, __ATOMIC_ACQUIRE);
 	for (uint32_t i = 0; i < hi; i++) {
 		if (shkey[i] == pmap) {
+			__atomic_store_n(&sh_hash[h], (int16_t)(i + 1), __ATOMIC_RELAXED);
 			return &shpm[i];
 		}
 	}
 	return NULL;
+}
+
+static int
+sh_same_fast(int32_t sid, uint64_t unslid_va, uint64_t pa)
+{
+	if (inject_hit()) {
+		return 0;
+	}
+	uint64_t kva = YDK_PHYSMAP_BASE + pa;
+	uint64_t pg = unslid_va >> 12;
+	uint64_t tag = ((uint64_t)(uint32_t)sid << 40) | (pg & 0xffffffffffull);
+	uint32_t idx = (uint32_t)((pg * 0x9e3779b97f4a7c15ull) >> 49) & (SH_SAME_CACHE - 1);
+	uint64_t fp = sh_page_fp(kva);
+	if (fp != 0 && __atomic_load_n(&sh_same_cache[idx].tag, __ATOMIC_ACQUIRE) == tag) {
+		uint64_t cpa = __atomic_load_n(&sh_same_cache[idx].pa, __ATOMIC_RELAXED);
+		uint64_t cfp = __atomic_load_n(&sh_same_cache[idx].fp, __ATOMIC_RELAXED);
+		if (cpa == pa && cfp == fp && __atomic_load_n(&sh_same_cache[idx].tag, __ATOMIC_ACQUIRE) == tag) {
+			return 1;
+		}
+	}
+	int r = ydk_host->shadow_same(sid, unslid_va, kva);
+	if (r == 1 && fp != 0) {
+		__atomic_store_n(&sh_same_cache[idx].tag, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&sh_same_cache[idx].pa, pa, __ATOMIC_RELAXED);
+		__atomic_store_n(&sh_same_cache[idx].fp, fp, __ATOMIC_RELAXED);
+		__atomic_store_n(&sh_same_cache[idx].tag, tag, __ATOMIC_RELEASE);
+	}
+	return r;
 }
 
 static uint32_t
@@ -427,8 +479,35 @@ cut_ex(struct ydk_shadow_pm *s, uint64_t lo, uint64_t hi, int remove)
 static void
 resync_unit(struct ydk_shadow_pm *s, uint64_t ulo, uint64_t uhi)
 {
+	/* 2MB 単位の中に有効な PDE が 1 つも無ければ写す PTE が 0 なので即返す (12-14) */
+	int any_pde = 0;
+	for (uint64_t va = ulo; va < uhi;) {
+		pml4_entry_t *l4 = pmap64_pml4(s->pmap, va);
+		if (l4 == NULL || !(*l4 & INTEL_PTE_VALID)) {
+			uint64_t e4 = (va + NBPML4) & ~(NBPML4 - 1);
+			va = (e4 > uhi || e4 == 0) ? uhi : e4;
+			continue;
+		}
+		pdpt_entry_t *l3 = pmap64_pdpt(s->pmap, va);
+		if (l3 == NULL || !(*l3 & INTEL_PTE_VALID)) {
+			uint64_t e3 = (va + NBPDPT) & ~(NBPDPT - 1);
+			va = (e3 > uhi || e3 == 0) ? uhi : e3;
+			continue;
+		}
+		pd_entry_t *l2 = pmap_pde(s->pmap, va);
+		if (l2 != NULL && (*l2 & INTEL_PTE_VALID)) {
+			any_pde = 1;
+			break;
+		}
+		uint64_t e2 = (va + NBPD) & ~(NBPD - 1);
+		va = (e2 > uhi || e2 == 0) ? uhi : e2;
+	}
+	if (!any_pde) {
+		return;
+	}
 	uint64_t t0 = mach_absolute_time();
-	ydk_user_sync_range(s->pmap, s->upid, ulo, uhi);
+	/* ホストが穴を足した単位に既存の valid PTE だけを写す (fresh=1: 空の 2MB に対する不要な uunmap を省く。12-14) */
+	ydk_user_sync_range_fresh(s->pmap, s->upid, ulo, uhi);
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	sh_stats[ST_RESYNC]++;
@@ -504,8 +583,7 @@ ydk_shadow_take(struct ydk_shadow_pm *s, uint64_t va, uint64_t pte, uint64_t *ne
 		return 1;
 	}
 	uint64_t pa = pte_to_pa(pte);
-	if ((pte_prot_bits(pte) & ~prot) == 0 &&
-	    ydk_host->shadow_same(sids[s->sidx].sid, va - s->slide, YDK_PHYSMAP_BASE + pa) == 1 && !inject_hit()) {
+	if ((pte_prot_bits(pte) & ~prot) == 0 && sh_same_fast(sids[s->sidx].sid, va - s->slide, pa) == 1) {
 		sh_stats[ST_SAME]++;
 		return 1;
 	}
@@ -524,16 +602,23 @@ ydk_shadow_take(struct ydk_shadow_pm *s, uint64_t va, uint64_t pte, uint64_t *ne
  * xpcproxy (542 個) のように同じ名前を何度も立ち上げるものが多い。表は 1,024 個 (あふれたら覚えない)。前の起動の表を読む形で、フォルトで置いた単位が 19 万 5 千 → 14 万 1 千回
  */
 extern void proc_selfname(char *buf, int size);
-#define SH_PROF 1024 /* 12-06: 256 では足りなかった (起動からシステム終了までに名前は 460 ほど) */
+#define SH_PROF 4096 /* 12-14: 1024 が満杯になり新規プロセス (ubench 等) が覚えられなくなっていたため 4096 に拡張 + あふれ置換 */
 struct sh_prof {
 	uint64_t key; /* 名前のハッシュと共有キャッシュの UUID (0 は空き) */
 	uint8_t bits[(SH_MAX_UNITS + 7) / 8];
 };
 /*
  * 表はシステム終了の時にホストへ残し (host ops 版 35 の blob_put、rtpatch の blob-shprof.bin)、次の起動で初めて引く時に読む。
- * 単位の大きさと数が違えば読まない
+ * 単位の大きさと数が違えば読まない。旧版 YDKSHPF1 (1024 枠) も起動時に新表 (4096 枠) へ引き継ぐ
  */
-#define SH_PROF_MAGIC "YDKSHPF1"
+#define SH_PROF_MAGIC_V1 "YDKSHPF1"
+#define SH_PROF_MAGIC "YDKSHPF2"
+#define SH_PROF_V1 1024
+struct sh_prof_file_v1 {
+	char magic[8];
+	uint32_t ushift, maxunits;
+	struct sh_prof p[SH_PROF_V1];
+};
 static struct sh_prof_file {
 	char magic[8];
 	uint32_t ushift, maxunits;
@@ -561,6 +646,25 @@ prof_load(void)
 				used += sh_proff.p[i].key != 0;
 			}
 			kprintf("ydk: shadow: ydk_shadow_byname: read %u names from the previous boot\n", used);
+		} else if (n == (int64_t)sizeof(struct sh_prof_file_v1) && memcmp(tmp.magic, SH_PROF_MAGIC_V1, 8) == 0 &&
+		    tmp.ushift == SH_UNIT_SHIFT && tmp.maxunits == SH_MAX_UNITS) {
+			const struct sh_prof_file_v1 *v1 = (const struct sh_prof_file_v1 *)&tmp;
+			uint32_t migrated = 0;
+			for (int i = 0; i < SH_PROF_V1; i++) {
+				uint64_t h = v1->p[i].key;
+				if (h == 0) {
+					continue;
+				}
+				for (uint32_t k = 0; k < SH_PROF; k++) {
+					struct sh_prof *dst = &sh_proff.p[(uint32_t)((h >> 9) + k) & (SH_PROF - 1)];
+					if (dst->key == 0 || dst->key == h) {
+						memcpy(dst, &v1->p[i], sizeof(*dst));
+						migrated++;
+						break;
+					}
+				}
+			}
+			kprintf("ydk: shadow: ydk_shadow_byname: migrated %u names from v1 table (1024 -> %d)\n", migrated, SH_PROF);
 		}
 	}
 	__atomic_store_n(&sh_prof_loaded, 2, __ATOMIC_RELEASE);
@@ -656,7 +760,54 @@ prof_for(int sidx, int create)
 			}
 		}
 	}
+	/* 満杯でも諦めず、自分のハッシュ位置の古い枠を置き換える */
+	if (create) {
+		struct sh_prof *vic = &sh_proff.p[(uint32_t)(h >> 9) & (SH_PROF - 1)];
+		memset(vic->bits, 0, sizeof(vic->bits));
+		__atomic_store_n(&vic->key, h, __ATOMIC_RELEASE);
+		return vic;
+	}
 	return NULL;
+}
+
+/* 複数の 2MB 単位を 1 回の ushadow_sync_units で一括確認・配置する (版 41。同期の錠の中で) */
+#define SH_BATCH_MAX 128
+static void
+batch_sync_units(struct ydk_shadow_pm *s, struct sh_sid *e, const uint64_t *ranges, uint32_t nr, int count_prof)
+{
+	if (nr == 0) {
+		return;
+	}
+	int32_t res[SH_BATCH_MAX];
+	if (ydk_host->version >= 41 && ydk_host->ushadow_sync_units != NULL) {
+		struct ydk_sh_units_req req = {
+			.upid = s->upid,
+			.sid = e->sid,
+			.slide = s->slide,
+			.ranges = ranges,
+			.nranges = nr,
+			.pad = 0,
+			.holes = s->holes,
+			.res = res,
+		};
+		(void)ydk_host->ushadow_sync_units(&req);
+	} else {
+		for (uint32_t j = 0; j < nr; j++) {
+			res[j] = ydk_host->ushadow_sync(s->upid, e->sid, s->slide, ranges[2 * j], ranges[2 * j + 1], s->holes);
+		}
+	}
+	for (uint32_t j = 0; j < nr; j++) {
+		uint64_t ulo = ranges[2 * j], uhi = ulo + ranges[2 * j + 1];
+		if (res[j] < 0) {
+			cut(s, ulo, uhi);
+		} else if (res[j] > 0) {
+			resync_unit(s, ulo, uhi);
+		}
+		sh_stats[ST_UNIT_HOT]++;
+		if (count_prof) {
+			sh_prof_placed++;
+		}
+	}
 }
 
 /* 表の単位をまとめて置く (同期の錠の中で。hot_place と同じ置き方) */
@@ -669,6 +820,8 @@ prof_place(struct ydk_shadow_pm *s)
 	}
 	struct sh_sid *e = &sids[s->sidx];
 	const struct ydk_shadow_desc *d = &e->d;
+	uint64_t ranges[2 * SH_BATCH_MAX];
+	uint32_t nr = 0;
 	for (uint32_t i = 0; i < d->nmaps; i++) {
 		uint64_t a = d->maps[i].addr + s->slide, sz = d->maps[i].size, e2 = a + sz;
 		uint32_t nu = (uint32_t)((sz + SH_UNIT - 1) >> SH_UNIT_SHIFT);
@@ -686,18 +839,16 @@ prof_place(struct ydk_shadow_pm *s)
 				continue;
 			}
 			unit_mark(s, un);
-			int32_t r = ydk_host->ushadow_sync(s->upid, e->sid, s->slide, ulo, uhi - ulo, s->holes);
-			if (r != 0) {
-				if (r < 0) {
-					cut(s, ulo, uhi);
-				} else {
-					resync_unit(s, ulo, uhi);
-				}
+			ranges[2 * nr] = ulo;
+			ranges[2 * nr + 1] = uhi - ulo;
+			nr++;
+			if (nr == SH_BATCH_MAX) {
+				batch_sync_units(s, e, ranges, nr, 1);
+				nr = 0;
 			}
-			sh_stats[ST_UNIT_HOT]++; /* 先に置いた数に入れる (ホストの数えの欄は増やさない) */
-			sh_prof_placed++;
 		}
 	}
+	batch_sync_units(s, e, ranges, nr, 1);
 }
 
 static void
@@ -831,6 +982,8 @@ hot_place(struct ydk_shadow_pm *s)
 	}
 	const struct ydk_shadow_desc *d = &e->d;
 	uint64_t need = (uint64_t)np * sh_hot_pct;
+	uint64_t ranges[2 * SH_BATCH_MAX];
+	uint32_t nr = 0;
 	for (uint32_t i = 0; i < d->nmaps; i++) {
 		uint64_t a = d->maps[i].addr + s->slide, sz = d->maps[i].size, e2 = a + sz;
 		uint32_t nu = (uint32_t)((sz + SH_UNIT - 1) >> SH_UNIT_SHIFT);
@@ -849,18 +1002,16 @@ hot_place(struct ydk_shadow_pm *s)
 				continue;
 			}
 			unit_mark(s, un);
-			int32_t r = ydk_host->ushadow_sync(s->upid, e->sid, s->slide, ulo, uhi - ulo, s->holes);
-			if (r != 0) {
-				/* 穴が足された (か失敗した): その単位の PTE のあるページを写す。失敗なら単位を穴にする */
-				if (r < 0) {
-					cut(s, ulo, uhi);
-				} else {
-					resync_unit(s, ulo, uhi);
-				}
+			ranges[2 * nr] = ulo;
+			ranges[2 * nr + 1] = uhi - ulo;
+			nr++;
+			if (nr == SH_BATCH_MAX) {
+				batch_sync_units(s, e, ranges, nr, 0);
+				nr = 0;
 			}
-			sh_stats[ST_UNIT_HOT]++;
 		}
 	}
+	batch_sync_units(s, e, ranges, nr, 0);
 }
 
 /* sids[] の番号 (UUID とスライドで引く。まだなら -1) */
@@ -1065,10 +1216,22 @@ place(pmap_t pmap, int32_t upid, int sidx, uint64_t slide, const struct sh_bad *
 			}
 		}
 	}
-	/* 既にあるページ (update_task の copyin が入れたキャッシュの頭など) */
+	/* 既にあるページ (update_task の copyin が入れたキャッシュの頭など。空の PML4/PDPT を飛ばして 2,250 回の pmap_pde を省く) */
 	for (uint32_t i = 0; i < d->nmaps; i++) {
 		uint64_t a = d->maps[i].addr + slide, e = a + d->maps[i].size;
 		for (uint64_t va = a; va < e;) {
+			pml4_entry_t *l4 = pmap64_pml4(pmap, va);
+			if (l4 == NULL || !(*l4 & INTEL_PTE_VALID)) {
+				uint64_t e4 = (va + NBPML4) & ~(NBPML4 - 1);
+				va = (e4 > e || e4 == 0) ? e : e4;
+				continue;
+			}
+			pdpt_entry_t *l3 = pmap64_pdpt(pmap, va);
+			if (l3 == NULL || !(*l3 & INTEL_PTE_VALID)) {
+				uint64_t e3 = (va + NBPDPT) & ~(NBPDPT - 1);
+				va = (e3 > e || e3 == 0) ? e : e3;
+				continue;
+			}
 			uint64_t nx = (va + NBPD) & ~(uint64_t)(NBPD - 1);
 			pd_entry_t *pde = pmap_pde(pmap, va);
 			if (pde == NULL || !(*pde & INTEL_PTE_VALID)) {
@@ -1081,9 +1244,14 @@ place(pmap_t pmap, int32_t upid, int sidx, uint64_t slide, const struct sh_bad *
 				}
 				continue;
 			}
+			pt_entry_t *pt0 = pmap_pte(pmap, va & ~(uint64_t)(NBPD - 1));
+			if (pt0 == NULL) {
+				va = nx;
+				continue;
+			}
 			for (; va < nx && va < e; va += PAGE_SIZE) {
-				pt_entry_t *pte = pmap_pte(pmap, va);
-				if (pte == NULL || !(*pte & INTEL_PTE_VALID)) {
+				pt_entry_t *pte = &pt0[(va >> PAGE_SHIFT) & 0x1ffu];
+				if (!(*pte & INTEL_PTE_VALID)) {
 					continue;
 				}
 				uint32_t g = d->maps[i].gbase + (uint32_t)((va - a) >> YDK_SHADOW_GRAN_SHIFT);
@@ -1091,8 +1259,7 @@ place(pmap_t pmap, int32_t upid, int sidx, uint64_t slide, const struct sh_bad *
 					continue;
 				}
 				if ((pte_prot_bits(*pte) & ~d->maps[i].prot) == 0 &&
-				    ydk_host->shadow_same(sids[sidx].sid, va - slide, YDK_PHYSMAP_BASE + pte_to_pa(*pte)) == 1 &&
-				    !inject_hit()) {
+				    sh_same_fast(sids[sidx].sid, va - slide, pte_to_pa(*pte)) == 1) {
 					/* 影に任せる: 置いた 4KB のビューを外す (影はまだ無いので、ここを VirtualQueryEx で問うてよい) */
 					if (ydk_host->uunmap(upid, va, PAGE_SIZE) != 0) {
 						(void)set_hole(s, g);
@@ -1129,12 +1296,87 @@ place(pmap_t pmap, int32_t upid, int sidx, uint64_t slide, const struct sh_bad *
 		/* ホストが穴にした粒 (Windows が使っている所など) にある PTE のページを写し直す */
 		for (uint32_t i = 0; i < d->nmaps; i++) {
 			uint64_t a = d->maps[i].addr + slide;
-			ydk_user_sync_range(pmap, upid, a, a + d->maps[i].size);
+			ydk_user_sync_range_fresh(pmap, upid, a, a + d->maps[i].size);
 		}
 	} else {
+		if (sh_byname < 0) {
+			uint32_t bn = 0;
+			(void)PE_parse_boot_argn("ydk_shadow_byname", &bn, sizeof(bn));
+			sh_byname = bn != 0;
+		}
+		if (sh_byname > 0 && !s->prof_done && current_map() != VM_MAP_NULL && vm_map_pmap(current_map()) == pmap) {
+			s->prof_done = 1;
+			prof_place(s);
+		}
 		hot_place(s);
 	}
 	sh_stats[ST_PLACED]++;
+	ydk_pmap_sync_unlock(pmap);
+}
+
+/* replay_ydk.c から: va が既に配置済みの影ビューで need_prot を満たして覆われているか (無駄な vm_fault を省く。12-14) */
+bool ydk_shadow_covers(pmap_t pmap, uint64_t va, uint32_t need_prot);
+bool
+ydk_shadow_covers(pmap_t pmap, uint64_t va, uint32_t need_prot)
+{
+	if (sh_active == 0 || va < sh_glo || va >= sh_ghi) {
+		return false;
+	}
+	ydk_pmap_sync_lock(pmap);
+	struct ydk_shadow_pm *s = ydk_shadow_of(pmap);
+	bool ok = false;
+	if (s != NULL && !s->dead && va >= s->lo && va < s->hi) {
+		const struct ydk_shadow_desc *d = &sids[s->sidx].d;
+		for (uint32_t i = 0; i < d->nmaps; i++) {
+			uint64_t a = d->maps[i].addr + s->slide, e = a + d->maps[i].size;
+			if (va < a || va >= e) {
+				continue;
+			}
+			uint32_t g = d->maps[i].gbase + (uint32_t)((va - a) >> YDK_SHADOW_GRAN_SHIFT);
+			uint32_t un = sids[s->sidx].ubase[i] + (uint32_t)((va - a) >> SH_UNIT_SHIFT);
+			if (!hole(s, g) && unit_placed(s, un) && (need_prot & ~d->maps[i].prot) == 0) {
+				ok = true;
+			}
+			break;
+		}
+	}
+	ydk_pmap_sync_unlock(pmap);
+	return ok;
+}
+
+/* replay_ydk.c から: 複数の (va, fl) を 1 回のロック取得で一括判定し 100+ 回のロック往復を省く (12-14) */
+void ydk_shadow_covers_batch(pmap_t pmap, const uint64_t *va_fl, uint32_t n, uint8_t *out);
+void
+ydk_shadow_covers_batch(pmap_t pmap, const uint64_t *va_fl, uint32_t n, uint8_t *out)
+{
+	memset(out, 0, n);
+	if (sh_active == 0 || n == 0) {
+		return;
+	}
+	ydk_pmap_sync_lock(pmap);
+	struct ydk_shadow_pm *s = ydk_shadow_of(pmap);
+	if (s != NULL && !s->dead) {
+		const struct ydk_shadow_desc *d = &sids[s->sidx].d;
+		for (uint32_t k = 0; k < n; k++) {
+			uint64_t a = va_fl[k] & ~(uint64_t)PAGE_MASK, fl = va_fl[k] & PAGE_MASK;
+			if ((fl & 1ull) || a < s->lo || a >= s->hi) {
+				continue; /* RP_W (bit 0) が付いた書き込みは影 (RO/RX) では覆えない */
+			}
+			uint32_t need = YDK_PROT_READ | ((fl & 2ull) ? YDK_PROT_EXEC : 0);
+			for (uint32_t i = 0; i < d->nmaps; i++) {
+				uint64_t mlo = d->maps[i].addr + s->slide, mhi = mlo + d->maps[i].size;
+				if (a < mlo || a >= mhi) {
+					continue;
+				}
+				uint32_t g = d->maps[i].gbase + (uint32_t)((a - mlo) >> YDK_SHADOW_GRAN_SHIFT);
+				uint32_t un = sids[s->sidx].ubase[i] + (uint32_t)((a - mlo) >> SH_UNIT_SHIFT);
+				if (!hole(s, g) && unit_placed(s, un) && (need & ~d->maps[i].prot) == 0) {
+					out[k] = 1;
+				}
+				break;
+			}
+		}
+	}
 	ydk_pmap_sync_unlock(pmap);
 }
 
@@ -2214,10 +2456,102 @@ sc_dump(void)
 	}
 }
 
+/*
+ * pmap_protect_options (prot != VM_PROT_NONE) のヒント (12-14):
+ * パッチ 0021 が pmap_protect_options の頭で ydk_pmap_range_cut(..., prot) を呼んだ直後に、
+ * 同じスレッドが pmap_flush_tlbs -> ydk_user_pmap_sync を呼ぶ。uproc_protect 1 発で同期し、
+ * 空領域への不要な uunmap とページ単位の umap hostcall を省く
+ */
+#define PH_SLOTS 32
+static struct {
+	thread_t volatile th;
+	pmap_t pmap;
+	uint64_t lo, hi;
+	uint32_t keep_mask;
+} prot_hints[PH_SLOTS];
+
+void ydk_pmap_protect_clear(void);
+void
+ydk_pmap_protect_clear(void)
+{
+	thread_t th = current_thread();
+	for (int i = 0; i < PH_SLOTS; i++) {
+		if (__atomic_load_n(&prot_hints[i].th, __ATOMIC_ACQUIRE) == th) {
+			prot_hints[i].pmap = NULL;
+			__atomic_store_n(&prot_hints[i].th, (thread_t)NULL, __ATOMIC_RELEASE);
+		}
+	}
+}
+
+static void
+prot_hint_set(pmap_t pmap, uint64_t start, uint64_t end, vm_prot_t prot)
+{
+	thread_t th = current_thread();
+	uint32_t km = ((prot & VM_PROT_READ) ? YDK_PROT_READ : 0) |
+	    ((prot & VM_PROT_WRITE) ? YDK_PROT_WRITE : 0) |
+	    ((prot & VM_PROT_EXECUTE) ? YDK_PROT_EXEC : 0);
+	int free_i = -1;
+	for (int i = 0; i < PH_SLOTS; i++) {
+		thread_t cur = __atomic_load_n(&prot_hints[i].th, __ATOMIC_ACQUIRE);
+		if (cur == th) {
+			prot_hints[i].pmap = pmap;
+			prot_hints[i].lo = start;
+			prot_hints[i].hi = end;
+			prot_hints[i].keep_mask = km;
+			return;
+		}
+		if (cur == NULL && free_i < 0) {
+			free_i = i;
+		}
+	}
+	if (free_i >= 0) {
+		thread_t z = NULL;
+		if (__atomic_compare_exchange_n(&prot_hints[free_i].th, &z, th, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			prot_hints[free_i].pmap = pmap;
+			prot_hints[free_i].lo = start;
+			prot_hints[free_i].hi = end;
+			prot_hints[free_i].keep_mask = km;
+		}
+	}
+}
+
+bool ydk_pmap_protect_consume(pmap_t pmap, uint64_t start, uint64_t end, uint32_t *keep_mask);
+bool
+ydk_pmap_protect_consume(pmap_t pmap, uint64_t start, uint64_t end, uint32_t *keep_mask)
+{
+	thread_t th = current_thread();
+	for (int i = 0; i < PH_SLOTS; i++) {
+		if (__atomic_load_n(&prot_hints[i].th, __ATOMIC_ACQUIRE) == th) {
+			bool hit = (prot_hints[i].pmap == pmap && start >= prot_hints[i].lo && end <= prot_hints[i].hi);
+			if (hit) {
+				*keep_mask = prot_hints[i].keep_mask;
+				if (end >= prot_hints[i].hi) {
+					prot_hints[i].pmap = NULL;
+					__atomic_store_n(&prot_hints[i].th, (thread_t)NULL, __ATOMIC_RELEASE);
+				}
+				return true;
+			}
+			prot_hints[i].pmap = NULL;
+			__atomic_store_n(&prot_hints[i].th, (thread_t)NULL, __ATOMIC_RELEASE);
+			return false;
+		}
+	}
+	return false;
+}
+
 void ydk_pmap_range_cut(pmap_t pmap, uint64_t start, uint64_t end, vm_prot_t prot);
 void
 ydk_pmap_range_cut(pmap_t pmap, uint64_t start, uint64_t end, vm_prot_t prot)
 {
+	if (pmap != kernel_pmap) {
+		if (prot == VM_PROT_NONE) {
+			ydk_pmap_protect_clear();
+		} else if (end - start > PAGE_SIZE) {
+			prot_hint_set(pmap, start, end, prot);
+		} else {
+			ydk_pmap_protect_clear();
+		}
+	}
 	if (sc_on < 0) {
 		uint32_t v = 0;
 		(void)PE_parse_boot_argn("ydk_simcut", &v, sizeof(v));

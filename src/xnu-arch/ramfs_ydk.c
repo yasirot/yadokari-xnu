@@ -1667,4 +1667,7 @@ ydk_vfs_register(void)
 	/* hostFS (hostfs_ydk.c。ydkd-xnu の --share) も同じ時に登録する。付けるのは共有がある時だけ、起動の後 */
 	extern void ydk_hostfs_register(void);
 	ydk_hostfs_register();
+	/* 実行ファイル用連続物理帯 (band_ydk.c。/usr/lib/dyld 等の初回読み込み前に確保) */
+	extern void ydk_execband_init(void);
+	ydk_execband_init();
 }

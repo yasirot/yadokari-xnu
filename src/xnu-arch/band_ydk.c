@@ -77,6 +77,136 @@ static struct {
 static volatile int nbfile;
 
 static uint64_t st_handed, st_taken, st_nopool, st_retired, st_valid, st_give_fail, st_noobj;
+
+/*
+ * 実行ファイル用連続物理帯 (eband。12-14):
+ * /usr/lib/dyld や主要バイナリ (<= 2MB) の page-in を 8MB 連続物理プールからファイル位置順に配る。
+ * ASLR で 4KB 単位にスライドしても内部の 64KB 塊がすべて物理連続になり、file_replay の umap と
+ * dyld 切替後の munmap が 75 回の 4KB ビュー操作から数回の 64KB/大ビュー操作へ縮む (ydk_execband=0 で無効化)
+ */
+#define EBAND_PAGES 2048      /* 8 MB */
+#define EBAND_MAX_FILES 32
+#define EBAND_MAX_FPAGES 256  /* 1 ファイル最大 1 MB (dyld ~600 KB) */
+static vm_page_t eband_pages[EBAND_PAGES];
+static uint64_t eband_lo, eband_hi;
+static volatile uint32_t eband_used;
+static volatile int eband_ready;
+static struct {
+	vm_object_t volatile obj;
+	uint32_t base_idx;
+	uint32_t npages;
+	uint64_t taken[EBAND_MAX_FPAGES / 64];
+} efile[EBAND_MAX_FILES];
+static volatile int nefile;
+static uint64_t st_ehanded, st_efiles;
+
+void ydk_execband_init(void);
+void
+ydk_execband_init(void)
+{
+	int v = 1, cg = 0;
+	(void)PE_parse_boot_argn("ydk_contig", &cg, sizeof(cg));
+	if (PE_parse_boot_argn("ydk_execband", &v, sizeof(v))) {
+		if (v <= 0) {
+			return;
+		}
+	} else if (cg <= 0) {
+		return;
+	}
+	vm_page_t list = VM_PAGE_NULL;
+	if (cpm_allocate((vm_size_t)EBAND_PAGES << PAGE_SHIFT, &list, 0, EBAND_PAGES - 1, FALSE, 0) != KERN_SUCCESS ||
+	    list == VM_PAGE_NULL) {
+		printf("ydk: eband: 8MB の連続物理ページを確保できない\n");
+		return;
+	}
+	ppnum_t base = (ppnum_t)-1;
+	for (vm_page_t m = list; m != VM_PAGE_NULL; m = NEXT_PAGE(m)) {
+		if (VM_PAGE_GET_PHYS_PAGE(m) < base) {
+			base = VM_PAGE_GET_PHYS_PAGE(m);
+		}
+	}
+	uint32_t n = 0;
+	for (vm_page_t m = list, next; m != VM_PAGE_NULL; m = next) {
+		next = NEXT_PAGE(m);
+		NEXT_PAGE(m) = VM_PAGE_NULL;
+		uint32_t idx = VM_PAGE_GET_PHYS_PAGE(m) - base;
+		if (idx < EBAND_PAGES && eband_pages[idx] == VM_PAGE_NULL) {
+			eband_pages[idx] = m;
+			n++;
+		}
+	}
+	if (n != EBAND_PAGES) {
+		printf("ydk: eband: ページ数不一致 (%u / %u)\n", n, EBAND_PAGES);
+		return;
+	}
+	eband_lo = (uint64_t)base << PAGE_SHIFT;
+	eband_hi = eband_lo + ((uint64_t)EBAND_PAGES << PAGE_SHIFT);
+	__atomic_store_n(&eband_ready, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&ydk_band_active, 1, __ATOMIC_RELEASE);
+	printf("ydk: eband: 実行ファイル連続帯 8 MB を確保 (%#llx-%#llx)\n", (unsigned long long)eband_lo, (unsigned long long)eband_hi);
+}
+
+int ydk_execband_pa(uint64_t pa);
+int
+ydk_execband_pa(uint64_t pa)
+{
+	return __atomic_load_n(&eband_ready, __ATOMIC_ACQUIRE) && pa >= eband_lo && pa < eband_hi;
+}
+
+/* ingest_ydk.c の ydk_code_ingest から: 実行ファイル・dylib (64KB〜4MB) の vm_object を eband に登録する */
+void ydk_execband_vnode(struct vnode *vp, int64_t size);
+void
+ydk_execband_vnode(struct vnode *vp, int64_t size)
+{
+	if (!__atomic_load_n(&eband_ready, __ATOMIC_ACQUIRE) || vp == NULL || size < 0x10000 || size > (4ll << 20)) {
+		return;
+	}
+	memory_object_control_t c = ubc_getobject(vp, 0);
+	vm_object_t o = c != MEMORY_OBJECT_CONTROL_NULL ? memory_object_control_to_vm_object(c) : VM_OBJECT_NULL;
+	if (o == VM_OBJECT_NULL) {
+		return;
+	}
+	int nf = __atomic_load_n(&nefile, __ATOMIC_ACQUIRE);
+	for (int i = 0; i < nf; i++) {
+		if (__atomic_load_n(&efile[i].obj, __ATOMIC_ACQUIRE) == o) {
+			return; /* 登録済み */
+		}
+	}
+	uint32_t want = (uint32_t)(((uint64_t)size + PAGE_MASK) >> PAGE_SHIFT);
+	if (want > EBAND_MAX_FPAGES) {
+		want = EBAND_MAX_FPAGES;
+	}
+	want = (want + 15u) & ~15u;
+	if (want > EBAND_MAX_FPAGES) {
+		want = EBAND_MAX_FPAGES;
+	}
+	for (int i = 0; i < EBAND_MAX_FILES; i++) {
+		vm_object_t z = VM_OBJECT_NULL;
+		if (__atomic_load_n(&efile[i].obj, __ATOMIC_RELAXED) == VM_OBJECT_NULL &&
+		    __atomic_compare_exchange_n(&efile[i].obj, &z, (vm_object_t)(uintptr_t)1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			uint32_t cur = __atomic_load_n(&eband_used, __ATOMIC_RELAXED);
+			int got = 0;
+			while (cur + want <= EBAND_PAGES) {
+				if (__atomic_compare_exchange_n(&eband_used, &cur, cur + want, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+					efile[i].base_idx = cur;
+					efile[i].npages = want;
+					__atomic_store_n(&efile[i].obj, o, __ATOMIC_RELEASE);
+					int old_nf = __atomic_load_n(&nefile, __ATOMIC_RELAXED);
+					while (i + 1 > old_nf &&
+					    !__atomic_compare_exchange_n(&nefile, &old_nf, i + 1, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+					}
+					__atomic_fetch_add(&st_efiles, 1, __ATOMIC_RELAXED);
+					got = 1;
+					break;
+				}
+			}
+			if (!got) {
+				__atomic_store_n(&efile[i].obj, VM_OBJECT_NULL, __ATOMIC_RELEASE);
+			}
+			return;
+		}
+	}
+}
 /*
  * 12-13: band のページは動かさせない (ydk_band_pin。既定 1、0 で前の形)。vm_page_find_contiguous (cpm_allocate。ydk_contig の
  * ct_grab16 が 16 枚続きを取るたびに呼ぶ) は、空きの続きが無いと使用中のページを付け替えて取る。渡した band のページ (ファイルの
@@ -127,12 +257,13 @@ band_pa_is(uint64_t pa)
 	return ci < BAND_PA_SLOTS && chunk_of_pa[ci] != 0;
 }
 
-/* パッチ 0040 (vm_page_is_relocatable の頭): band の物理ページは付け替えの相手にしない */
+/* パッチ 0040 (vm_page_is_relocatable の頭): band / eband の物理ページは付け替えの相手にしない */
 int ydk_band_owns(vm_page_t m);
 int
 ydk_band_owns(vm_page_t m)
 {
-	return band_pin && band_pa_is((uint64_t)VM_PAGE_GET_PHYS_PAGE(m) << PAGE_SHIFT);
+	uint64_t pa = (uint64_t)VM_PAGE_GET_PHYS_PAGE(m) << PAGE_SHIFT;
+	return band_pin && (band_pa_is(pa) || (pa >= eband_lo && pa < eband_hi));
 }
 
 /* user_ydk.c の ct_grab16 から: 取った続きのページの中の band の物理ページを数える (ydk_band_pin=1 なら 0 のはず) */
@@ -400,9 +531,50 @@ band_take_unit(int s, uint32_t k, uint32_t u)
 	return cand;
 }
 
+static vm_page_t
+eband_grab(vm_object_t object, vm_object_offset_t off, int options)
+{
+	int nf = __atomic_load_n(&nefile, __ATOMIC_ACQUIRE);
+	if (nf == 0) {
+		return VM_PAGE_NULL;
+	}
+	uint64_t pg = off >> PAGE_SHIFT;
+	if (pg >= EBAND_MAX_FPAGES) {
+		return VM_PAGE_NULL;
+	}
+	int idx = -1;
+	for (int i = 0; i < nf; i++) {
+		if (__atomic_load_n(&efile[i].obj, __ATOMIC_ACQUIRE) == object) {
+			idx = i;
+			break;
+		}
+	}
+	if (idx < 0 || pg >= efile[idx].npages) {
+		return VM_PAGE_NULL;
+	}
+	uint64_t bit = 1ull << (pg & 63);
+	if (__atomic_fetch_or(&efile[idx].taken[pg >> 6], bit, __ATOMIC_ACQ_REL) & bit) {
+		return VM_PAGE_NULL;
+	}
+	vm_page_t m = eband_pages[efile[idx].base_idx + pg];
+	vm_page_lockspin_queues();
+	m->vmp_busy = TRUE;
+	m->vmp_gobbled = FALSE;
+	vm_page_gobble_count--;
+	vm_page_wire_count--;
+	vm_page_unlock_queues();
+	vm_page_t r = ydk_page_grab_give(m, options);
+	if (r != m) {
+		st_give_fail++;
+		return r;
+	}
+	__atomic_fetch_add(&st_ehanded, 1, __ATOMIC_RELAXED);
+	return m;
+}
+
 /*
  * パッチ 0040 (vm_object_upl_request の、absent のページを取る所。object の錠を持っている): object の off の band のページ。
- * band でなければ VM_PAGE_NULL (ふつうに取る)
+ * band でなければ eband (実行ファイル連続帯) を試し、それも対象外なら VM_PAGE_NULL (ふつうに取る)
  */
 vm_page_t ydk_band_grab(vm_object_t object, vm_object_offset_t off, int options);
 vm_page_t
@@ -412,7 +584,7 @@ ydk_band_grab(vm_object_t object, vm_object_offset_t off, int options)
 	for (f = 0; f < nf && bfile[f].obj != object; f++) {
 	}
 	if (f == nf) {
-		return VM_PAGE_NULL;
+		return eband_grab(object, off, options);
 	}
 	uint32_t slot = bfile[f].slot;
 	for (int s = 0; s < BAND_MAX_SIDS; s++) {
@@ -533,8 +705,9 @@ ydk_band_filter(vm_page_list_t list)
 	vm_page_list_t out = { };
 	vm_page_t m;
 	while ((m = _vm_page_list_pop(&list.vmpl_head)) != VM_PAGE_NULL) {
-		uint64_t ci = ((uint64_t)VM_PAGE_GET_PHYS_PAGE(m) << PAGE_SHIFT) >> BAND_CHUNK_SHIFT;
-		if (ci < BAND_PA_SLOTS && chunk_of_pa[ci] != 0) {
+		uint64_t pa = (uint64_t)VM_PAGE_GET_PHYS_PAGE(m) << PAGE_SHIFT;
+		uint64_t ci = pa >> BAND_CHUNK_SHIFT;
+		if ((ci < BAND_PA_SLOTS && chunk_of_pa[ci] != 0) || (pa >= eband_lo && pa < eband_hi)) {
 			__atomic_fetch_add(&st_retired, 1, __ATOMIC_RELAXED);
 			continue;
 		}
@@ -758,6 +931,10 @@ void ydk_band_dump(void);
 void
 ydk_band_dump(void)
 {
+	if (__atomic_load_n(&eband_ready, __ATOMIC_ACQUIRE)) {
+		printf("ydk: eband: 実行ファイル %llu 個、予約 %u / %u 枚、渡したページ %llu 枚\n", (unsigned long long)st_efiles,
+		    eband_used, EBAND_PAGES, (unsigned long long)st_ehanded);
+	}
 	if (!band_on()) {
 		return;
 	}
