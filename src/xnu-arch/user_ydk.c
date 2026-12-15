@@ -1274,6 +1274,12 @@ struct ydk_uthread {
 	uint64_t sc_t0;
 	/* ydk_scstat: ulock (515 / 516 / 544) なら operation の表 (ul_tab) の番号 + 1 (0 は ulock でない) */
 	uint32_t sc_ul;
+	/* ydk_scstat=3: 引数の表 (sa_tab) に入れる鍵 (0 は入れない)。kevent_id は戻りの数を足すので戻る時に入れる */
+	uint32_t sc_akey;
+	/* 起動の引数 ydk_simdev: 今の stat 系のパスと結果の置き場 (0 は見ない)、このスレッドが stat した dyld_sim の st_dev */
+	uint64_t sd_path, sd_buf;
+	int32_t sd_dev;
+	uint8_t sd_have;
 	/* 長いフォルトの見本 (fs_*): 入れた表の番号 + 1 (0 は入れていない) */
 	int fs_slot;
 	/* レジスタを後で取ったフォルトの rip (戻る時に PCB の rip と比べる。lazy_* の所) */
@@ -1592,6 +1598,22 @@ tl_note(char kind, uint64_t a, uint64_t b)
 		tl[i].a = a;
 		tl[i].b = b;
 	}
+}
+
+/* ほかのファイル (replay_ydk.c など) から時系列に印を入れる口 (起動の引数 ydk_tl / ydk_tl_name の時だけ記録) */
+void ydk_tl_note(char kind, uint64_t a, uint64_t b);
+void
+ydk_tl_note(char kind, uint64_t a, uint64_t b)
+{
+	tl_note(kind, a, b);
+}
+
+/* 時系列の調べが有効か (調べのためだけの数えを、ふだんの道で払わないように。tl_note を 1 回呼んだ後に正しい) */
+int ydk_tl_active(void);
+int
+ydk_tl_active(void)
+{
+	return ydk_tl > 0;
 }
 
 static void
@@ -3892,6 +3914,8 @@ ut_get(thread_t th, boolean_t create)
 			free->pending = 0;
 			free->ev.kind = 0;
 			free->strace_no = free->strace_stat = 0;
+			free->sd_path = free->sd_buf = 0;
+			free->sd_have = 0;
 			free->rs_from = free->rs_to = 0;
 			free->fa_last = 0;
 			free->fa_seq = 0;
@@ -4110,7 +4134,12 @@ static uint64_t
 veh_cushion(void)
 {
 	if (ydk_veh_cushion == 0) {
-		uint32_t kb = (ydk_host->trap_debug == 2) ? 16 : (YDK_VEH_CUSHION_DEFAULT / 1024);
+		/*
+		 * hybrid (trap_debug == 2) も VEH の口と同じ 64 KB (12-15)。984237b で pthread_create のために 16 KB に縮めたが、
+		 * macOS 全体の起動でスタックを 29 KB 下げた主スレッドの例外を Windows が積めず、ydkproc が 0xc0000005 で消えて全体が
+		 * 止まった (decisions-2026-12-15.md の「hybrid の VEH の余白」)。16 KB は起動の引数 ydk_veh_cushion=16 で
+		 */
+		uint32_t kb = YDK_VEH_CUSHION_DEFAULT / 1024;
 		(void)PE_parse_boot_argn("ydk_veh_cushion", &kb, sizeof(kb));
 		ydk_veh_cushion = (uint64_t)(kb ? kb : 4) * 1024;
 	}
@@ -4560,6 +4589,58 @@ static struct {
 	uint64_t n, ns, quick;
 } ul_tab[UL_N];
 
+/*
+ * ydk_scstat=3 (12-15、todo の simcpu): いくつかの syscall を引数ごとにも数える (iPad の diagnosticd が何に反応して回っているかを見るため)。
+ * 鍵: 上 10 ビットが syscall の番号、下 22 ビットが引数から作った値。read / write (3、4、396、397): fd。proc_info (336): callnum << 16 | pid。
+ * madvise (75): behavior。workq_kernreturn (368): options。kevent_id (375): 戻りの数 (誤りは 0xfff) << 8 | nchanges
+ */
+#define SA_N 256
+static struct {
+	uint32_t key;
+	uint64_t n;
+} sa_tab[SA_N];
+
+static void
+sa_count(uint32_t key)
+{
+	uint32_t h = (key * 2654435761u) >> 24;
+	for (uint32_t k = 0; k < SA_N; k++) {
+		uint32_t i = (h + k) & (SA_N - 1), e = 0;
+		uint32_t cur = __atomic_load_n(&sa_tab[i].key, __ATOMIC_ACQUIRE);
+		if (cur == key || (cur == 0 && (__atomic_compare_exchange_n(&sa_tab[i].key, &e, key, false, __ATOMIC_ACQ_REL,
+		    __ATOMIC_ACQUIRE) || e == key))) {
+			__atomic_fetch_add(&sa_tab[i].n, 1, __ATOMIC_RELAXED);
+			return;
+		}
+	}
+}
+
+static uint32_t
+sa_key(uint32_t no, x86_saved_state64_t *ss)
+{
+	uint32_t v;
+	switch (no) {
+	case 3: case 4: case 396: case 397:
+		v = (uint32_t)ss->rdi & 0xffff;
+		break;
+	case 336:
+		v = ((uint32_t)ss->rdi & 0x3f) << 16 | ((uint32_t)ss->rsi & 0xffff);
+		break;
+	case 75:
+		v = (uint32_t)ss->rdx & 0xff;
+		break;
+	case 368:
+		v = (uint32_t)ss->rdi & 0xffff;
+		break;
+	case 375:
+		v = (uint32_t)ss->rdx & 0xff; /* 戻る時に戻りの数を足す */
+		break;
+	default:
+		return 0;
+	}
+	return no << 22 | v;
+}
+
 static uint32_t
 ul_slot(uint32_t no, x86_saved_state64_t *ss)
 {
@@ -4622,6 +4703,7 @@ sc_enter(struct ydk_uthread *u, x86_saved_state64_t *ss, uint32_t cls)
 	}
 	u->sc_idx = idx + 1;
 	u->sc_ul = cls == SYSCALL_CLASS_UNIX && (no == 515 || no == 516 || no == 544) ? ul_slot(no, ss) : 0;
+	u->sc_akey = ydk_scstat == 3 && cls == SYSCALL_CLASS_UNIX ? sa_key(no, ss) : 0;
 	u->sc_t0 = mach_absolute_time();
 }
 
@@ -4651,6 +4733,89 @@ sc_leave(struct ydk_uthread *u)
 		if (ns < 20000) {
 			__atomic_fetch_add(&ul_tab[k].quick, 1, __ATOMIC_RELAXED);
 		}
+	}
+	if (u->sc_akey != 0) {
+		uint32_t key = u->sc_akey;
+		u->sc_akey = 0;
+		if (key >> 22 == 375) {
+			/* kevent_id: 戻りの数 (rax。誤りは CF が立つ) を足す。ユーザーのメモリには触らない */
+			x86_saved_state64_t *rs = raw_ss(current_thread());
+			uint64_t r = rs->rax;
+			uint32_t rv = (rs->isf.rflags & EFL_CF) ? 0xfff : (r > 0xffe ? 0xffe : (uint32_t)r);
+			key |= rv << 8;
+		}
+		sa_count(key);
+	}
+}
+
+/*
+ * 起動の引数 ydk_simdev=1 (12-15、todo の simcpu。既定 0 = 何もしない): iOS シミュレーターの dyld_sim は、macOS 側の
+ * /usr/lib/system/libsystem_{kernel,platform,pthread}.dylib を、キャッシュに記録した inode と更新時刻だけでなく device も
+ * dyld_sim のもの ($DYLD_ROOT_PATH/usr/lib/dyld_sim の st_dev) と比べ、runtime の volume と食い違うので「キャッシュの上書き」と
+ * 見る (dylib-from-disk-to-override-cache)。すると全部のライブラリが JustInTimeLoader になり、キャッシュのパッチも当てる
+ * (xpcproxy_sim 1 回 約 640 ms のほとんど。decisions-2026-12-15)。このモードでは、dyld_sim を stat したスレッドが続けてこの 3 つを
+ * stat した時だけ、結果の st_dev (stat / stat64 とも先頭の 4 バイト) を dyld_sim の st_dev に書き換えて返す。中身はキャッシュの
+ * 記録と inode と更新時刻が合う同じファイル
+ */
+static int ydk_simdev = -1;
+static uint64_t sd_sim_n, sd_rw_n, sd_fail_n;
+
+static void
+sd_enter(struct ydk_uthread *u, x86_saved_state64_t *ss, uint32_t cls)
+{
+	if (ydk_simdev < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("ydk_simdev", &v, sizeof(v));
+		ydk_simdev = v;
+	}
+	if (ydk_simdev <= 0 || u == NULL || cls != SYSCALL_CLASS_UNIX) {
+		return;
+	}
+	uint32_t no = (uint32_t)ss->rax & 0xffffff;
+	if (no == 188 || no == 338) { /* stat、stat64 (path, buf) */
+		u->sd_path = ss->rdi;
+		u->sd_buf = ss->rsi;
+	} else if (no == 469 || no == 470) { /* fstatat、fstatat64 (fd, path, buf, flag) */
+		u->sd_path = ss->rsi;
+		u->sd_buf = ss->rdx;
+	}
+}
+
+static void
+sd_leave(struct ydk_uthread *u, x86_saved_state64_t *ss)
+{
+	if (u == NULL || u->sd_path == 0) {
+		return;
+	}
+	uint64_t path = u->sd_path, buf = u->sd_buf;
+	u->sd_path = u->sd_buf = 0;
+	if (ss->isf.rflags & EFL_CF) {
+		return;
+	}
+	char p[192];
+	size_t n = 0;
+	if (copyinstr(path, p, sizeof(p), &n) != 0 || n < 2) {
+		return;
+	}
+	size_t len = n - 1;
+	static const char sim[] = "/usr/lib/dyld_sim";
+	if (len > sizeof(sim) - 1 && strcmp(p + len - (sizeof(sim) - 1), sim) == 0) {
+		int32_t dev;
+		if (copyin(buf, &dev, sizeof(dev)) == 0) {
+			u->sd_dev = dev;
+			u->sd_have = 1;
+			__atomic_fetch_add(&sd_sim_n, 1, __ATOMIC_RELAXED);
+		}
+		return;
+	}
+	if (!u->sd_have || strncmp(p, "/usr/lib/system/libsystem_", 26) != 0 ||
+	    (strcmp(p + 26, "kernel.dylib") != 0 && strcmp(p + 26, "platform.dylib") != 0 && strcmp(p + 26, "pthread.dylib") != 0)) {
+		return;
+	}
+	if (copyout(&u->sd_dev, buf, sizeof(u->sd_dev)) == 0) {
+		__atomic_fetch_add(&sd_rw_n, 1, __ATOMIC_RELAXED);
+	} else {
+		__atomic_fetch_add(&sd_fail_n, 1, __ATOMIC_RELAXED);
 	}
 }
 
@@ -4699,6 +4864,24 @@ sc_dump(void)
 		    (key & (1u << 27)) ? " +T" : "   ", (unsigned long long)ul_tab[i].n, (unsigned long long)(ul_tab[i].ns / 1000000),
 		    (unsigned long long)ul_tab[i].quick);
 	}
+	if (ydk_scstat == 3) {
+		kprintf("ydk_scstat: 引数ごと (番号 値 回数。fd / callnum<<16|pid / behavior / options / kevent_id は 戻りの数<<8|nchanges)\n");
+		static uint8_t sdone[SA_N];
+		for (int k = 0; k < 60; k++) {
+			int best = -1;
+			for (int i = 0; i < SA_N; i++) {
+				if (!sdone[i] && sa_tab[i].n && (best < 0 || sa_tab[i].n > sa_tab[best].n)) {
+					best = i;
+				}
+			}
+			if (best < 0) {
+				break;
+			}
+			sdone[best] = 1;
+			kprintf("ydk_scstat:   sa U%-4u %#8x %8llu\n", sa_tab[best].key >> 22, sa_tab[best].key & 0x3fffff,
+			    (unsigned long long)sa_tab[best].n);
+		}
+	}
 }
 
 /*
@@ -4710,6 +4893,10 @@ void
 ydk_user_halt_report(void)
 {
 	sc_dump();
+	if (ydk_simdev > 0) {
+		kprintf("ydk_simdev: dyld_sim の stat %llu 回、3 つの st_dev を書き換えた %llu 回、書けなかった %llu 回\n",
+		    (unsigned long long)sd_sim_n, (unsigned long long)sd_rw_n, (unsigned long long)sd_fail_n);
+	}
 	if (tl_name[0]) {
 		tl_dump();
 	}
@@ -4726,6 +4913,7 @@ ydk_thread_exception_return(void)
 	struct ydk_uthread *u = ut_get(th, TRUE);
 	fs_leave(u); /* user_trap が戻らずにここへ来た時 (例外を配った時など) */
 	sc_leave(u);
+	sd_leave(u, ss); /* ydk_simdev */
 	if (u->ct_pre > 0 || __atomic_load_n(&ydk_page_grab_active, __ATOMIC_RELAXED) != 0) {
 		/* トラップの道が戻らずにここへ来た時: 取ったままの続きのページの席を終える (同期を流してから戻る) */
 		u->ct_pre = 0;
@@ -6059,6 +6247,7 @@ ydk_syscall(x86_saved_state_t *state)
 		}
 	}
 	sc_enter(ut_get(current_thread(), FALSE), ss, cls);
+	sd_enter(ut_get(current_thread(), FALSE), ss, cls); /* ydk_simdev */
 	if (cls == SYSCALL_CLASS_UNIX && ((ss->rax & 0xffffff) == 521 || (ss->rax & 0xffffff) == 520)) {
 		int is521 = (ss->rax & 0xffffff) == 521;
 		char reason[200] = "";

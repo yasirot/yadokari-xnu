@@ -392,6 +392,9 @@ static volatile LONG64 perf_cr_n, perf_cr_spawn, perf_cr_ready, perf_cr_total, p
 static volatile LONG64 perf_cr_cp, perf_cr_thr, perf_cr_job, perf_cr_post;
 /* ydkproc の使い回し (YDK_PROC_REUSE=1): 成功回数、掃除時間、弾いた理由別 */
 static volatile LONG64 perf_reuse_ok, perf_reuse_ok_kern, perf_reuse_tsc, perf_reuse_views, perf_reuse_phs;
+/* 12-15 の調べ: 使い回しで残した 4KB の placeholder と、[4GB, 共有キャッシュの上) のビューを残せなかった訳 (熱くない、ph64 に無い、ほか) */
+static volatile LONG64 perf_reuse_kept4k, perf_reuse_nokeep_cold, perf_reuse_nokeep_noph64, perf_reuse_nokeep_other;
+static volatile LONG64 perf_reuse_trim; /* 64KB の塊の一部だけを空きにしないよう、解放を塊の境で止めた回 (12-15) */
 static volatile LONG64 perf_reuse_fail_full, perf_reuse_fail_slot, perf_reuse_fail_state, perf_reuse_fail_misc, perf_reuse_fail_mem, perf_reuse_fail_verify;
 /* 消す時間の内訳: TerminateProcess と終わりを待つ、デバッグのスレッドの終わりを待つ (残りは閉じる、外す、解放) */
 static volatile LONG64 perf_destroy_term_tsc, perf_destroy_dbg_tsc;
@@ -4200,6 +4203,73 @@ void uproc_chain_dump(const char *want)
 struct prof_arg {
 	char name[64];
 };
+
+/*
+ * 見本の番地を含む Mach-O (12-15、xpcproxy_sim の dyld_sim): 番地のページから前へ 4KB ずつ 16 MB まで MH_MAGIC_64 を探し、
+ * 見つけた先頭の番地、名前 (LC_ID_DYLIB / LC_ID_DYLINKER)、UUID を覚える。終わりに「B 先頭 UUID 名前」の行で書く
+ * (ゲストで `atos -o <ファイル> -l <先頭>` に渡す。プロセスが消えた後でも引ける)
+ */
+#define PROF_IMG 32
+struct prof_img {
+	uint64_t base, lo, hi; /* lo / hi: この像に入ると分かった番地の範囲 (探し直しを省く) */
+	uint8_t uuid[16];
+	char name[160];
+};
+
+static int prof_img_find(HANDLE proc, struct prof_img *im, int *nim, uint64_t a)
+{
+	for (int i = 0; i < *nim; i++)
+		if (a >= im[i].lo && a <= im[i].hi)
+			return i;
+	uint64_t pg = a & ~0xfffull;
+	for (int k = 0; k < 4096 && pg; k++, pg -= 0x1000) {
+		uint32_t mh[8];
+		SIZE_T got = 0;
+		if (!ReadProcessMemory(proc, (void *)(uintptr_t)pg, mh, sizeof mh, &got) || got != sizeof mh)
+			continue;
+		if (mh[0] != 0xfeedfacfu)
+			continue;
+		for (int i = 0; i < *nim; i++)
+			if (im[i].base == pg) {
+				if (a < im[i].lo)
+					im[i].lo = a;
+				if (a > im[i].hi)
+					im[i].hi = a;
+				return i;
+			}
+		if (*nim >= PROF_IMG)
+			return -1;
+		struct prof_img *m = &im[(*nim)++];
+		memset(m, 0, sizeof *m);
+		m->base = pg;
+		m->lo = m->hi = a;
+		uint32_t ncmds = mh[4], sz = mh[5];
+		if (sz > 0x10000)
+			sz = 0x10000;
+		uint8_t *lc = malloc(sz);
+		if (lc && ReadProcessMemory(proc, (void *)(uintptr_t)(pg + 32), lc, sz, &got) && got == sz) {
+			uint32_t off = 0;
+			for (uint32_t c = 0; c < ncmds && off + 8 <= sz; c++) {
+				uint32_t cmd = *(uint32_t *)(lc + off), csz = *(uint32_t *)(lc + off + 4);
+				if (csz < 8 || off + csz > sz)
+					break;
+				if (cmd == 0x1b && csz >= 24)
+					memcpy(m->uuid, lc + off + 8, 16);
+				if ((cmd == 0xd || cmd == 0xf) && csz >= 12) {
+					uint32_t no = *(uint32_t *)(lc + off + 8);
+					if (no < csz)
+						snprintf(m->name, sizeof m->name, "%.*s", (int)(csz - no), (const char *)(lc + off + no));
+				}
+				off += csz;
+			}
+		}
+		free(lc);
+		if (!m->name[0])
+			snprintf(m->name, sizeof m->name, "(名前なし。主の実行ファイルか)");
+		return *nim - 1;
+	}
+	return -1;
+}
 static int prof_cmp(const void *x, const void *y)
 {
 	uint64_t a = *(const uint64_t *)x, b = *(const uint64_t *)y;
@@ -4252,6 +4322,8 @@ static DWORD WINAPI prof_thread(void *arg)
 	QueryPerformanceCounter(&q0);
 	int64_t end = q0.QuadPart + f.QuadPart * ms / 1000, step = f.QuadPart * every / 1000000, next = q0.QuadPart;
 	uint64_t nuser = 0, nwait = 0, nfail = 0;
+	static struct prof_img imgs[PROF_IMG];
+	int nimg = 0;
 	for (;;) {
 		QueryPerformanceCounter(&q);
 		if (q.QuadPart >= end || n >= cap)
@@ -4310,6 +4382,8 @@ static DWORD WINAPI prof_thread(void *arg)
 				break;
 			fp = fr[0];
 		}
+		for (int k = 1; k < PROF_STK + 2 && o[k]; k++)
+			(void)prof_img_find(u->proc, imgs, &nimg, o[k]);
 		uproc_unlock_shared();
 		n++;
 	}
@@ -4331,6 +4405,13 @@ static DWORD WINAPI prof_thread(void *arg)
 				all[na++] = smp[i][k];
 		}
 		fprintf(fo, "\n");
+	}
+	for (int i = 0; i < nimg && fo; i++) {
+		fprintf(fo, "B %#llx %#llx %#llx ", (unsigned long long)imgs[i].base, (unsigned long long)imgs[i].lo,
+			(unsigned long long)imgs[i].hi);
+		for (int k = 0; k < 16; k++)
+			fprintf(fo, "%02X", imgs[i].uuid[k]);
+		fprintf(fo, " %s\n", imgs[i].name);
 	}
 	if (all && fa) {
 		qsort(all, na, sizeof *all, prof_cmp);
@@ -4412,7 +4493,12 @@ static int sv_evict_unconfirmed(struct uproc *u, uint64_t lo, uint64_t hi)
 			continue;
 		}
 		uint64_t t0 = ydk_perf ? __rdtsc() : 0;
-		if (!sv_uv2(u->proc, (void *)(uintptr_t)u->sv[i].lo, 0))
+		/*
+		 * 跡は placeholder に戻す (12-15)。影のビューは 64KB の境で始まるとは限らない (iPad の cache は 0x7ff801801000 から)。
+		 * 空き (MEM_FREE) に戻すと、塊の頭の 4KB のビューを残したまま残り 60KB だけが空きになり、そこにはもう placeholder を
+		 * 作れず (64KB の境でないので予約できない) 4KB を置けない → arch 層の panic「user map failed」(iPad の起動で毎回)
+		 */
+		if (!sv_uv2(u->proc, (void *)(uintptr_t)u->sv[i].lo, MEM_PRESERVE_PLACEHOLDER))
 			eprintf("ydkd-xnu: 未確定の影ビューを外せない: %#llx (err=%lu)\n",
 				(unsigned long long)u->sv[i].lo, GetLastError());
 		if (ydk_perf) {
@@ -4426,6 +4512,20 @@ static int sv_evict_unconfirmed(struct uproc *u, uint64_t lo, uint64_t hi)
 		u->warm_unconfirmed = 0;
 	ReleaseSRWLockExclusive(&u->sv_lock);
 	return conf;
+}
+
+/* [lo, hi) に空き (MEM_FREE) でない領域が 1 つでもあれば 1 (64KB の塊の一部だけを空きにしないための確かめ。12-15) */
+static int range_nonfree(HANDLE p, uint64_t lo, uint64_t hi)
+{
+	while (lo < hi) {
+		MEMORY_BASIC_INFORMATION m;
+		if (VirtualQueryEx(p, (void *)(uintptr_t)lo, &m, sizeof m) != sizeof m || !m.RegionSize)
+			return 1; /* 分からない時は空きでないとみる (解放しない側に倒す) */
+		if (m.State != MEM_FREE)
+			return 1;
+		lo = (uint64_t)(uintptr_t)m.BaseAddress + m.RegionSize;
+	}
+	return 0;
 }
 
 /*
@@ -4521,7 +4621,8 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 			keep_sv = 1;
 		} else {
 			for (size_t i = 0; i < u->nsv; i++) {
-				if (!sv_uv2(u->proc, (void *)(uintptr_t)u->sv[i].lo, 0)) {
+				/* 跡は placeholder に戻し、下の 3. で塊を崩さずに解放する (12-15。sv_evict_unconfirmed と同じ訳) */
+				if (!sv_uv2(u->proc, (void *)(uintptr_t)u->sv[i].lo, MEM_PRESERVE_PLACEHOLDER)) {
 					ReleaseSRWLockExclusive(&u->sv_lock);
 					InterlockedIncrement64(&perf_reuse_fail_mem);
 					return 0;
@@ -4624,11 +4725,27 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 				a = e;
 				continue;
 			}
-			if (!sv_uv2(u->proc, (void *)(uintptr_t)ab, 0)) {
+			if (ydk_perf && keep_sv && b >= REUSE_PH_ALL_LO && e <= REUSE_PH_HI) {
+				if (!hot_band)
+					InterlockedIncrement64(&perf_reuse_nokeep_cold);
+				else if (!(u->ph64 && ps_has(u->ph64, base64)))
+					InterlockedIncrement64(&perf_reuse_nokeep_noph64);
+				else
+					InterlockedIncrement64(&perf_reuse_nokeep_other);
+			}
+			/*
+			 * 64KB の境に合わないビュー (4KB のビューなど) は跡を placeholder に戻し、次の回で placeholder として扱う
+			 * (12-15)。空きに戻すと、同じ塊のほかの部分を残した時に塊の一部だけが空きになり、次に使う ydkproc がそこに
+			 * placeholder を作れず置けない (arch 層の panic「user map failed」)。塊を丸ごと解放するかどうかは下で決める
+			 */
+			int unaligned = ((ab | e) & 0xffffull) != 0;
+			if (!sv_uv2(u->proc, (void *)(uintptr_t)ab, unaligned ? MEM_PRESERVE_PLACEHOLDER : 0)) {
 				InterlockedIncrement64(&perf_reuse_fail_mem);
 				goto reuse_fail;
 			}
 			n_views++;
+			if (unaligned && ab == a)
+				continue; /* a のまま: 跡の placeholder をもう一度問う */
 			a = e;
 			continue;
 		}
@@ -4686,6 +4803,56 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 					goto reuse_fail;
 				}
 			}
+			/*
+			 * 12-15: 64KB の塊の一部だけを空き (MEM_FREE) にしない。Windows は 64KB の境でしか予約できないので、塊の
+			 * ほかの部分 (残した 4KB の placeholder、ビュー、初めの領域) が空きでないまま、ここだけを空きにすると、次に使う
+			 * ydkproc はそこに placeholder を作れずページを置けない (arch 層の panic「user map failed」。iPad の起動で毎回、
+			 * 0x7ff801801000)。塊の頭か尻が空きでなければ、その塊に掛かる分は placeholder のまま残す (残した塊は
+			 * kept_ph64 に載せる。値は前のまま、無ければ 0 = 印なし。置く側は問わずに切り出し、断られたら問う道へ落ちる)
+			 */
+			uint64_t rel_lo = run_lo, rel_hi = run_hi;
+			if ((run_lo & 0xffffull) && range_nonfree(u->proc, run_lo & ~0xffffull, run_lo)) {
+				rel_lo = (run_lo + 0xffffull) & ~0xffffull;
+				if (rel_lo > run_hi)
+					rel_lo = run_hi;
+			}
+			if ((run_hi & 0xffffull) && rel_lo < run_hi &&
+			    range_nonfree(u->proc, run_hi, (run_hi + 0xffffull) & ~0xffffull)) {
+				rel_hi = run_hi & ~0xffffull;
+				if (rel_hi < rel_lo)
+					rel_hi = rel_lo;
+			}
+			if (rel_lo != run_lo || rel_hi != run_hi) {
+				if (!kept_ph64 && !(kept_ph64 = calloc(1, sizeof *kept_ph64))) {
+					InterlockedIncrement64(&perf_reuse_fail_mem);
+					goto reuse_fail;
+				}
+				for (int k = 0; k < cnt; k++) {
+					uint64_t bk = bases[k], ek = k + 1 < cnt ? bases[k + 1] : run_hi;
+					uint64_t lo2 = bk > rel_lo ? bk : rel_lo, hi2 = ek < rel_hi ? ek : rel_hi;
+					if (lo2 >= hi2)
+						continue; /* 全部残す */
+					if ((lo2 != bk || hi2 != ek) &&
+					    !VirtualFreeEx(u->proc, (void *)(uintptr_t)lo2, (SIZE_T)(hi2 - lo2),
+							   MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+						InterlockedIncrement64(&perf_reuse_fail_mem);
+						goto reuse_fail;
+					}
+					if (!VirtualFreeEx(u->proc, (void *)(uintptr_t)lo2, 0, MEM_RELEASE)) {
+						InterlockedIncrement64(&perf_reuse_fail_mem);
+						goto reuse_fail;
+					}
+					n_phs++;
+				}
+				if (rel_lo != run_lo)
+					(void)ps_set(kept_ph64, run_lo & ~0xffffull, ps_val(kept_ph64, run_lo & ~0xffffull));
+				if (rel_hi != run_hi)
+					(void)ps_set(kept_ph64, (run_hi - 1) & ~0xffffull, ps_val(kept_ph64, (run_hi - 1) & ~0xffffull));
+				if (ydk_perf)
+					InterlockedIncrement64(&perf_reuse_trim);
+				a = run_hi;
+				continue;
+			}
 			int freed = 0;
 			if (cnt > 1 && VirtualFreeEx(u->proc, (void *)(uintptr_t)run_lo, (SIZE_T)(run_hi - run_lo),
 						     MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) {
@@ -4719,8 +4886,9 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 			uint64_t b = (uint64_t)(uintptr_t)mv.BaseAddress, e = b + mv.RegionSize;
 			if (e <= va)
 				break;
+			/* 上の端は 0x800000000000 (12-15: 塊の境で解放を止めて残した placeholder は commpage の塊にもある) */
 			int kept_ok = kept_ph64 && mv.State == MEM_RESERVE && mv.Type == MEM_PRIVATE &&
-				      mv.AllocationProtect == PAGE_NOACCESS && b >= REUSE_PH_ALL_LO && e <= REUSE_PH_HI &&
+				      mv.AllocationProtect == PAGE_NOACCESS && b >= REUSE_PH_ALL_LO && e <= 0x800000000000ull &&
 				      (b & ~0xffffull) == ((e - 1) & ~0xffffull) && ps_has(kept_ph64, b & ~0xffffull);
 			if (mv.State != MEM_FREE && !busy_contains(u, b, e) && !(keep_sv && sv_covers(u, b, e)) && !kept_ok) {
 				eprintf("ydkd-xnu: REUSE_VERIFY 失敗: ydkproc %d に残存領域 [%#llx, %#llx) state=%#lx type=%#lx\n",
@@ -4754,6 +4922,8 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 		free(u->ph);
 	}
 	u->ph = kept_ph;
+	if (ydk_perf && kept_ph)
+		InterlockedAdd64(&perf_reuse_kept4k, (LONG64)kept_ph->n);
 	if (u->ph64) {
 		ps_free(u->ph64);
 		free(u->ph64);
@@ -6915,6 +7085,11 @@ void uproc_perf_dump(void)
 			(long long)perf_reuse_views, (long long)perf_reuse_phs, (long long)perf_reuse_fail_full,
 			(long long)perf_reuse_fail_slot, (long long)perf_reuse_fail_state, (long long)perf_reuse_fail_misc,
 			(long long)perf_reuse_fail_mem, (long long)perf_reuse_fail_verify);
+	if (proc_reuse_on() || perf_reuse_ok)
+		eprintf("ydkd-xnu: perf: 使い回しで残した 4KB の placeholder %lld。残せなかったビュー ([4GB, 共有キャッシュの上)): 熱くない %lld、"
+			"ph64 に無い %lld、ほか %lld。解放を 64KB の塊の境で止めた %lld 回\n", (long long)perf_reuse_kept4k,
+			(long long)perf_reuse_nokeep_cold, (long long)perf_reuse_nokeep_noph64, (long long)perf_reuse_nokeep_other,
+			(long long)perf_reuse_trim);
 	if (perf_vad_new64 || perf_vad_bignew || perf_vad_busy_hit)
 		eprintf("ydkd-xnu: perf: VAD 追跡 (YDK_VAD_TRACK=1): new64 %lld、bignew %lld、ubusy キャッシュ %lld\n",
 			(long long)perf_vad_new64, (long long)perf_vad_bignew, (long long)perf_vad_busy_hit);

@@ -31,6 +31,13 @@ $env:YDK_PATCH_CACHE = Join-Path $Out 'patchcache'
 New-Item -ItemType Directory -Force $env:YDK_PATCH_CACHE | Out-Null
 # pwsh -File で渡すと配列が「a=1,b=2」の 1 つの文字列になるのでカンマでも割る
 foreach ($e in @($Env | ForEach-Object { $_ -split ',' } | Where-Object { $_ })) { $k, $v = $e -split '=', 2; Set-Item "env:$k" $v }
+# 共有キャッシュのビュー (run-guest.ps1 と同じ既定。12-15。-Env 'YDK_DSCVIEW=0' で前の形)
+if (-not $env:YDK_DSCVIEW) { $env:YDK_DSCVIEW = '1' }
+if ($env:YDK_DSCVIEW -eq '1') {
+	if (-not $env:YDK_SHADOW_DIR) { $env:YDK_SHADOW_DIR = Join-Path $repo 'build\ubench-shadow' }
+	if (-not $env:YDK_DSCFILL) { $env:YDK_DSCFILL = 'sparse' }
+	New-Item -ItemType Directory -Force $env:YDK_SHADOW_DIR | Out-Null
+}
 $argv = @('--boot', "--watchdog=$Watchdog", "--cpus=$Cpus", "--mem=$Mem", ("`"--boot-args=rd=md0 $BootArgs`""), "`"--ramdisk=$b\dyld.cpio`"",
 	"`"--hostdir=/usr/lib=$b\dyld-lib`"", "`"--hostdir=/apple=$Bin`"",
 	"`"--hostdir=/System/Library/dyld=$MacData\System\Library\dyld`"", "`"$BuildDir\xnu.dylib`"")

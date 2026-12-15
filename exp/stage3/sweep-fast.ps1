@@ -8,9 +8,11 @@ $ErrorActionPreference = 'Stop'
 Set-Location (Resolve-Path "$PSScriptRoot\..\..")
 $o = "build/logs/sweep-$(Get-Date -Format 'yyyyMMdd-HHmmss')"; New-Item -ItemType Directory -Force $o | Out-Null
 $fastEnv = [ordered]@{ YDK_UNMAP_KNOWN = '1'; YDK_PH_KNOWN = '1'; YDK_UPROT = '1'; YDK_BIGVIEW = '2'; YDK_BIGPH = '1'; YDK_SPARE_THREAD = '1'
-	YDK_RAM_TOUCH = '2'; YDK_SPARE = '16'; YDK_SPARE_WORKERS = '8'; YDK_GS_MOVE = '1'; YDK_THREAD_POOL = '4'; YDK_GS_ABS = '1' }
-# 小さな環境の既定 (Fast mode の起動の引数のうち、小さな環境で意味のあるもの。12-12 に ydk_faround_exec=16 を外した後の形)
-$baseBa = 'ydk_srreplay_file=1 ydk_faround_file=1 ydk_srreplay_fork=1 ydk_contig=1 ydk_famax=256 ydk_resfast=1 ydk_protfault=1 ydk_mmapfault=1 ydk_stackfault=1 ydk_srreplay_probe=32 ydk_bigrun=1 ydk_facow=1'
+	YDK_RAM_TOUCH = '2'; YDK_SPARE = '32'; YDK_SPARE_WORKERS = '6'; YDK_SPARE_LOWPRIO = '1'; YDK_PROC_REUSE = '2'; YDK_GS_MOVE = '1'
+	YDK_THREAD_POOL = '4'; YDK_GS_ABS = '1'; YDK_IDLE_CLAIM = '1'; YDK_IDLE_SPINNERS = '2'; YDK_VAD_TRACK = '1' }
+# 小さな環境の既定 (Fast mode の起動の引数のうち、小さな環境で意味のあるもの。12-15 に src/launcher/ydkmac.c の v41 の Fast mode に合わせた。
+# 共有キャッシュのビューは run-guest.ps1 が既定で入れる)
+$baseBa = 'ydk_srreplay_file=1 ydk_faround_file=1 ydk_srreplay_fork=1 ydk_contig=1 ydk_famax=256 ydk_resfast=1 ydk_protfault=1 ydk_mmapfault=1 ydk_stackfault=3 ydk_srreplay_probe=32 ydk_bigrun=1 ydk_facow=1 ydk_forkcow=1 ydk_kslot=1 ydk_kspin_adapt=1 ydk_pollclaim=1 ydk_shadow_byname=1 ydk_dckeep=1'
 function Get-Ba([string]$off) {
 	if (-not $off) { return $baseBa }
 	$n = ($off -split '=')[0]

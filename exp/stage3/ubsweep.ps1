@@ -11,9 +11,11 @@ if (-not $Out) { $Out = "build/logs/ubsweep-$(Get-Date -Format 'yyyyMMdd-HHmmss'
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Variants = @($Variants | ForEach-Object { $_ -split ',(?=[^|,]*\|)' } | Where-Object { $_ })
 $fastEnv = [ordered]@{ YDK_UNMAP_KNOWN = '1'; YDK_PH_KNOWN = '1'; YDK_UPROT = '1'; YDK_BIGVIEW = '2'; YDK_BIGPH = '1'; YDK_SPARE_THREAD = '1'
-	YDK_RAM_TOUCH = '2'; YDK_SPARE = '16'; YDK_SPARE_WORKERS = '8'; YDK_GS_MOVE = '1'; YDK_THREAD_POOL = '4'; YDK_GS_ABS = '1' }
+	YDK_RAM_TOUCH = '2'; YDK_SPARE = '32'; YDK_SPARE_WORKERS = '6'; YDK_SPARE_LOWPRIO = '1'; YDK_PROC_REUSE = '2'; YDK_GS_MOVE = '1'
+	YDK_THREAD_POOL = '4'; YDK_GS_ABS = '1'; YDK_IDLE_CLAIM = '1'; YDK_IDLE_SPINNERS = '2'; YDK_VAD_TRACK = '1' }
 foreach ($kv in ($BaseEnv -split ';' | Where-Object { $_ })) { $k, $v = $kv -split '=', 2; $fastEnv[$k] = $v }
-$baseBa = 'ydk_srreplay_file=1 ydk_faround_file=1 ydk_srreplay_fork=1 ydk_contig=1 ydk_famax=256 ydk_resfast=1 ydk_protfault=1 ydk_mmapfault=1 ydk_stackfault=1 ydk_srreplay_probe=32 ydk_bigrun=1 ydk_facow=1'
+# 12-15: base を src/launcher/ydkmac.c の Fast mode (v41) に合わせた (前は 12-12 の形のまま)。共有キャッシュのビューは run-guest.ps1 が既定で入れる
+$baseBa = 'ydk_srreplay_file=1 ydk_faround_file=1 ydk_srreplay_fork=1 ydk_contig=1 ydk_famax=256 ydk_resfast=1 ydk_protfault=1 ydk_mmapfault=1 ydk_stackfault=3 ydk_srreplay_probe=32 ydk_bigrun=1 ydk_facow=1 ydk_forkcow=1 ydk_kslot=1 ydk_kspin_adapt=1 ydk_pollclaim=1 ydk_shadow_byname=1 ydk_dckeep=1'
 if ($BaseBootArgs) { $baseBa = "$baseBa $BaseBootArgs" }
 function Join-Ba([string]$a, [string]$b) {
 	$names = @($b -split ' ' | Where-Object { $_ } | ForEach-Object { ($_ -split '=')[0] })

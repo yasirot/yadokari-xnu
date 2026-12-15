@@ -356,12 +356,33 @@ static volatile LONG64 pf_q_n, pf_q_t, pf_a_n, pf_a_t, pf_s_n, pf_s_t, pf_m_n, p
 		}                                                       \
 	} while (0)
 
+/*
+ * YDK_PERF: 4KB の切り出しを番地の帯ごとに数える (12-15。使い回した ydkproc でも切り出しが 1 プロセス約 110 回残る訳を探す):
+ * 0 = 4GB 未満、1 = 本体とヒープ [4GB, 0x600000000000)、2 = nano malloc [0x600000000000, 0x600040000000)、
+ * 3 = その上からスタックの下 [0x600040000000, 0x7ff000000000)、4 = スタックのあたり [0x7ff000000000, 0x7ff800000000)、
+ * 5 = 共有キャッシュと commpage [0x7ff800000000, ...)。[6..11] は同じ帯の physmem_map_in_ph (問わずに切り出す道) の分
+ */
+static volatile LONG64 pf_split_band[12];
+static void split_note(uint64_t va, int known)
+{
+	if (!ydk_perf)
+		return;
+	int b = va < 0x100000000ull ? 0 : va < 0x600000000000ull ? 1 : va < 0x600040000000ull ? 2 :
+		va < 0x7ff000000000ull ? 3 : va < 0x7ff800000000ull ? 4 : 5;
+	InterlockedIncrement64(&pf_split_band[b + (known ? 6 : 0)]);
+}
+
 void physmem_perf_dump(double tsc_per_us)
 {
 	eprintf("ydkd-xnu: perf: physmem_map の内訳 (回数 / 平均µs): VirtualQueryEx %lld / %.2f、64KB の placeholder %lld / %.2f、"
 		"切り出し %lld / %.2f、MapViewOfFile3 %lld / %.2f\n", (long long)pf_q_n, pf_q_n ? pf_q_t / tsc_per_us / pf_q_n : 0,
 		(long long)pf_a_n, pf_a_n ? pf_a_t / tsc_per_us / pf_a_n : 0, (long long)pf_s_n, pf_s_n ? pf_s_t / tsc_per_us / pf_s_n : 0,
 		(long long)pf_m_n, pf_m_n ? pf_m_t / tsc_per_us / pf_m_n : 0);
+	eprintf("ydkd-xnu: perf: 切り出しの帯 (問い合わせの道 / 問わずの道): 4GB 未満 %lld / %lld、本体とヒープ %lld / %lld、nano %lld / %lld、"
+		"その上 %lld / %lld、スタックのあたり %lld / %lld、共有キャッシュ %lld / %lld\n",
+		(long long)pf_split_band[0], (long long)pf_split_band[6], (long long)pf_split_band[1], (long long)pf_split_band[7],
+		(long long)pf_split_band[2], (long long)pf_split_band[8], (long long)pf_split_band[3], (long long)pf_split_band[9],
+		(long long)pf_split_band[4], (long long)pf_split_band[10], (long long)pf_split_band[5], (long long)pf_split_band[11]);
 	eprintf("ydkd-xnu: perf: physmem_unmap の VirtualQueryEx %lld 回、平均 %.2f µs\n", (long long)pf_u_n,
 		pf_u_n ? pf_u_t / tsc_per_us / pf_u_n : 0);
 	eprintf("ydkd-xnu: perf: kmap で同じものが置いてあって省いた %lld 回\n", (long long)kps_same);
@@ -430,6 +451,7 @@ static int to_placeholder(HANDLE p, uint8_t *va)
 		PF_T0();
 		BOOL ok = VirtualFreeEx(p, va, PG, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
 		PF_ADD(pf_s_n, pf_s_t);
+		split_note((uint64_t)(uintptr_t)va, 0);
 		if (!ok)
 			return -1;
 		st = trust ? 0 : page_state(p, va);
@@ -455,6 +477,7 @@ int32_t physmem_map_in_ph(HANDLE p, uint64_t va, uint64_t pa, uint32_t prot)
 		PF_T0();
 		BOOL ok = VirtualFreeEx(p, a, PG, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
 		PF_ADD(pf_s_n, pf_s_t);
+		split_note(va, 1);
 		if (!ok)
 			return -2;
 	}
@@ -566,6 +589,7 @@ int32_t physmem_map_new_64k(HANDLE p, uint64_t va, uint64_t pa, uint32_t prot)
 		PF_T0();
 		BOOL ok = VirtualFreeEx(p, a, PG, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
 		PF_ADD(pf_s_n, pf_s_t);
+		split_note(va, 1);
 		if (!ok)
 			return -2;
 	}
@@ -606,6 +630,7 @@ int32_t physmem_split_ph_by(HANDLE p, uint64_t va, uint64_t size, uint64_t piece
 		PF_T0();
 		BOOL ok = VirtualFreeEx(p, (void *)(uintptr_t)(va + o), piece, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
 		PF_ADD(pf_s_n, pf_s_t);
+		split_note(va + o, 1);
 		if (!ok)
 			return -1;
 	}
@@ -662,6 +687,15 @@ int32_t physmem_map(HANDLE p, uint64_t va, uint64_t pa, uint64_t size, uint32_t 
 			VirtualQueryEx(p, a, &mbi, sizeof mbi);
 			eprintf("ydkd-xnu: %p に置けない (err=%lu): 今ある領域 %p〜+%#llx state %#lx type %#lx protect %#lx\n",
 				(void *)a, e, mbi.BaseAddress, (unsigned long long)mbi.RegionSize, mbi.State, mbi.Type, mbi.Protect);
+			/* 12-15 の調べ: その 64KB の塊の中の領域を全部出す (塊の一部だけが空き (MEM_FREE) だと、そこには placeholder を作れない) */
+			for (uint8_t *q = (uint8_t *)((uintptr_t)a & ~(uintptr_t)0xffff), *qe = q + 0x10000; q < qe;) {
+				MEMORY_BASIC_INFORMATION m2 = {0};
+				if (VirtualQueryEx(p, q, &m2, sizeof m2) != sizeof m2 || !m2.RegionSize)
+					break;
+				eprintf("ydkd-xnu:   塊の中: %p〜+%#llx state %#lx type %#lx protect %#lx alloc %p allocprot %#lx\n", m2.BaseAddress,
+					(unsigned long long)m2.RegionSize, m2.State, m2.Type, m2.Protect, m2.AllocationBase, m2.AllocationProtect);
+				q = (uint8_t *)m2.BaseAddress + m2.RegionSize;
+			}
 			return -1;
 		}
 	}

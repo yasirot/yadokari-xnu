@@ -753,6 +753,10 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 			   /* iOS シミュレーターの process で、dyld_sim が貼った iPad の共有キャッシュにも影を置く (shadow_ydk.c の simshadow。
 			    * iPad の起動 29.3 / 29.7 → 21.4〜26.2 秒。12-11 に入れた) */
 			   L" ydk_simshadow=1"
+			   /* dyld_sim から見た macOS 側の libsystem_kernel / platform / pthread の st_dev を dyld_sim のものに合わせ、キャッシュの上書きと
+			    * 見られないようにする (user_ydk.c の sd_leave。xpcproxy_sim 1 回の読み / 書きのフォルト 547 / 574 → 84 / 102、
+			    * iPad の起動 28.3 → 23.5 / 25.2 秒。利用者「入れちゃっていいよ」12-15) */
+			   L" ydk_simdev=1"
 			   /* macOS の共有キャッシュを band に page-in し、影のファイルを使わない (band_ydk.c、パッチ 0040。ydkd-xnu の YDK_DSCBAND=1 と組。
 			    * 影の回と同じ条件で交互に測って同じ所: Safari 3.47 / 2.64 秒 (影 3.72 / 2.71)、umap 530 万 (影 538 万)。12-11) */
 			   L" ydk_band=1"

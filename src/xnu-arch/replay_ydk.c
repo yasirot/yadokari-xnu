@@ -68,6 +68,8 @@ extern int ydk_replay_sync_begin(pmap_t pmap);
 extern void ydk_replay_sync_flush(int slot, pmap_t pmap, uint64_t *vas, uint32_t n);
 extern void ydk_replay_sync_flush_ex(int slot, pmap_t pmap, uint64_t *vas, uint32_t n, int prefetch);
 extern void ydk_shadow_covers_batch(pmap_t pmap, const uint64_t *va_fl, uint32_t n, uint8_t *out);
+extern void ydk_tl_note(char kind, uint64_t a, uint64_t b); /* user_ydk.c: 調べの時系列 (ydk_tl の時だけ) */
+extern int ydk_tl_active(void);
 
 #define RP_CAP 384          /* 1 プロセスで覚えるフォルト */
 #define RP_SLOTS 64         /* 同時に記録するプロセス */
@@ -888,6 +890,7 @@ fork_start(task_t task, int32_t ppid)
 	int dslot = ydk_replay_sync_begin(pmap);
 	uint64_t done[RP_CAP + 1];
 	uint32_t ndone = 0;
+	ydk_tl_note('j', n, 0); /* 調べの時系列: vm_fault の前 (tlfork.py の X → j → k → x) */
 	for (uint32_t i = 0; i < n; i++) {
 		uint64_t a = va[i] & ~(uint64_t)PAGE_MASK, fl = va[i] & PAGE_MASK;
 		if (a == 0 || a >= RP_HI) {
@@ -932,6 +935,30 @@ fork_start(task_t task, int32_t ppid)
 	    vm_fault(map, 0x00007FFFFFE00000ull, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
 		done[ndone++] = 0x00007FFFFFE00000ull;
 	}
+	/*
+	 * 調べの時系列: vm_fault を終えてホストへまとめて置く前。b = 書きで解いたページ << 32 | 64KB の塊の数
+	 * (物理ページを続けて取り 64KB のビューで置けば MapViewOfFile3 がどれだけ減るかの見積もり。調べの時だけ数える)
+	 */
+	uint64_t kinfo = 0;
+	if (ydk_tl_active()) {
+		uint32_t nw = 0, nblk = 0;
+		for (uint32_t i = 0; i < n; i++) {
+			if ((va[i] & RP_W) && (va[i] & ~(uint64_t)PAGE_MASK) < RP_HI) {
+				nw++;
+			}
+		}
+		for (uint32_t i = 0; i < ndone; i++) {
+			uint32_t j = 0;
+			while (j < i && (done[j] >> 16) != (done[i] >> 16)) {
+				j++;
+			}
+			if (j == i) {
+				nblk++;
+			}
+		}
+		kinfo = ((uint64_t)nw << 32) | nblk;
+	}
+	ydk_tl_note('k', ndone, kinfo);
 	ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 1);
 }
 

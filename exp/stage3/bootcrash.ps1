@@ -1,12 +1,13 @@
-param([string]$BootArgs = '', [int]$Wait = 90)
+param([string]$BootArgs = '', [int]$Wait = 90, [ValidateSet('debug', 'veh', 'hybrid')][string]$Trap = 'debug')
 # フル起動で落ちたプロセスを数える (GUI の操作なし): ログイン (quit-run と同じ入力) して Dock が出てから $Wait 秒待ち、電源を切る
+# -Trap: トラップの受け方 (start-macos.ps1 の -Trap。12-15 に足した。todo の hybrid-promote)
 Set-Location G:\yadokari-xnu
 foreach ($l in Get-Content '.env') {
 	if ($l -match '^\s*user\s*=\s*(.*?)\s*$') { $env:YDK_INPUT_USER = $Matches[1] }
 	elseif ($l -match '^\s*pass\s*=\s*(.*?)\s*$') { $env:YDK_INPUT_PASS = $Matches[1] }
 }
 $t0 = Get-Date
-$a = @('-NoProfile', '-File', 'tools\start-macos.ps1', '-Fast', '-NoRestart')
+$a = @('-NoProfile', '-File', 'tools\start-macos.ps1', '-Fast', '-NoRestart', '-Trap', $Trap)
 if ($BootArgs) { $a += @('-BootArgs', "`"$BootArgs`"") }
 $p = Start-Process pwsh -ArgumentList $a -PassThru -WindowStyle Minimized
 Start-Sleep 5
