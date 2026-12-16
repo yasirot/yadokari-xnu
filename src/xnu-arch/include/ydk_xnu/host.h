@@ -18,7 +18,7 @@
 
 #define YDK_SYSV __attribute__((sysv_abi))
 
-#define YDK_HOST_OPS_VERSION 41
+#define YDK_HOST_OPS_VERSION 43
 
 /* CPU の数の上限 (XNU の x86 の MAX_CPUS と同じ) */
 #define YDK_MAX_CPUS 64
@@ -95,7 +95,6 @@ struct ydk_input_event; /* 版 19 (下) */
 struct ydk_shadow_desc; /* 版 24 (下) */
 
 struct ydk_share_req; /* 版 30 (下で定義) */
-struct ydk_disk_req; /* 版 37 (下で定義) */
 struct ydk_umap_ent; /* 版 41 (下で定義) */
 struct ydk_sh_units_req; /* 版 41 (下で定義) */
 struct ydk_host_ops {
@@ -383,39 +382,16 @@ struct ydk_host_ops {
 	 */
 	int32_t (YDK_SYSV *shadow_band)(int32_t sid, uint64_t gpa, uint64_t valid, uint32_t ngran, uint64_t maps);
 	/*
-	 * 版 37: 非同期ディスク I/O (ydk_disk_async=1/2。src/ydkd-xnu/hostdisk.c、src/xnu-arch/disk_ydk.c)。
-	 * disk_io_submit がホストのワーカーに I/O を投げて即座に 0 (満杯なら -2) を返し、XNU のスレッドは thread_block で
-	 * vCPU を解放して待つ。完了するとホストが *disk_mailbox を増やして CPU 0 を起こし、arch 層は割り込みで disk_io_poll
-	 * を引いてスレッドを起こす
-	 */
-	volatile int32_t *disk_mailbox;
-	int32_t (YDK_SYSV *disk_io_submit)(const struct ydk_disk_req *req);
-	int32_t (YDK_SYSV *disk_io_poll)(uint32_t *tag, int32_t *ret);
-	/*
-	 * 版 38: 無名メモリの Windows ネイティブ委譲 (ydk_win_anon=1。src/ydkd-xnu/uproc.c、src/xnu-arch/user_ydk.c)。
-	 * 純粋な MAP_PRIVATE | MAP_ANON 領域を ydkproc の VirtualAllocEx(MEM_RESERVE|MEM_COMMIT) に直接委譲する。
-	 * op は YDK_WANON_*
-	 */
-	int32_t (YDK_SYSV *win_anon)(uint32_t op, int32_t upid, uint64_t va, uint64_t size, uint64_t arg);
-	/*
 	 * 版 39 (起動の引数 ydk_kslot=1。todo の simcpu、12-13): upid / utid の枠の state の番地 (ushared.h の struct ydk_uslot の
 	 * 頭。その 20 バイト先が kernel_watching)。枠が無ければ NULL。host_call を通さずに直に呼ぶ (表を引くだけで Windows の
 	 * API を呼ばない)。arch 層の ydk_user_spin_take が、全部の CPU に共通の mailbox の数ではなく、走らせたスレッドの枠だけを見る
 	 */
 	volatile int32_t *(YDK_SYSV *uslot)(int32_t upid, int32_t utid);
 	/*
-	 * 版 39 (起動の引数 ydk_vpark。src/xnu-arch/vpark_ydk.c): 休む CPU の待ち。idle_wait と同じく ns まで (UINT64_MAX は
-	 * 時間切れなし) 待つが、ユーザーのトラップ (mailbox の数) を見張らず、全部の CPU に共通の起こし (wake_event) でも起きない。
-	 * cpu_wake (IPI) と時間切れでだけ戻る。勧めていない CPU がトラップの受け取りを取り合わないように
-	 */
-	void (YDK_SYSV *idle_park)(uint64_t ns);
-	/*
 	 * 版 40 (YDK_TRAP=hybrid の VEH 専用作り置きプール。12-14): flags に YDK_UCREATE_VEH (1) を渡すと
 	 * デバッガーなし (VEH 専用) の作り置きプール (UP_SPARE_VEH) から ydkproc を返す
 	 */
 #define YDK_UCREATE_VEH 1u
-/* 12-16 (ydk_keepro=1): 8 ビット目から上に fork の親の pid。前の同じ親の子が残した、読むだけのビューのある ydkproc を優先して返す */
-#define YDK_UCREATE_FORK_SHIFT 8
 	int32_t (YDK_SYSV *uproc_create_ex)(uint32_t flags);
 	/*
 	 * 版 41 (12-14):
@@ -424,8 +400,6 @@ struct ydk_host_ops {
 	 * - ushadow_sync_units: prof_place / hot_place の複数 2MB 単位を 1 回の host_call で一括確認・配置する
 	 */
 #define YDK_UMAP_F_PREFETCH 1u
-/* 12-16 (ydk_keepro=1): 置き終えた。残してあったビューのうち、ここまでに同じ物理ページと確かめなかったものを全部外す */
-#define YDK_UMAP_F_KEEP_DONE 2u
 	int32_t (YDK_SYSV *umap_batch)(int32_t upid, const struct ydk_umap_ent *ents, uint32_t n, uint32_t flags);
 	int32_t (YDK_SYSV *ushadow_sync_units)(const struct ydk_sh_units_req *req);
 };
@@ -450,15 +424,6 @@ struct ydk_sh_units_req {
 	uint8_t *holes;
 	int32_t *res;
 };
-
-/* 版 38: win_anon の操作 */
-#define YDK_WANON_ALLOC   1 /* [va, va+size) に VirtualAllocEx。arg = YDK_PROT_*。成功 0、衝突 -2 */
-#define YDK_WANON_FREE    2 /* [va, va+size) を解放 (全一致は MEM_RELEASE、部分は spill して MEM_RELEASE) */
-#define YDK_WANON_PROTECT 3 /* [va, va+size) の保護変更 (EXEC 含むなら spill して MEM_RELEASE)。arg = YDK_PROT_* */
-#define YDK_WANON_READ    4 /* [va, va+size) を arg (ホスト番地) へ読む。対象なら 0、対象外なら 1 */
-#define YDK_WANON_WRITE   5 /* arg (ホスト番地) から [va, va+size) へ書く。対象なら 0、対象外なら 1 */
-#define YDK_WANON_EVICT   6 /* [va, va+size) (両方 0 なら全チャンク) を spill して MEM_RELEASE */
-#define YDK_WANON_PULL    7 /* spill 済み 4KB を 1 枚取り出す (va に *out_va のホスト番地、arg に 4KB バッファ)。あれば 1、無ければ 0 */
 
 /*
  * 画面 (fb_pa) と起動時の kext (bootkexts_pa) は boot_args の 32 ビットの欄で渡すので、ホストは物理メモリの上端 (RAM
@@ -653,16 +618,6 @@ struct ydk_hdisk {
 	uint64_t size;          /* バイト数 (512 の倍数) */
 	uint32_t readonly;      /* 1 なら書けない (--disk=ファイル:ro) */
 	uint32_t flags;         /* 版 23: YDK_HDISK_* */
-};
-/* 版 37: 非同期ディスク I/O の要求 */
-struct ydk_disk_req {
-	uint32_t tag;
-	uint32_t idx;
-	uint32_t write;
-	uint32_t pad;
-	uint64_t off;
-	uint64_t buf;           /* ホストの番地 (ydk_host_addr) */
-	uint64_t len;
 };
 /* 版 23: disk_unmap で穴を開けられる (書けて、ホストのファイルが疎)。疎でないファイルに穴を開けると 0 を本当に書くので立てない */
 #define YDK_HDISK_UNMAP 1

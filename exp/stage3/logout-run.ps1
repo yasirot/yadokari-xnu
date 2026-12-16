@@ -1,5 +1,5 @@
 # ログアウトの後に loginwindow が起き直すかを見る起動 (todo の lwexec、パッチ 0044)。
-# tools/start-macos.ps1 -Fast で起こし、リポジトリの .env でログインし (quit-run.ps1 と同じ)、Dock の -Settle 秒後に:
+# tools/start-macos.ps1 で起こし、リポジトリの .env でログインし (quit-run.ps1 と同じ)、Dock の -Settle 秒後に:
 #   ⌥⇧⌘Q (確かめなしのログアウト) → 新しい loginwindow を待つ → もう一度ログイン → これを -Rounds 回 → システム終了 (S)。
 # 印 (12-13 の 181937 で手で回して確かめた形):
 #   - 「ydk_amfi: <pid> <名前> exec」はファイルごとに初めての exec でしか出ない。初めのログインの Dock にだけ使う
@@ -24,7 +24,7 @@ foreach ($l in Get-Content '.env') {
 	elseif ($l -match '^\s*pass\s*=\s*(.*?)\s*$') { $env:YDK_INPUT_PASS = $Matches[1] }
 }
 $old = @(Get-ChildItem 'build\logs\daily' -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
-$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Fast')
+$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path)
 if ($BootArgs) { $sa += @('-BootArgs', "`"$BootArgs`"") }
 $env:YDK_GUEST_RUN = '1'
 $proc = Start-Process pwsh -ArgumentList $sa -PassThru

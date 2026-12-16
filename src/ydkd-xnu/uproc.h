@@ -55,8 +55,6 @@ volatile int32_t *uproc_uslot(int32_t upid, int32_t utid); /* host ops 版 39 (y
 /* 共有キャッシュのビュー (host ops 版 24 の ushadow_sync、版 41 の ushadow_sync_units) */
 int32_t uproc_shadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va, uint64_t size, uint8_t *holes);
 int32_t uproc_shadow_sync_units(const struct ydk_sh_units_req *req);
-/* 版 38: 無名メモリの Windows ネイティブ委譲 (ydk_win_anon=1) */
-int32_t uproc_win_anon(uint32_t op, int32_t upid, uint64_t va, uint64_t size, uint64_t arg);
 void uproc_shadow_perf_dump(double tsc_per_us);
 /* YDK_DSCWS=1: 生きている全部の ydkproc の影のビューで触ったページを数えて出す (入力の項目 W<label>。shadow.h) */
 void uproc_dscws_scan(const char *label);

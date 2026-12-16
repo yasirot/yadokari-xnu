@@ -5,7 +5,7 @@
 #   pwsh -File exp\stage3\bootbench.ps1 -Label ssd-warm [-Image <イメージ>] [-Settle 60] [-BootArgs '<足す起動の引数>']
 # 結果は記録のフォルダの bench.txt と、build\logs\bench.tsv に 1 行。統合ログは R: (scratch) ではなく -UlogDir に写す
 param([Parameter(Mandatory)][string]$Label, [string]$Image = '', [int]$Settle = 60, [int]$MaxWait = 900,
-	[string]$UlogDir = '', [ValidateSet('debug', 'veh')][string]$Trap = 'debug', [string]$BootArgs = '', [switch]$Fast)
+	[string]$UlogDir = '', [ValidateSet('debug', 'veh')][string]$Trap = 'debug', [string]$BootArgs = '')
 $ErrorActionPreference = 'Stop'
 Set-Location (Resolve-Path "$PSScriptRoot\..\..")
 if (-not $Image) {
@@ -29,7 +29,6 @@ $old = @(Get-ChildItem 'build\logs\daily' -Directory -ErrorAction SilentlyContin
 $sm = (Resolve-Path 'tools\start-macos.ps1').Path
 $sa = @('-NoProfile', '-File', $sm, '-Perf', '-Image', "`"$Image`"", '-Trap', $Trap)
 if ($BootArgs) { $sa += @('-BootArgs', "`"$BootArgs`"") }
-if ($Fast) { $sa += '-Fast' }
 $proc = Start-Process pwsh -ArgumentList $sa -PassThru
 # 記録のフォルダと ydkd-xnu を待つ
 $log = $null; $t0 = $null

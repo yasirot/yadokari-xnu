@@ -53,6 +53,7 @@
 #include "../xnu-arch/include/ydk_xnu/host.h"
 #include "../xnu-arch/include/ydk_xnu/window.h"
 #include "elog.h"
+#include "defaults.h"
 
 #define SLOT_SPAN (64u << 10)
 #define MAX_MISSING 4096
@@ -959,12 +960,12 @@ enum { HC_WRITE, HC_TLS_SET, HC_HALT, HC_ADDR2SYM, HC_KMAP, HC_KUNMAP, HC_KPROTE
        HC_UTC_TIME, HC_USTOP, HC_HFILE_READ, HC_UFREE, HC_UBUSY, HC_DISK_IO, HC_PAGE_PATCH, HC_CPU_START, HC_CPU_WAKE,
        HC_CODE_INGEST, HC_NET_SEND, HC_NVRAM_IO, HC_DISK_UNMAP, HC_SHADOW_OPEN, HC_SHADOW_SAME, HC_USHADOW_SYNC, HC_SMC_IO,
        HC_UGETREGS, HC_GPU_CFG, HC_SHARE_CALL, HC_CLIP_CALL, HC_UDBG_SITE, HC_BLOB_GET, HC_BLOB_PUT, HC_SHADOW_BAND,
-       HC_DISK_IO_SUBMIT, HC_DISK_IO_POLL, HC_WIN_ANON, HC_UMAP_BATCH, HC_USHADOW_SYNC_UNITS, HC_COUNT };
+       HC_UMAP_BATCH, HC_USHADOW_SYNC_UNITS, HC_COUNT };
 static const char *const hc_names[HC_COUNT] = {"write", "tls_set", "halt", "addr2sym", "kmap", "kunmap", "kprotect",
 	"idle_wait", "uproc_create", "uproc_destroy", "umap", "uunmap", "uprotect", "urun", "upoll", "utake", "uthread_exit",
 	"cons_getc", "utc_time", "ustop", "hfile_read", "ufree", "ubusy", "disk_io", "page_patch", "cpu_start", "cpu_wake",
 	"code_ingest", "net_send", "nvram_io", "disk_unmap", "shadow_open", "shadow_same", "ushadow_sync", "smc_io", "ugetregs", "gpu_cfg",
-	"share_call", "clip_call", "udbg_site", "blob_get", "blob_put", "shadow_band", "disk_io_submit", "disk_io_poll", "win_anon",
+	"share_call", "clip_call", "udbg_site", "blob_get", "blob_put", "shadow_band",
 	"umap_batch", "ushadow_sync_units"};
 
 /* --nvram=ファイル: 再起動しても消えない NVRAM の像 (版 22) */
@@ -1336,7 +1337,6 @@ static void host_dispatch(void *p)
 	case HC_UFREE:
 	case HC_UBUSY:
 	case HC_UGETREGS:
-	case HC_WIN_ANON:
 		/* CPU のスレッドは CPU ごとの区間 (uproc.c の rd_sync)、ほかは共有の錠。upoll は全部の ydkproc を見るので 0 */
 		how = uproc_read_enter(cpu, h->op == HC_UPOLL ? 0 : (int32_t)(uint32_t)h->a);
 		locked = 1;
@@ -1522,23 +1522,6 @@ static void host_dispatch_body(struct host_call *h)
 		 * wake_event を鳴らさないので、終わってから数を読み直す (ushared.h の YDK_SPIN_US)。空回りしている CPU の数を
 		 * 数える (どれか 1 つでも空回りしていれば、ydkproc は鳴らさない)
 		 */
-		/*
-		 * 休む vCPU (host ops 版 39 の idle_park。arch 層の ydk_vpark で勧めていない CPU): ユーザーのトラップの数を見張らず、
-		 * 全部の CPU に共通の wake_event でも起きない。自分あての起こし (cpu_wake の IPI) と時間切れでだけ起きる
-		 */
-		if (h->b) {
-			uint64_t pt1 = ydk_perf ? __rdtsc() : 0;
-			DWORD pwr = WaitForSingleObject(hc->wake, ms);
-			InterlockedExchange(&hc->idle, 0);
-			InterlockedExchange(&hc->kick, 0);
-			if (ydk_perf) {
-				pi->n_block++;
-				pi->block_tsc += __rdtsc() - pt1;
-				pi->n_wake_cpu += pwr == WAIT_OBJECT_0;
-				pi->n_timeout += pwr == WAIT_TIMEOUT;
-			}
-			break;
-		}
 		volatile int32_t *mbc = uproc_mailbox();
 		/* 環境変数 YDK_IDLESPIN_US=µs: この空回りの長さ (既定 YDK_SPIN_US。0 で空回りせずにすぐ眠る。todo の simcpu の切り分け、12-13) */
 		static int64_t idle_spin_us = -1;
@@ -1724,15 +1707,6 @@ static void host_dispatch_body(struct host_call *h)
 	case HC_SHADOW_BAND:
 		h->ret = shadow_band((int32_t)(uint32_t)h->a, h->b, h->c, (uint32_t)(h->a >> 32), h->d);
 		break;
-	case HC_DISK_IO_SUBMIT:
-		h->ret = (int64_t)hostdisk_io_submit((const struct ydk_disk_req *)(uintptr_t)h->a);
-		break;
-	case HC_DISK_IO_POLL:
-		h->ret = (int64_t)hostdisk_io_poll((uint32_t *)(uintptr_t)h->a, (int32_t *)(uintptr_t)h->b);
-		break;
-	case HC_WIN_ANON:
-		h->ret = (int64_t)uproc_win_anon((uint32_t)(h->a >> 32), (int32_t)(uint32_t)h->a, h->b, h->c, h->d);
-		break;
 	case HC_CLIP_CALL:
 		h->ret = hostclip_call((uint32_t)h->a, (char *)(uintptr_t)h->b, h->c, (uint64_t *)(uintptr_t)h->d);
 		break;
@@ -1806,12 +1780,6 @@ static int32_t YDK_SYSV host_kprotect(uint64_t va, uint64_t size, uint32_t prot)
 static void YDK_SYSV host_idle_wait(uint64_t ns)
 {
 	host_call(HC_IDLE_WAIT, ns, 0, 0, 0);
-}
-
-/* host ops 版 39: 休む vCPU の待ち (ydk_vpark。HC_IDLE_WAIT の b = 1) */
-static void YDK_SYSV host_idle_park(uint64_t ns)
-{
-	host_call(HC_IDLE_WAIT, ns, 1, 0, 0);
 }
 
 /* SMC のポート (版 25。--smc-keys。hostsmc.c の手順の中で記録を書くので、ホストのスタックで) */
@@ -2023,23 +1991,6 @@ static int32_t YDK_SYSV host_disk_unmap(uint32_t idx, uint64_t off, uint64_t len
 static int32_t YDK_SYSV host_disk_io(uint32_t idx, uint32_t write, uint64_t off, uint64_t buf, uint64_t len)
 {
 	return (int32_t)host_call5(HC_DISK_IO, idx, write, off, buf, len);
-}
-
-/* 非同期ディスク I/O (版 37。hostdisk.c) */
-static int32_t YDK_SYSV host_disk_io_submit(const struct ydk_disk_req *req)
-{
-	return (int32_t)host_call(HC_DISK_IO_SUBMIT, (uint64_t)(uintptr_t)req, 0, 0, 0);
-}
-
-static int32_t YDK_SYSV host_disk_io_poll(uint32_t *tag, int32_t *ret)
-{
-	return (int32_t)host_call(HC_DISK_IO_POLL, (uint64_t)(uintptr_t)tag, (uint64_t)(uintptr_t)ret, 0, 0);
-}
-
-/* 無名メモリの Windows ネイティブ委譲 (版 38。uproc.c) */
-static int32_t YDK_SYSV host_win_anon(uint32_t op, int32_t upid, uint64_t va, uint64_t size, uint64_t arg)
-{
-	return (int32_t)host_call(HC_WIN_ANON, (uint64_t)(uint32_t)upid | ((uint64_t)op << 32), va, size, arg);
 }
 
 static int32_t YDK_SYSV host_hfile_read(uint32_t idx, uint64_t off, void *buf, uint64_t len)
@@ -2692,6 +2643,7 @@ int main(int argc, char **argv)
 	int kextdirs = 0, no_kexts = 0;
 	uint64_t mem_mb = 1024;
 	uint32_t test = YDK_TEST_NONE;
+	defaults_env(); /* いつもの形の環境変数 (defaults.c)。ほかのどの getenv よりも先に */
 	const char *perf_env = getenv("YDK_PERF");
 	ydk_perf = perf_env && *perf_env == '1';
 	/* 窓を最小化しても遅くならないように (uproc.c の uproc_no_throttle) */
@@ -3118,7 +3070,7 @@ int main(int argc, char **argv)
 		.tls_set = host_tls_set,
 		.halt = host_halt,
 		.addr2sym = host_addr2sym,
-		.cmdline = cmdline,
+		.cmdline = test == YDK_TEST_BOOT ? defaults_boot_args(cmdline) : cmdline,
 		.phys_size = physmem_size(),
 		.image_base = (uint64_t)img.base,
 		.image_size = image_hi - (uint64_t)img.base,
@@ -3177,18 +3129,12 @@ int main(int argc, char **argv)
 		.udbg_site = host_udbg_site,
 		.blob_get = host_blob_get,
 		.blob_put = host_blob_put,
-		.disk_mailbox = hostdisk_mailbox(),
-		.disk_io_submit = host_disk_io_submit,
-		.disk_io_poll = host_disk_io_poll,
-		.win_anon = host_win_anon,
 		.uslot = host_uslot,
-		.idle_park = host_idle_park,
 		.uproc_create_ex = host_uproc_create_ex,
 		.umap_batch = host_umap_batch,
 		.ushadow_sync_units = host_ushadow_sync_units,
 	};
 	hostinput_init(input_wake);
-	hostdisk_set_wake(input_wake);
 	hostclip_start();
 	hostinput_ime_start();
 	hostfb_info(&ops.fb_pa, &ops.fb_width, &ops.fb_height, &ops.fb_rowbytes);

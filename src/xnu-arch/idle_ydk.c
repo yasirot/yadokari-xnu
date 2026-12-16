@@ -29,7 +29,6 @@ extern int rtclock_intr(x86_saved_state_t *tregs);
 extern void ydk_dump_threads(const char *why);
 extern int ydk_user_pending(void);
 extern int ydk_user_before_halt(void);
-extern bool ydk_vpark_parked(void); /* vpark_ydk.c */
 extern void ydk_user_poll(void);
 extern volatile int ydk_ipi_pending[MAX_CPUS]; /* mp_ydk.c */
 extern int cpu_signal_handler(x86_saved_state_t *regs);
@@ -41,8 +40,6 @@ extern int ydk_gpu_pending(void); /* gpu_ydk.c */
 extern void ydk_gpu_intr(void);
 extern int ydk_dscfill_pending(void); /* dscfill_ydk.c */
 extern void ydk_dscfill_intr(void);
-extern int ydk_disk_pending(void); /* disk_ydk.c */
-extern void ydk_disk_intr(void);
 
 /* 配っている最中 (配る処理の中で割り込みを許し直しても、もう一度配らない) */
 static bool ydk_in_timer_intr[MAX_CPUS];
@@ -77,11 +74,8 @@ ydk_timer_check(void)
 	}
 	uint64_t dl = ydk_timer_deadline[cpu];
 	bool timer_due = dl != 0 && mach_absolute_time() >= dl;
-	/*
-	 * ユーザーのプロセス (ydkproc) から届いたトラップも、同じ割り込みとして配る (user_ydk.c)。休む CPU (vpark_ydk.c。勧めて
-	 * いない CPU) は受け取りに行かない
-	 */
-	bool user_due = !ydk_vpark_parked() && ydk_user_pending();
+	/* ユーザーのプロセス (ydkproc) から届いたトラップも、同じ割り込みとして配る (user_ydk.c) */
+	bool user_due = ydk_user_pending();
 	bool ipi_due = ydk_ipi_pending[cpu] != 0;
 	/* ホストのウィンドウの入力 (キーボードとマウス。input_ydk.c) も同じ割り込みとして配る */
 	bool input_due = ydk_input_pending();
@@ -91,9 +85,7 @@ ydk_timer_check(void)
 	bool gpu_due = ydk_gpu_pending();
 	/* 共有キャッシュの中身を読む頼み (dscfill_ydk.c) も */
 	bool dsc_due = ydk_dscfill_pending();
-	/* 非同期ディスク I/O の完了 (disk_ydk.c) も */
-	bool disk_due = ydk_disk_pending();
-	if (ydk_in_timer_intr[cpu] || (!timer_due && !user_due && !ipi_due && !input_due && !net_due && !gpu_due && !dsc_due && !disk_due)) {
+	if (ydk_in_timer_intr[cpu] || (!timer_due && !user_due && !ipi_due && !input_due && !net_due && !gpu_due && !dsc_due)) {
 		return;
 	}
 	ydk_in_timer_intr[cpu] = true;
@@ -137,9 +129,6 @@ ydk_timer_check(void)
 	if (dsc_due) {
 		ydk_dscfill_intr();
 	}
-	if (disk_due) {
-		ydk_disk_intr();
-	}
 
 	cdp->cpu_int_state = old_state;
 	cdp->cpu_interrupt_level--;
@@ -172,13 +161,11 @@ void
 ydk_cpu_halt(void)
 {
 	ydk_dump_if_requested();
-	/* 休む CPU (vpark_ydk.c): トラップを見張らない待ち。IPI (勧めが戻った時やスレッドを回された時) と自分のタイマーでだけ起きる */
-	bool parked = ydk_vpark_parked();
 	/*
 	 * syscall の速い経路で utake だけで受け取った後なら、眠らずに upoll を一度呼んで戻る (user_ydk.c の
 	 * took_since_poll。ホストの idle_wait が比べる数をそろえる。起こしたスレッドがあれば、アイドルのループが走らせる)
 	 */
-	if (!parked && ydk_user_before_halt()) {
+	if (ydk_user_before_halt()) {
 		ydk_timer_check();
 		(void)ml_set_interrupts_enabled(TRUE);
 		return;
@@ -198,9 +185,9 @@ ydk_cpu_halt(void)
 			dumped = true;
 			ydk_dump_threads("idle with no timer");
 		}
-		(parked ? ydk_host->idle_park : ydk_host->idle_wait)(UINT64_MAX);
+		ydk_host->idle_wait(UINT64_MAX);
 	} else if (dl > now) {
-		(parked ? ydk_host->idle_park : ydk_host->idle_wait)(dl - now);
+		ydk_host->idle_wait(dl - now);
 	}
 	ydk_dump_if_requested();
 	ydk_timer_check();

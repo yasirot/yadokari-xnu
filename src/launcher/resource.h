@@ -4,7 +4,6 @@
 
 #define IDC_IMAGE 1001
 #define IDC_IMAGE_BROWSE 1002
-#define IDC_FAST 1003
 #define IDC_GPU 1004
 #define IDC_NORESTART 1005
 #define IDC_REALAMFI 1006

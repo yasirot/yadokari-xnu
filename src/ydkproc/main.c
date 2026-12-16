@@ -469,9 +469,7 @@ struct ydk_sysblk {
 	uint8_t *xsave;         /* 24: xsave の置き場 (64 の倍数) */
 	int idx;                /* 32 */
 	int local_ok;           /* 36: sys_slow(3) がローカルで完結したら 1 */
-	uint32_t learn_sc;      /* 40: XNU から戻ったらキャッシュに覚える syscall 番号 */
-	uint32_t ul_wake_all;   /* 44: sys_slow(3) の ulock_wake で、同じアドレスのローカルの待ちを全部起こしてから XNU へも渡す */
-	uint64_t cached_tid;    /* 48: thread_selfid のキャッシュ (0 は未学習) */
+	uint32_t ul_wake_all;   /* 40: sys_slow(3) の ulock_wake で、同じアドレスのローカルの待ちを全部起こしてから XNU へも渡す */
 };
 _Static_assert(offsetof(struct ydk_uslot, regs) == 40, "ydk_uslot.regs");
 _Static_assert(offsetof(struct ydk_uslot, kernel_watching) == 20 && offsetof(struct ydk_uslot, addr) == 24, "ydk_uslot.kernel_watching");
@@ -493,10 +491,6 @@ static nt_wait_fn nt_wait;
 static wait_on_addr_fn fn_wait_on_addr;
 static wake_by_addr_fn fn_wake_single;
 static wake_by_addr_fn fn_wake_all;
-
-/* プロセス内不変メタデータ syscall キャッシュ (YDK_SYSCALL_CACHE=1/2) */
-static volatile uint32_t sc_mask;
-static uint64_t sc_vals[8]; /* 0:pid, 1:ppid, 2:uid, 3:euid, 4:gid, 5:egid, 6:issetugid */
 
 /* プロセス内 ulock 待機ハッシュバケット (YDK_ULOCK_LOCAL=1/2) */
 #define ULOCK_BUCKETS 4096
@@ -592,13 +586,12 @@ ulock_set_ret(struct ydk_uslot *s, uint32_t op, int64_t val, int err)
 }
 
 /*
- * XNU に送る前にプロセス内で完結できる syscall を試す (YDK_SYSCALL_CACHE / YDK_ULOCK_LOCAL)。
+ * XNU に送る前にプロセス内で完結できる syscall を試す (YDK_ULOCK_LOCAL)。
  * 戻り値: 0 = 通常通り XNU へ、1 = プロセス内で即完結、2 = xsave 内で sys_slow(b, 3) を呼ぶ
  */
 GRO int sys_try_local(struct ydk_sysblk *b)
 {
 	struct ydk_uslot *s = b->slot;
-	b->learn_sc = 0;
 	b->local_ok = 0;
 	b->ul_wake_all = 0;
 	uint64_t num = s->regs.gpr[0];
@@ -606,50 +599,7 @@ GRO int sys_try_local(struct ydk_sysblk *b)
 		return 0;
 	uint32_t no = (uint32_t)(num & 0xffffffu);
 
-	/* 1. 不変メタデータキャッシュ (YDK_SYSCALL_CACHE=1/2) */
-	uint32_t scc = sh->sc_cache;
-	if (scc) {
-		int ci = -1;
-		switch (no) {
-		case 20:  ci = 0; break; /* getpid */
-		case 39:  if (scc >= 2) ci = 1; break; /* getppid */
-		case 24:  ci = 2; break; /* getuid */
-		case 25:  ci = 3; break; /* geteuid */
-		case 47:  ci = 4; break; /* getgid */
-		case 43:  ci = 5; break; /* getegid */
-		case 327: ci = 6; break; /* issetugid */
-		case 372: /* thread_selfid (スレッド固有) */
-			if (s->fresh_fp)
-				b->cached_tid = 0; /* 使い回した Windows のスレッドの新しいゲストのスレッド (sys_done で fresh_fp を下ろす前) */
-			if (b->cached_tid) {
-				s->regs.gpr[0] = b->cached_tid;
-				s->regs.rflags = (s->regs.rflags & 0x240cd4u) | 0x202u;
-				s->n_local_sc++;
-				return 1;
-			}
-			b->learn_sc = 372;
-			return 0;
-		case 23: case 183: case 181: case 182: case 126: case 127: /* set*uid / set*gid */
-		case 59: case 244: case 66: /* execve / posix_spawn / vfork */
-			__atomic_store_n(&sc_mask, 0, __ATOMIC_RELEASE);
-			return 0;
-		default:
-			break;
-		}
-		if (ci >= 0) {
-			uint32_t m = __atomic_load_n(&sc_mask, __ATOMIC_ACQUIRE);
-			if (m & (1u << ci)) {
-				s->regs.gpr[0] = sc_vals[ci];
-				s->regs.rflags = (s->regs.rflags & 0x240cd4u) | 0x202u;
-				s->n_local_sc++;
-				return 1;
-			}
-			b->learn_sc = no;
-			return 0;
-		}
-	}
-
-	/* 2. プロセス内 ulock (YDK_ULOCK_LOCAL=1、3) */
+	/* プロセス内 ulock (YDK_ULOCK_LOCAL=1、3) */
 	uint32_t ul = sh->ulock_local;
 	if (!ul || !fn_wait_on_addr || !fn_wake_single || !fn_wake_all)
 		return 0;
@@ -925,27 +875,12 @@ GRO void sys_done(struct ydk_sysblk *b)
 		s->t_post = 0;
 	}
 	s->n_fast++;
-	if (b->learn_sc && !(s->regs.rflags & 1u)) {
-		uint32_t lsc = b->learn_sc;
-		b->learn_sc = 0;
-		if (lsc == 372) {
-			b->cached_tid = s->regs.gpr[0];
-		} else {
-			int ci = lsc == 20 ? 0 : lsc == 39 ? 1 : lsc == 24 ? 2 : lsc == 25 ? 3 :
-				 lsc == 47 ? 4 : lsc == 43 ? 5 : lsc == 327 ? 6 : -1;
-			if (ci >= 0) {
-				sc_vals[ci] = s->regs.gpr[0];
-				__atomic_fetch_or(&sc_mask, 1u << ci, __ATOMIC_RELEASE);
-			}
-		}
-	}
 	/* CF、PF、AF、ZF、SF、DF、OF と AC、ID (TF と特権の印は入れない。IF は popfq では変わらない) */
 	s->regs.rflags = (s->regs.rflags & 0x240cd5u) | 0x202u;
 	__asm__ volatile("movq %0, %%gs:0x1678" : : "r"(s->regs.gsbase) : "memory");
 	if (s->fresh_fp) {
 		/* 使い回したスレッド: 前のゲストのスレッドの浮動小数点の状態を持ち越さない (新しいスレッドは初めの形で始まる) */
 		s->fresh_fp = 0;
-		b->cached_tid = 0;
 		__asm__ volatile("xrstor64 (%0)" : : "r"(fresh_xsave), "a"(-1), "d"(-1) : "memory");
 	}
 }
@@ -1064,10 +999,6 @@ static void sys_thread_setup(int idx, uint64_t hstack_top)
 	b->hstack = hstack_top & ~(uint64_t)15;
 	b->spin_ticks = sys_spin_ticks;
 	b->idx = idx;
-	/* 枠は前のゲストのスレッドが使っていたかもしれない: thread_selfid のキャッシュを持ち越さない (12-12。前のスレッドの id を返し、
-	 * 2 本のスレッドが同じ id になっていた) */
-	b->cached_tid = 0;
-	b->learn_sc = 0;
 	if (!b->xsave) {
 		uint8_t *x = VirtualAlloc(NULL, (xsave_size + 4095) & ~4095u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 		if (!x) {

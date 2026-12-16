@@ -18,7 +18,7 @@ extern "C" {
 
 struct cfg {
 	wchar_t image[MAX_PATH];
-	int fast, gpu, no_restart, real_amfi, real_sbx, cpus, mem, clipboard;
+	int gpu, no_restart, real_amfi, real_sbx, cpus, mem, clipboard;
 	int share_on, share_write;
 	wchar_t share[MAX_PATH], share_name[64];
 	int drives_on, share_net;

@@ -46,7 +46,6 @@
 #include <vm/vm_shared_region_xnu.h>
 #include <vm/vm_shared_region_internal.h>
 #include <vm/vm_object_internal.h> /* simshadow: 地図の項目の object がファイルのものか */
-#include <vm/vm_page_internal.h>   /* Phase 1a: page の持ち主の object */
 #include <kern/misc_protos.h>      /* copyin */
 #include <ydk_xnu/host.h>
 #include <ydk_xnu/window.h>
@@ -121,17 +120,6 @@ struct ydk_shadow_pm {
 	uint8_t prof_done; /* ydk_shadow_byname: 名前の表の単位をまとめて置いた */
 	uint8_t dropped;   /* drop_all で影をやめた (全部が穴、ビューは外した)。simshadow が別の影を置き直してよい印 */
 	uint8_t nsim;      /* simshadow がこの pmap に置いた回数 (SIM_REPLACE まで。欄を新しい pmap に取った時に 0) */
-	/*
-	 * Phase 1a の validity の dry-run (ydk_sptab=1): この process で shared page table の答えが使えない所 (4KB の page index)。
-	 * sp_all は全部使えない、sp_r は remove / protect で落とした範囲 (8 個まで。溢れたら sp_all)、sp_inv は 1 page ずつの集合
-	 * (page fault の入口と出口で足す。kalloc なので sync の錠の外で作る)
-	 */
-	uint8_t sp_all;
-	uint8_t sp_nr;
-	struct {
-		uint64_t lo, hi;
-	} sp_r[8];
-	struct sp_inv *sp_inv;
 	uint8_t holes[SH_MAX_GRAN / 8];
 	/*
 	 * arch 層が自分で開けた穴 (set_hole。私的な写し、保護の変更、影をやめた時など)。holes にはホストが足した穴 (Windows が使っている所、
@@ -360,10 +348,6 @@ extern void proc_selfname(char *buf, int size);
 static void drop_all(struct ydk_shadow_pm *s, uint64_t lo, uint64_t hi, uint32_t n, int whole_remove);
 static int sim_on(void);
 static void sim_maybe_attach(pmap_t pmap, uint64_t va);
-static void sp_dump(void);
-static void sp_reset(struct ydk_shadow_pm *s);
-static void sp_cut(struct ydk_shadow_pm *s, uint64_t start, uint64_t end);
-static void sp_destroyed(struct ydk_shadow_pm *s);
 /* 今の cut を呼んだ口 (drop_all の行に出す。調べるため。別の pmap と競っても行が混ざるだけ) */
 static const char *volatile sh_cut_why = "?";
 
@@ -567,17 +551,6 @@ drop_all(struct ydk_shadow_pm *s, uint64_t lo, uint64_t hi, uint32_t n, int whol
  * 違っていて穴を開けた (va を含む粒は写し終えた) なら 2 で、*next に続きの番地を返す
  */
 int ydk_shadow_take(struct ydk_shadow_pm *s, uint64_t va, uint64_t pte, uint64_t *next);
-bool ydk_shadow_in_chunk(const struct ydk_shadow_pm *s, uint64_t va);
-bool
-ydk_shadow_in_chunk(const struct ydk_shadow_pm *s, uint64_t va)
-{
-	if (s == NULL) {
-		return false;
-	}
-	uint64_t c0 = va & ~0xffffull;
-	return c0 + 0x10000ull > s->lo && c0 < s->hi;
-}
-
 int
 ydk_shadow_take(struct ydk_shadow_pm *s, uint64_t va, uint64_t pte, uint64_t *next)
 {
@@ -687,7 +660,6 @@ void ydk_shadow_prof_save(void);
 void
 ydk_shadow_prof_save(void)
 {
-	sp_dump(); /* Phase 1a の数 (ydk_sptab=1 の時だけ) */
 	sc_dump(); /* simshadow の process で外した呼び出し (ydk_simcut=1 の時だけ) */
 	extern void ydk_band_dump(void);
 	ydk_band_dump(); /* band_ydk.c (ydk_band=1 の時だけ) */
@@ -1182,7 +1154,6 @@ place(pmap_t pmap, int32_t upid, int sidx, uint64_t slide, const struct sh_bad *
 	s->dead = 0;
 	s->prof_done = 0;
 	s->dropped = 0;
-	sp_reset(s); /* Phase 1a: 置き直しで影 (sid) が変わるので、使えない所の印も新しく */
 	s->nholes = s->ncuts = 0;
 	memset(s->holes, 0, sizeof(s->holes));
 	memset(s->own, 0, sizeof(s->own));
@@ -1797,476 +1768,6 @@ sim_maybe_attach(pmap_t pmap, uint64_t va)
 	}
 }
 
-/*
- * Phase 1a: shared page table の dry-run (起動の引数 ydk_sptab=1。既定 0。internal/todo/plan-sharedtable-2026-12-11.md)。
- * shared cache の範囲の read の page fault について、XNU に聞かずに答えられたか (table が当たったか) と、答えが XNU と同じかを数える。
- * map の挙動は変えない。table: shadow の sid ごとに、cache のスライド前の番地の 4KB ごとの物理ページ番号 (0 は無い)。入れるのは、
- * XNU が read fault を解いた後の page が「plain」(page の持ち主の object が外の pager (ファイルか shared region の pager) で、
- * private な COW の写しでない) の時だけ。判定は PTE の保護でなく、vm_map → object の連なり → vm_page で行う (fixup の後に r-- に
- * 戻した private page が read-only で入ってくるため)
- */
-struct ydk_sp_tok {
-	int sidx;
-	uint64_t idx;
-	uint32_t pred;
-	int valid; /* この process で table の答えを使ってよいか (validity の dry-run の判定) */
-};
-static int sp_on_flag = -1;
-extern int ydk_sp_measure; /* user_ydk.c: umap の時間を CPU ごとに足す */
-/*
- * table は 1 GB の region ごと (cache の address の幅は macOS で約 26 GB、iPad で約 22 GB あり、1 本の配列だと大きい)。
- * region の table (262,144 個 × 4 バイト = 1 MB) は、その region で初めて read fault が来た時に作る
- */
-#define SP_REG_SHIFT 30
-#define SP_MAX_REG 32
-static struct {
-	uint32_t *reg[SP_MAX_REG];
-	uint64_t lo, nreg;
-	int ready;
-	volatile uint64_t nregs_alloc;
-	volatile uint64_t filled;
-	volatile uint64_t faults, hit, same, priv, fail, padiff, unknown, miss, recorded, pa_changed;
-	volatile uint64_t hit_ns, hit_umap_ns, hit_umap_ok, miss_ns, hit_umap_calls;
-	/* validity の dry-run: hit ∧ 使える ∧ 同じ / hit ∧ 使える ∧ 違う (誤答。0 が合格の線) / hit ∧ 使えない ∧ 同じ (逃した) / hit ∧ 使えない ∧ 違う (避けた) */
-	volatile uint64_t v_same, v_bad, iv_same, iv_bad;
-} sptab[SH_MAX_SIDS];
-
-static int
-sp_on(void)
-{
-	if (sp_on_flag < 0) {
-		uint32_t v = 0;
-		(void)PE_parse_boot_argn("ydk_sptab", &v, sizeof(v));
-		sp_on_flag = v != 0;
-		if (sp_on_flag) {
-			ydk_sp_measure = 1;
-			kprintf("ydk: sptab: ydk_sptab=1 (dry-run of the shared page table; mappings are not changed)\n");
-		}
-	}
-	return sp_on_flag;
-}
-
-#define SP_REG_PAGES (1u << (SP_REG_SHIFT - 12))
-
-/* sid の範囲を決める (desc の mapping の一番下から一番上まで。DATA と __DATA_CONST はその間にある) */
-static int
-sp_range(int sidx)
-{
-	if (__atomic_load_n(&sptab[sidx].ready, __ATOMIC_ACQUIRE)) {
-		return sptab[sidx].ready > 0;
-	}
-	const struct ydk_shadow_desc *d = &sids[sidx].d;
-	uint64_t lo = UINT64_MAX, hi = 0;
-	for (uint32_t i = 0; i < d->nmaps; i++) {
-		lo = d->maps[i].addr < lo ? d->maps[i].addr : lo;
-		hi = d->maps[i].addr + d->maps[i].size > hi ? d->maps[i].addr + d->maps[i].size : hi;
-	}
-	lo &= ~((1ull << SP_REG_SHIFT) - 1);
-	uint64_t nreg = hi > lo ? (hi - lo + (1ull << SP_REG_SHIFT) - 1) >> SP_REG_SHIFT : 0;
-	lck_mtx_lock(&ydk_shadow_mtx);
-	if (!sptab[sidx].ready) {
-		sptab[sidx].lo = lo;
-		sptab[sidx].nreg = nreg <= SP_MAX_REG ? nreg : 0;
-		__atomic_store_n(&sptab[sidx].ready, sptab[sidx].nreg ? 1 : -1, __ATOMIC_RELEASE);
-		kprintf("ydk: sptab: sid %d range %#llx-%#llx (%llu regions of 1 GB)%s\n", sids[sidx].sid, (unsigned long long)lo,
-		    (unsigned long long)hi, (unsigned long long)nreg, nreg <= SP_MAX_REG ? "" : " (too many; not tracked)");
-	}
-	lck_mtx_unlock(&ydk_shadow_mtx);
-	return sptab[sidx].ready > 0;
-}
-
-/* region r の table (無ければ作る。錠なしの fault の入口から呼ぶ。Z_WAITOK) */
-static uint32_t *
-sp_reg(int sidx, uint64_t r)
-{
-	uint32_t *p = __atomic_load_n(&sptab[sidx].reg[r], __ATOMIC_ACQUIRE);
-	if (p != NULL) {
-		return p;
-	}
-	uint32_t *n = kalloc_data((vm_size_t)SP_REG_PAGES * sizeof(uint32_t), Z_WAITOK | Z_ZERO);
-	if (n == NULL) {
-		return NULL;
-	}
-	uint32_t *z = NULL;
-	if (__atomic_compare_exchange_n(&sptab[sidx].reg[r], &z, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		__atomic_fetch_add(&sptab[sidx].nregs_alloc, 1, __ATOMIC_RELAXED);
-		return n;
-	}
-	kfree_data(n, (vm_size_t)SP_REG_PAGES * sizeof(uint32_t));
-	return z;
-}
-
-/* t->idx の table の欄 (region は t->idx の上の bits) */
-static inline uint32_t *
-sp_slot(int sidx, uint64_t idx)
-{
-	uint32_t *p = __atomic_load_n(&sptab[sidx].reg[idx / SP_REG_PAGES], __ATOMIC_ACQUIRE);
-	return p != NULL ? &p[idx % SP_REG_PAGES] : NULL;
-}
-
-/*
- * process ごとの使えない所 (validity の dry-run)。page index (sid の table の番号) の集合を open addressing で持つ。0 は空き、
- * 入れるのは index + 1。4 分の 3 を超えたら sp_all (全部使えない) にする。gran は 64KB の granule の数 (足す時に、同じ granule の
- * ほかの page がまだ無ければ 1 足す)
- */
-#define SP_INV_CAP 4096u
-struct sp_inv {
-	volatile uint32_t n, gran;
-	volatile uint32_t h[SP_INV_CAP];
-};
-static volatile uint64_t sp_procs, sp_procs_all, sp_inv_pages, sp_inv_grans, sp_inv_max, sp_ranges;
-static volatile uint64_t sp_log_n;
-
-static int
-sp_inv_has(const struct sp_inv *v, uint32_t idx)
-{
-	uint32_t key = idx + 1, h = (idx * 2654435761u) & (SP_INV_CAP - 1);
-	for (uint32_t k = 0; k < SP_INV_CAP; k++) {
-		uint32_t x = __atomic_load_n(&v->h[(h + k) & (SP_INV_CAP - 1)], __ATOMIC_RELAXED);
-		if (x == key) {
-			return 1;
-		}
-		if (x == 0) {
-			return 0;
-		}
-	}
-	return 0;
-}
-
-/* 錠の外 (page fault の入口と出口) からだけ呼ぶ (kalloc するので) */
-static void
-sp_inv_add(struct ydk_shadow_pm *s, uint64_t idx64)
-{
-	if (s->sp_all || idx64 >= 0xfffffffeull) {
-		s->sp_all = 1;
-		return;
-	}
-	uint32_t idx = (uint32_t)idx64;
-	struct sp_inv *v = __atomic_load_n(&s->sp_inv, __ATOMIC_ACQUIRE);
-	if (v == NULL) {
-		struct sp_inv *nv = kalloc_data(sizeof(*nv), Z_WAITOK | Z_ZERO);
-		if (nv == NULL) {
-			s->sp_all = 1;
-			return;
-		}
-		struct sp_inv *z = NULL;
-		if (__atomic_compare_exchange_n(&s->sp_inv, &z, nv, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-			v = nv;
-		} else {
-			kfree_data(nv, sizeof(*nv));
-			v = z;
-		}
-	}
-	if (sp_inv_has(v, idx)) {
-		return;
-	}
-	if (v->n >= SP_INV_CAP * 3 / 4) {
-		s->sp_all = 1;
-		return;
-	}
-	int newgran = 1;
-	for (uint32_t k = idx & ~15u; k < (idx & ~15u) + 16 && newgran; k++) {
-		newgran = !sp_inv_has(v, k);
-	}
-	uint32_t key = idx + 1, h = (idx * 2654435761u) & (SP_INV_CAP - 1);
-	for (uint32_t k = 0; k < SP_INV_CAP; k++) {
-		uint32_t z = 0;
-		volatile uint32_t *slot = &v->h[(h + k) & (SP_INV_CAP - 1)];
-		if (__atomic_compare_exchange_n(slot, &z, key, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-			__atomic_fetch_add(&v->n, 1, __ATOMIC_RELAXED);
-			if (newgran) {
-				__atomic_fetch_add(&v->gran, 1, __ATOMIC_RELAXED);
-			}
-			return;
-		}
-		if (z == key) {
-			return;
-		}
-	}
-	s->sp_all = 1;
-}
-
-/* va (スライド後) を使ってよいか (validity の dry-run の判定) */
-static int
-sp_valid(const struct ydk_shadow_pm *s, uint64_t va, uint32_t idx)
-{
-	if (s->sp_all) {
-		return 0;
-	}
-	uint64_t ua = va - s->slide;
-	for (uint32_t i = 0; i < s->sp_nr && i < 8; i++) {
-		if (ua >= s->sp_r[i].lo && ua < s->sp_r[i].hi) {
-			return 0;
-		}
-	}
-	const struct sp_inv *v = __atomic_load_n(&s->sp_inv, __ATOMIC_ACQUIRE);
-	return v == NULL || !sp_inv_has(v, idx);
-}
-
-/* place から (sync の錠の中): 影を置き直したので印を新しく */
-static void
-sp_reset(struct ydk_shadow_pm *s)
-{
-	s->sp_all = 0;
-	s->sp_nr = 0;
-	struct sp_inv *v = s->sp_inv;
-	if (v != NULL) {
-		memset((void *)v, 0, sizeof(*v));
-	}
-}
-
-/* ydk_pmap_range_cut の remove から (sync の錠の中): 外した範囲 (スライド前の番地) を覚える。8 個を超えたら全部使えない */
-static void
-sp_cut(struct ydk_shadow_pm *s, uint64_t start, uint64_t end)
-{
-	if (sp_on_flag <= 0 || end <= s->lo || start >= s->hi) {
-		return;
-	}
-	uint64_t lo = (start > s->lo ? start : s->lo) - s->slide, hi = (end < s->hi ? end : s->hi) - s->slide;
-	__atomic_fetch_add(&sp_ranges, 1, __ATOMIC_RELAXED);
-	for (uint32_t i = 0; i < s->sp_nr; i++) {
-		if (lo <= s->sp_r[i].hi && hi >= s->sp_r[i].lo) {
-			s->sp_r[i].lo = lo < s->sp_r[i].lo ? lo : s->sp_r[i].lo;
-			s->sp_r[i].hi = hi > s->sp_r[i].hi ? hi : s->sp_r[i].hi;
-			return;
-		}
-	}
-	if (s->sp_nr < 8) {
-		s->sp_r[s->sp_nr].lo = lo;
-		s->sp_r[s->sp_nr].hi = hi;
-		s->sp_nr++;
-	} else {
-		s->sp_all = 1;
-	}
-}
-
-/* ydk_shadow_pmap_destroyed から: この process の使えない所の数を足す */
-static void
-sp_destroyed(struct ydk_shadow_pm *s)
-{
-	if (sp_on_flag <= 0) {
-		return;
-	}
-	const struct sp_inv *v = s->sp_inv;
-	uint64_t n = v != NULL ? v->n : 0, g = v != NULL ? v->gran : 0;
-	__atomic_fetch_add(&sp_procs, 1, __ATOMIC_RELAXED);
-	if (s->sp_all) {
-		__atomic_fetch_add(&sp_procs_all, 1, __ATOMIC_RELAXED);
-	}
-	__atomic_fetch_add(&sp_inv_pages, n, __ATOMIC_RELAXED);
-	__atomic_fetch_add(&sp_inv_grans, g, __ATOMIC_RELAXED);
-	uint64_t m = sp_inv_max;
-	while (n > m && !__atomic_compare_exchange_n(&sp_inv_max, &m, n, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-	}
-}
-
-/* user_ydk.c のフォルトの入口 (user_trap の前、錠なし): read で対象なら 1 (t に予測と使えるか)。write は使えない印を付けて 0 */
-int ydk_sptab_pre(pmap_t pmap, uint64_t va, uint64_t err, struct ydk_sp_tok *t);
-int
-ydk_sptab_pre(pmap_t pmap, uint64_t va, uint64_t err, struct ydk_sp_tok *t)
-{
-	if (!sp_on() || (err & 0x10)) { /* x86 の page fault の err: 0x2 書き、0x10 命令の取り出し */
-		return 0;
-	}
-	struct ydk_shadow_pm *s = ydk_shadow_of(pmap);
-	if (s == NULL || s->dead || s->dropped || va < s->lo || va >= s->hi) {
-		return 0;
-	}
-	int sidx = s->sidx;
-	uint64_t ua = va - s->slide;
-	if (!sp_range(sidx) || ua < sptab[sidx].lo || ((ua - sptab[sidx].lo) >> SP_REG_SHIFT) >= sptab[sidx].nreg) {
-		return 0;
-	}
-	uint64_t idx = (ua - sptab[sidx].lo) >> 12;
-	if (err & 0x2) {
-		/* 書き: この process のこの page は COW で private になる (なりうる)。以後この process では table の答えを使えない */
-		sp_inv_add(s, idx);
-		return 0;
-	}
-	t->sidx = sidx;
-	t->idx = idx;
-	uint32_t *p = sp_reg(sidx, idx / SP_REG_PAGES);
-	if (p == NULL) {
-		return 0;
-	}
-	t->pred = __atomic_load_n(&p[idx % SP_REG_PAGES], __ATOMIC_RELAXED);
-	t->valid = sp_valid(s, va, (uint32_t)idx);
-	return 1;
-}
-
-/* va の page の持ち主: 1 plain (外の pager の page で、物理ページ番号が ppn)、0 private (internal な object の page)、2 外の pager だが別のページ、-1 分からない */
-static int
-sp_plain(vm_map_t map, uint64_t va, uint32_t ppn)
-{
-	int r = -1;
-	vm_map_t sub = VM_MAP_NULL;
-	vm_map_ilk_lock_shared(map);
-	vm_map_entry_t e = vm_map_lookup(map, (vm_map_address_t)va);
-	uint64_t off = 0;
-	if (e != VM_MAP_ENTRY_NULL && e->is_sub_map) {
-		sub = VME_SUBMAP(e);
-		uint64_t sva = va - e->vme_start + VME_OFFSET(e);
-		vm_map_ilk_lock_shared(sub);
-		e = vm_map_lookup(sub, (vm_map_address_t)sva);
-		if (e != VM_MAP_ENTRY_NULL && !e->is_sub_map) {
-			off = VME_OFFSET(e) + (sva - e->vme_start);
-		} else {
-			e = VM_MAP_ENTRY_NULL;
-		}
-	} else if (e != VM_MAP_ENTRY_NULL) {
-		off = VME_OFFSET(e) + (va - e->vme_start);
-	}
-	vm_object_t o = e != VM_MAP_ENTRY_NULL ? VME_OBJECT(e) : VM_OBJECT_NULL;
-	off &= ~(uint64_t)PAGE_MASK;
-	for (int depth = 0; o != VM_OBJECT_NULL && depth < 16; depth++) {
-		vm_object_lock_shared(o);
-		vm_page_t m = vm_page_lookup(o, (vm_object_offset_t)off);
-		if (m != VM_PAGE_NULL) {
-			r = o->internal ? 0 : (VM_PAGE_GET_PHYS_PAGE(m) == ppn ? 1 : 2);
-			vm_object_unlock(o);
-			break;
-		}
-		vm_object_t nx = o->shadow;
-		uint64_t so = o->vo_shadow_offset;
-		vm_object_unlock(o);
-		o = nx;
-		off += so;
-	}
-	if (sub != VM_MAP_NULL) {
-		vm_map_ilk_unlock_shared(sub);
-	}
-	vm_map_ilk_unlock_shared(map);
-	return r;
-}
-
-/* user_ydk.c のフォルトの出口 (user_trap の後): XNU の答えと予測を比べ、plain なら table に入れる */
-void ydk_sptab_post(pmap_t pmap, vm_map_t map, uint64_t va, const struct ydk_sp_tok *t, uint64_t ns_trap, uint64_t ns_umap,
-    uint64_t n_umap, int umap_ok);
-void
-ydk_sptab_post(pmap_t pmap, vm_map_t map, uint64_t va, const struct ydk_sp_tok *t, uint64_t ns_trap, uint64_t ns_umap,
-    uint64_t n_umap, int umap_ok)
-{
-	__typeof__(sptab[0]) *tb = &sptab[t->sidx];
-	pt_entry_t *pte = pmap_pte(pmap, va & ~(uint64_t)PAGE_MASK);
-	pt_entry_t pv = pte != NULL ? *pte : 0;
-	uint32_t got = (pv & INTEL_PTE_VALID) ? (uint32_t)(pte_to_pa(pv) >> 12) : 0;
-	int plain = got ? sp_plain(map, va, got) : -1;
-	__atomic_fetch_add(&tb->faults, 1, __ATOMIC_RELAXED);
-	if (t->pred) {
-		__atomic_fetch_add(&tb->hit, 1, __ATOMIC_RELAXED);
-		__atomic_fetch_add(&tb->hit_ns, ns_trap, __ATOMIC_RELAXED);
-		if (umap_ok) {
-			__atomic_fetch_add(&tb->hit_umap_ns, ns_umap, __ATOMIC_RELAXED);
-			__atomic_fetch_add(&tb->hit_umap_calls, n_umap, __ATOMIC_RELAXED);
-			__atomic_fetch_add(&tb->hit_umap_ok, 1, __ATOMIC_RELAXED);
-		}
-		int same = got && plain == 1 && got == t->pred;
-		if (!got) {
-			__atomic_fetch_add(&tb->fail, 1, __ATOMIC_RELAXED);
-		} else if (plain == 0) {
-			__atomic_fetch_add(&tb->priv, 1, __ATOMIC_RELAXED);
-		} else if (plain < 0) {
-			__atomic_fetch_add(&tb->unknown, 1, __ATOMIC_RELAXED);
-		} else if (!same) {
-			__atomic_fetch_add(&tb->padiff, 1, __ATOMIC_RELAXED);
-		} else {
-			__atomic_fetch_add(&tb->same, 1, __ATOMIC_RELAXED);
-		}
-		/* validity の dry-run の 4 つの組 */
-		__atomic_fetch_add(t->valid ? (same ? &tb->v_same : &tb->v_bad) : (same ? &tb->iv_same : &tb->iv_bad), 1, __ATOMIC_RELAXED);
-		if ((t->valid && !same) || (!got && __atomic_load_n(&sp_log_n, __ATOMIC_RELAXED) < 64)) {
-			uint64_t ln = __atomic_add_fetch(&sp_log_n, 1, __ATOMIC_RELAXED);
-			if (ln <= 64) {
-				char nm[24];
-				proc_selfname(nm, sizeof(nm));
-				kprintf("ydk: sptab: %s: %s va %#llx (sid %d idx %llu) predicted %#x, XNU gave %#x, plain %d\n", nm,
-				    t->valid ? "WRONG (valid but differs)" : "fault failed", (unsigned long long)va, sids[t->sidx].sid,
-				    (unsigned long long)t->idx, t->pred, got, plain);
-			}
-		}
-	} else {
-		__atomic_fetch_add(&tb->miss, 1, __ATOMIC_RELAXED);
-		__atomic_fetch_add(&tb->miss_ns, ns_trap, __ATOMIC_RELAXED);
-	}
-	if (got && plain != 1 && plain >= 0) {
-		/* この process のこの page は private か別のもの: 以後この process では table の答えを使えない */
-		struct ydk_shadow_pm *s = ydk_shadow_of(pmap);
-		if (s != NULL && s->sidx == t->sidx) {
-			sp_inv_add(s, t->idx);
-		}
-	}
-	uint32_t *slot = sp_slot(t->sidx, t->idx);
-	if (got && plain == 1 && slot != NULL) {
-		uint32_t old = __atomic_exchange_n(slot, got, __ATOMIC_RELAXED);
-		if (old == 0) {
-			__atomic_fetch_add(&tb->filled, 1, __ATOMIC_RELAXED);
-			__atomic_fetch_add(&tb->recorded, 1, __ATOMIC_RELAXED);
-		} else if (old != got) {
-			__atomic_fetch_add(&tb->pa_changed, 1, __ATOMIC_RELAXED);
-		}
-	}
-}
-
-/* システム終了の時 (ydk_shadow_prof_save から) */
-static void
-sp_dump(void)
-{
-	if (sp_on_flag <= 0) {
-		return;
-	}
-	for (int i = 0; i < nsids; i++) {
-		__typeof__(sptab[0]) *tb = &sptab[i];
-		if (tb->ready <= 0) {
-			continue;
-		}
-		kprintf("ydk: sptab: sid %d: read faults %llu, hit %llu (same %llu, private %llu, PA differs %llu, fault failed %llu, unknown %llu), "
-		    "miss %llu; table %llu pages (%llu MB) in %llu regions, PA changed %llu; hit fault time %llu ms (umap %llu ms in %llu), "
-		    "miss fault time %llu ms\n",
-		    sids[i].sid, (unsigned long long)tb->faults, (unsigned long long)tb->hit, (unsigned long long)tb->same,
-		    (unsigned long long)tb->priv, (unsigned long long)tb->padiff, (unsigned long long)tb->fail, (unsigned long long)tb->unknown,
-		    (unsigned long long)tb->miss, (unsigned long long)tb->filled, (unsigned long long)(tb->filled * 4 / 1024),
-		    (unsigned long long)tb->nregs_alloc, (unsigned long long)tb->pa_changed, (unsigned long long)(tb->hit_ns / 1000000), (unsigned long long)(tb->hit_umap_ns / 1000000),
-		    (unsigned long long)tb->hit_umap_ok, (unsigned long long)(tb->miss_ns / 1000000));
-		kprintf("ydk: sptab: sid %d: validity: valid+same %llu, valid+WRONG %llu (must be 0), invalid+same %llu (missed), invalid+differs %llu "
-		    "(avoided); umap calls per hit fault %llu/%llu\n", sids[i].sid, (unsigned long long)tb->v_same, (unsigned long long)tb->v_bad,
-		    (unsigned long long)tb->iv_same, (unsigned long long)tb->iv_bad, (unsigned long long)tb->hit_umap_calls,
-		    (unsigned long long)tb->hit_umap_ok);
-		/* run: table の index が続いて埋まっている並び (band に置けば 1 本の view になる所) */
-		uint64_t runs = 0, b1 = 0, b2 = 0, b16 = 0, b128 = 0, b512 = 0, cur = 0;
-		for (uint64_t r = 0; r < tb->nreg; r++) {
-			const uint32_t *p = __atomic_load_n(&tb->reg[r], __ATOMIC_ACQUIRE);
-			for (uint32_t k = 0; k <= SP_REG_PAGES; k++) {
-				int on = p != NULL && k < SP_REG_PAGES && p[k] != 0;
-				if (on) {
-					cur++;
-					continue;
-				}
-				if (cur) {
-					runs++;
-					if (cur == 1) {
-						b1++;
-					} else if (cur < 16) {
-						b2++;
-					} else if (cur < 128) {
-						b16++;
-					} else if (cur < 512) {
-						b128++;
-					} else {
-						b512++;
-					}
-					cur = 0;
-				}
-			}
-		}
-		kprintf("ydk: sptab: sid %d: runs %llu (1 page %llu, 2-15 %llu, 16-127 %llu, 128-511 %llu, 512+ %llu)\n", sids[i].sid,
-		    (unsigned long long)runs, (unsigned long long)b1, (unsigned long long)b2, (unsigned long long)b16, (unsigned long long)b128,
-		    (unsigned long long)b512);
-	}
-	kprintf("ydk: sptab: processes ended %llu (all invalid %llu), invalid pages %llu in %llu granules of 64KB (max %llu per process), "
-	    "removed ranges %llu\n", (unsigned long long)sp_procs, (unsigned long long)sp_procs_all, (unsigned long long)sp_inv_pages,
-	    (unsigned long long)sp_inv_grans, (unsigned long long)sp_inv_max, (unsigned long long)sp_ranges);
-}
-
 /* 0021: pmap_remove_options / pmap_protect_options の頭 */
 /*
  * __DATA_CONST を写しに替える所で影を外さない (起動の引数 ydk_dckeep=1。既定 0 で前の形。todo の safarislow)。
@@ -2572,10 +2073,6 @@ ydk_pmap_range_cut(pmap_t pmap, uint64_t start, uint64_t end, vm_prot_t prot)
 			sc_note(start, end);
 		}
 	}
-	if (pmap != kernel_pmap) {
-		extern void ydk_win_anon_cut(pmap_t pmap, uint64_t start, uint64_t end, vm_prot_t prot);
-		ydk_win_anon_cut(pmap, start, end, prot);
-	}
 	if (sh_active == 0 || end <= sh_glo || start >= sh_ghi || pmap == kernel_pmap) {
 		return;
 	}
@@ -2591,7 +2088,6 @@ ydk_pmap_range_cut(pmap_t pmap, uint64_t start, uint64_t end, vm_prot_t prot)
 		return;
 	}
 	if (prot == VM_PROT_NONE) {
-		sp_cut(s, start, end); /* Phase 1a: 外した範囲は shared page table の答えを使えない */
 		sh_stats[ST_REMOVE]++;
 		sh_cut_why = "remove";
 		if (dckeep_on() && in_prot_copy(pmap, start, end)) {
@@ -2657,7 +2153,6 @@ ydk_shadow_pmap_destroyed(pmap_t pmap)
 	ydk_pmap_sync_lock(pmap);
 	struct ydk_shadow_pm *s = ydk_shadow_of(pmap);
 	if (s != NULL) {
-		sp_destroyed(s); /* Phase 1a: この process の使えない所の数を足す */
 		__atomic_store_n(&s->pmap, NULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&shkey[s - shpm], NULL, __ATOMIC_RELEASE);
 		__atomic_fetch_sub(&sh_active, 1, __ATOMIC_SEQ_CST);

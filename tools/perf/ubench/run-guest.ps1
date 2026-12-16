@@ -31,6 +31,8 @@ $tmp = Join-Path (Split-Path $Out -Parent) 'ubench-in.txt'
 [IO.File]::WriteAllText($tmp, "/apple/ubench $Only`nexit 3`n")
 # hostfs の書き換えの表は mac_data の横ではなく、結果の横に置く
 $env:YDK_TRAP = $Trap
+# band (共有キャッシュを起動の後に読み込む形) は、数秒で終わるこの環境では読み込みの途中を測ってしまうので切る
+if ($BootArgs -notmatch '(^| )ydk_band=') { $BootArgs = "ydk_band=0 $BootArgs".Trim(); if (-not $env:YDK_DSCBAND) { $env:YDK_DSCBAND = '0' } }
 $env:YDK_PATCH_CACHE = if ($PatchCache) { $PatchCache } else { Join-Path (Split-Path $Out -Parent) 'patchcache' }
 New-Item -ItemType Directory -Force $env:YDK_PATCH_CACHE | Out-Null
 if ($NoDscView) { $env:YDK_DSCVIEW = '0' }

@@ -1,5 +1,5 @@
 # 打つ時の引っかかりを区間ごとに分ける起動 (internal/todo/decisions-2026-12-04.md の「打つ時の引っかかり」)。
-# tools/start-macos.ps1 -Fast -Perf で起こし、リポジトリの .env があればログインし (bootbench.ps1 と同じ)、Dock の後に:
+# tools/start-macos.ps1 -Perf で起こし、リポジトリの .env があればログインし (bootbench.ps1 と同じ)、Dock の後に:
 #   ターミナル (Spotlight で開く) で 30 字 → Safari (ターミナルの open -a) の検索欄 (⌘L) で 30 字 → 同じ所で -Text2 (候補が出る語、
 #   既定 impress。打ち終わりの後で窓を写す) → もう 1 語 (-Text3、既定 apple) → Reims の窓を最大にして
 #   Safari でもう 30 字。1 字ずつ -Gap ms 空けて打つ (入力の項目 T)。区間の前後に印 (入力の項目 M) を入れ、ydkd-xnu が
@@ -56,7 +56,7 @@ function Save-Reims([string]$name) {
 }
 $old = @(Get-ChildItem 'build\logs\daily' -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
 # -BootArgs: XNU の起動の引数に足すもの (例 'ydk_pfkind=com.apple.WebKit' = その名前のプロセスのフォルトの種類と並びを数える)
-$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Fast', '-Perf', '-Trap', $Trap)
+$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Perf', '-Trap', $Trap)
 if ($BootArgs) { $sa += @('-BootArgs', "`"$BootArgs`"") }
 if ($NoClipboard) { $sa += '-NoClipboard' } # 古い ydkd-xnu (--clipboard を知らない) で測る時
 $proc = Start-Process pwsh -ArgumentList $sa -PassThru

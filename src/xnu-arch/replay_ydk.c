@@ -978,7 +978,7 @@ fork_start(task_t task, int32_t ppid)
 	if (n > 0) {
 		__atomic_fetch_add(&st.khit, 1, __ATOMIC_RELAXED);
 	}
-	/* 昇順に並べて (1) vm_map_ilk_lock_shared 走査を連続エントリで 1 回に集約し (2) 同一 64KB 塊の連続書きを subview 化 */
+	/* 昇順に並べて、vm_map_ilk_lock_shared の走査を同じ地図の項目で 1 回にまとめる */
 	for (uint32_t i = 1; i < n; i++) {
 		uint64_t v = va[i];
 		uint32_t j = i;
@@ -996,85 +996,54 @@ fork_start(task_t task, int32_t ppid)
 	uint64_t done[RP_CAP + 1];
 	uint32_t ndone = 0;
 	ydk_tl_note('j', n, 0); /* 調べの時系列: vm_fault の前 (tlfork.py の X → j → k → x) */
-	extern int ydk_ct_begin_small(int want);
-	extern void ydk_ct_end_small(int slot);
 	uint64_t vme_lo = 0, vme_hi = 0;
 	int vme_shfile = 0;
-	for (uint32_t i = 0; i < n; ) {
-		uint64_t a0 = va[i] & ~(uint64_t)PAGE_MASK, fl0 = va[i] & PAGE_MASK;
-		if (a0 == 0 || a0 >= RP_HI || sh_cov[i]) {
-			if (a0 != 0 && a0 < RP_HI && sh_cov[i]) {
+	for (uint32_t i = 0; i < n; i++) {
+		uint64_t a = va[i] & ~(uint64_t)PAGE_MASK, fl = va[i] & PAGE_MASK;
+		if (a == 0 || a >= RP_HI || sh_cov[i]) {
+			if (a != 0 && a < RP_HI && sh_cov[i]) {
 				__atomic_fetch_add(&st.kskipped, 1, __ATOMIC_RELAXED);
 			}
-			i++;
 			continue;
 		}
-		/* 同一 64KB 塊内の連続する書きページ (2〜15 枚) をまとめて連続物理ページで解く */
-		uint32_t run = 1;
-		if ((fl0 & RP_W) && a0 >= 0x10000ull && a0 < RP_LO) {
-			uint64_t c0 = a0 & ~0xffffull;
-			while (i + run < n && run < 15 && !sh_cov[i + run]) {
-				uint64_t ak = va[i + run] & ~(uint64_t)PAGE_MASK;
-				uint64_t flk = va[i + run] & PAGE_MASK;
-				if (!(flk & RP_W) || ak != a0 + (uint64_t)run * PAGE_SIZE || (ak & ~0xffffull) != c0) {
-					break;
-				}
-				run++;
-			}
-		}
-		int cslot = -1;
-		if (run >= 2 && pmap_pte(pmap, a0) != NULL) {
-			cslot = ydk_ct_begin_small((int)run);
-		}
-		for (uint32_t k = 0; k < run; k++) {
-			uint64_t a = va[i + k] & ~(uint64_t)PAGE_MASK, fl = va[i + k] & PAGE_MASK;
-			if ((fl & RP_W) && a < RP_LO) {
-				if (a < vme_lo || a >= vme_hi) {
-					/* 親から受け継いだ共有ファイル (MAP_SHARED) を書かない子で汚さないようエントリ単位で確認 */
-					vm_map_entry_t ent = VM_MAP_ENTRY_NULL;
-					vme_lo = vme_hi = 0;
-					vme_shfile = 0;
-					vm_map_ilk_lock_shared(map);
-					if (vm_map_lookup_or_next(map, (vm_map_address_t)a, &ent) && !ent->is_sub_map) {
-						vme_lo = ent->vme_start;
-						vme_hi = ent->vme_end;
-						vm_object_t o = VME_OBJECT(ent);
-						if (o != VM_OBJECT_NULL && !o->internal && !ent->needs_copy) {
-							vme_shfile = 1;
-						}
+		if ((fl & RP_W) && a < RP_LO) {
+			if (a < vme_lo || a >= vme_hi) {
+				/* 親から受け継いだ共有ファイル (MAP_SHARED) を書かない子で汚さないようエントリ単位で確認 */
+				vm_map_entry_t ent = VM_MAP_ENTRY_NULL;
+				vme_lo = vme_hi = 0;
+				vme_shfile = 0;
+				vm_map_ilk_lock_shared(map);
+				if (vm_map_lookup_or_next(map, (vm_map_address_t)a, &ent) && !ent->is_sub_map) {
+					vme_lo = ent->vme_start;
+					vme_hi = ent->vme_end;
+					vm_object_t o = VME_OBJECT(ent);
+					if (o != VM_OBJECT_NULL && !o->internal && !ent->needs_copy) {
+						vme_shfile = 1;
 					}
-					vm_map_ilk_unlock_shared(map);
 				}
-				if (vme_shfile) {
-					fl &= ~RP_W;
-				}
+				vm_map_ilk_unlock_shared(map);
 			}
-			if (mapped_enough(pmap, a, fl)) {
-				__atomic_fetch_add(&st.kskipped, 1, __ATOMIC_RELAXED);
-				continue;
-			}
-			vm_prot_t prot = VM_PROT_READ | ((fl & RP_W) ? VM_PROT_WRITE : 0) | ((fl & RP_X) ? VM_PROT_EXECUTE : 0);
-			kern_return_t kr = vm_fault(map, a, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
-			if (kr != KERN_SUCCESS && prot != VM_PROT_READ) {
-				kr = vm_fault(map, a, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
-			}
-			if (kr == KERN_SUCCESS) {
-				__atomic_fetch_add(&st.kpages, 1, __ATOMIC_RELAXED);
-				if (ndone < RP_CAP) {
-					done[ndone++] = a;
-				}
-			} else {
-				__atomic_fetch_add(&st.kfailed, 1, __ATOMIC_RELAXED);
-			}
-			/* 最初の 1 枚で PT が作られた直後に残りの連続ページ (2 枚以上) へ連続物理ページを当てる */
-			if (k == 0 && cslot < 0 && run >= 3 && pmap_pte(pmap, a0) != NULL) {
-				cslot = ydk_ct_begin_small((int)(run - 1));
+			if (vme_shfile) {
+				fl &= ~RP_W;
 			}
 		}
-		if (cslot >= 0) {
-			ydk_ct_end_small(cslot);
+		if (mapped_enough(pmap, a, fl)) {
+			__atomic_fetch_add(&st.kskipped, 1, __ATOMIC_RELAXED);
+			continue;
 		}
-		i += run;
+		vm_prot_t prot = VM_PROT_READ | ((fl & RP_W) ? VM_PROT_WRITE : 0) | ((fl & RP_X) ? VM_PROT_EXECUTE : 0);
+		kern_return_t kr = vm_fault(map, a, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
+		if (kr != KERN_SUCCESS && prot != VM_PROT_READ) {
+			kr = vm_fault(map, a, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
+		}
+		if (kr == KERN_SUCCESS) {
+			__atomic_fetch_add(&st.kpages, 1, __ATOMIC_RELAXED);
+			if (ndone < RP_CAP) {
+				done[ndone++] = a;
+			}
+		} else {
+			__atomic_fetch_add(&st.kfailed, 1, __ATOMIC_RELAXED);
+		}
 	}
 	/* fork の子も commpage (0x7fffffe00000) を必ず読むので先に置く (12-14) */
 	if (!mapped_enough(pmap, 0x00007FFFFFE00000ull, 0) &&

@@ -1,19 +1,21 @@
 # SPDX-License-Identifier: MIT
 # 正規の Recovery から macOS を入れる通し (internal/todo/plan-install.md)。人の手は Recovery の画面と設定アシスタントだけ。
-#   pwsh -File tools\install-macos.ps1 -Dir <置き場> [-Cpus 8] [-Mem 6144] [-SmbiosFile <file>] [-Backup] [-NoGpu] [-Fast]
+#   pwsh -File tools\install-macos.ps1 -Dir <置き場> [-Cpus 8] [-Mem 6144] [-SmbiosFile <file>] [-Backup] [-NoGpu]
 # 1. <置き場>\nvram.bin に起動先 (efi-boot-device) が無ければ、<置き場>\target.img (無ければ 80 GB の疎なファイル) で正規の
 #    Recovery (download\downloadrecovery-26 から作った build\play-s3 の一式) を起こす。利用者が画面でディスクユーティリティの
 #    初期化と「macOS Tahoe を再インストール」を進める。インストーラーが再起動を頼む (終了コード 12) まで待つ。時間切れは付けない
 # 2. tools/firmware.ps1: OS の書き込み → seal → 初回起動の準備 (template migration) → GPU の bundle と本物の AMFI の鍵
 #    (Recovery を 1 回) → 入れた macOS。以後の再起動は start-macos.ps1 が起こし直す
-# -Fast: 入れた macOS を Fast mode で起こす (既定は付けない。12-13 の稽古で、-Fast の初めての起動は設定アシスタントの途中で数百の
-# プロセスが落ちて再起動を繰り返した。設定アシスタントを終えてから、毎日の起動を -Fast にする)
+# 入れ終わるまでは速い形の値を足さずに起こす (YDK_PLAIN=1。12-13 の稽古で、速い形の初めての起動は設定アシスタントの途中で数百の
+# プロセスが落ちて再起動を繰り返した。その後の直しで消えたかは未確認)。設定アシスタントを終えて電源を切った後は start-macos.ps1 で
+# ふつうに起こせばよい
 # 起動先が NVRAM にあれば 1 を飛ばす (途中から続けられる)。-Backup: 1 の後に <置き場>\backup-phase1、GPU の bundle の前に
 # backup-before-gpu を控える (疎なまま)。毎日のイメージ (download\macos-image.txt) の置き場には使わない。
 # Claude などから起こす時は別のコンソールの窓で (同じコンソールの Ctrl+C がゲストに届く。plan-install.md)。
 param([Parameter(Mandatory = $true)][string]$Dir, [int]$Cpus = 8, [int]$Mem = 6144, [string]$SmbiosFile = '', [switch]$Backup,
-	[switch]$NoGpu, [string]$Lang = 'ja:0', [switch]$Fast)
+	[switch]$NoGpu, [string]$Lang = 'ja:0')
 $ErrorActionPreference = 'Stop'
+if ($null -eq $env:YDK_PLAIN) { $env:YDK_PLAIN = '1' }
 # コンソールの簡易編集 (QuickEdit) を切る: 最小化した窓をクリックすると選択の状態になり、台本もゲストの記録の書き出しも止まる (12-13)。
 # コンソールでない時 (入力を繋ぎ替えた時) は何もしない
 try {
@@ -54,7 +56,6 @@ if (-not $hasBoot) {
 } else { Note 'NVRAM に起動先があるので、フェーズ 1 (Recovery の画面) を飛ばす' }
 
 $f = @('-NoProfile', '-File', (Join-Path $repo 'tools\firmware.ps1'), '-Image', $img, '-Nvram', $nv, '-Cpus', $Cpus, '-Mem', $Mem)
-if ($Fast) { $f += '-Fast' }
 if ($SmbiosFile) { $f += @('-SmbiosFile', (Resolve-Path $SmbiosFile).Path) }
 if ($Backup) { $f += '-Backup' }
 if ($NoGpu) { $f += '-NoGpu' }

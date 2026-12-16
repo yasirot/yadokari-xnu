@@ -1,9 +1,8 @@
 # 入れた macOS 26 を、ふだん使いの形で起こす。起こし方 (イメージから起動の値を読む、AMFI の鍵の判定、kext の置き場、環境変数) は
 # build\ydkmac-cli.exe (src/launcher) の 1 か所にあり、12-08 からはその --print-args で環境変数と ydkd-xnu の行を出させて、この台本が
 # ydkd-xnu.exe を直に起こす (再起動で起こし直す、止めるのは自分で起こしたものだけ)。-Launcher で前の形 (ydkmac-cli start に任せる)。
-# もっと前の形 (この台本と play.ps1 が組み立てる) は tools\start-macos-legacy.ps1 に残してある。
 #   pwsh -File tools\start-macos.ps1 [-Image <ディスクのイメージ>] [-Nvram <file>] [-Cpus N] [-Mem 6144] [-NoGpu] [-Fb 1280x800]
-#                                    [-Perf] [-NoGuard] [-WithBaseSystem] [-BootArgs '<足す起動の引数>'] [-Fast] [-PrintArgs]
+#                                    [-Perf] [-NoGuard] [-WithBaseSystem] [-BootArgs '<足す起動の引数>'] [-PrintArgs]
 # 引数は前と同じ (下の param)。ydkmac-cli の引数に直して渡す (--defaults なので、ランチャーの GUI の設定 download\launcher.ini は
 # 使わない)。-PrintArgs: 起こさずに、ydkmac-cli が組み立てる ydkd-xnu の行と環境変数を出す。
 # イメージは -Image、無ければ download\macos-image.txt の 1 行目、それも無ければ download\work\target.img。NVRAM は -Nvram、
@@ -14,7 +13,7 @@
 [CmdletBinding()]
 param([string]$Image = '', [string]$Nvram = '', [int]$Cpus = 0, [int]$Mem = 0, [switch]$NoGpu, [string]$Fb = '1280x800',
 	[switch]$Perf, [switch]$NoGuard, [switch]$WithBaseSystem, [ValidateSet('debug', 'veh', 'hybrid')][string]$Trap = 'debug',
-	[string]$BootArgs = '', [switch]$Fast, [switch]$NoRestart, [switch]$NoClipboard, [switch]$RealGraft, [switch]$FakeGraft, [switch]$RealAmfi, [switch]$FakeAmfi,
+	[string]$BootArgs = '', [switch]$NoRestart, [switch]$NoClipboard, [switch]$RealGraft, [switch]$FakeGraft, [switch]$RealAmfi, [switch]$FakeAmfi,
 	[switch]$RealSandbox, [switch]$FakeSandbox, [string]$Share = '', [string]$ShareName = '', [switch]$ShareWrite, [switch]$ShareDrives,
 	[string]$ShareDrivesSkip = '', [string]$ShareDrivesWrite = '', [switch]$ShareLocal, [switch]$ShareNetwork, [switch]$PrintArgs,
 	[switch]$Launcher)
@@ -36,7 +35,6 @@ $a = @('--defaults', '--cpus', $Cpus, '--fb', $Fb, '--trap', $Trap)
 if ($Mem -gt 0) { $a += '--mem', $Mem } # 0 はランチャーの既定 (ホストのメモリから。90 GB 以上で 16 GB、64 GB 以上で 12 GB)
 if ($Image) { $a += @('--image', $Image) }
 if ($Nvram) { $a += @('--nvram', $Nvram) }
-$a += if ($Fast) { '--fast' } else { '--no-fast' }
 if ($NoGpu) { $a += '--no-gpu' }
 if ($Perf) { $a += '--perf' }
 if ($NoRestart) { $a += '--no-restart' }

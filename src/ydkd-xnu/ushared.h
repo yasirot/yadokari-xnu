@@ -25,7 +25,7 @@
 #include "../xnu-arch/include/ydk_xnu/host.h"
 
 #define YDK_USHARED_MAGIC 0x55444b59u /* "YDKU" */
-#define YDK_USHARED_VERSION 11
+#define YDK_USHARED_VERSION 12
 
 /*
  * CreateRemoteThread に渡す引数 (枠の番号) に足す印 (版 6): デバッガーの口でも入口で止まらず (ydk_park を踏まず)、
@@ -100,11 +100,10 @@ struct ydk_uslot {
 	uint64_t n_trips, sum_wait, sum_kernel, sum_resume;
 	/* 版 5: 速い経路で渡した syscall の数 (n_trips のうち) と、イベントで眠った数 */
 	uint64_t n_fast, n_fast_slept;
-	/* 版 11: プロセス内 ulock 待機 (YDK_ULOCK_LOCAL) と不変 syscall キャッシュ (YDK_SYSCALL_CACHE) */
+	/* 版 11: プロセス内 ulock 待機 (YDK_ULOCK_LOCAL) */
 	volatile int32_t ulock_wait;  /* 1: ydkproc が WaitOnAddress で待機中 */
 	volatile int32_t ulock_abort; /* 1: uproc_stop が待機の中断を要求 */
 	uint64_t n_local_ulock;       /* ローカル完結した ulock 回数 */
-	uint64_t n_local_sc;          /* ローカル完結したキャッシュ syscall 回数 */
 };
 
 struct ydk_ushared {
@@ -122,10 +121,10 @@ struct ydk_ushared {
 	volatile int32_t slot1_ready; /* 枠 1 の guest_entry が stack_touch/xsave/hctx 初期化を終えたら 1 (img_scan 用) */
 	uint64_t park_rip;
 	/*
-	 * 版 11: YDK_ULOCK_LOCAL (1/2: COMPARE_AND_WAIT、3: UNFAIR_LOCK も。12-14) と YDK_SYSCALL_CACHE (1/2)、ulock アドレス
+	 * 版 11: YDK_ULOCK_LOCAL (1/2: COMPARE_AND_WAIT、3: UNFAIR_LOCK も。12-14) と、ulock アドレス
 	 * 読み取り失敗時の安全復帰範囲
 	 */
-	uint32_t ulock_local, sc_cache;
+	uint32_t ulock_local, pad_ulock;
 	uint64_t ulock_probe_lo, ulock_probe_hi, ulock_probe_fail;
 	/* 版 5: syscall の速い経路の入口から戻りの jmp までの番地の範囲 (ydkproc が書く。uproc_stop が見る) */
 	uint64_t sys_entry, sys_entry_end;

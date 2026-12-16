@@ -58,6 +58,8 @@ param([string]$HostDir = '', [switch]$Veh, [switch]$Launchd, [switch]$Recovery, 
 	[switch]$RealAmfi, [switch]$RealSandbox, [string]$Share = '', [string]$ShareName = '', [switch]$ShareWrite,
 	[switch]$ShareDrives, [string]$ShareDrivesSkip = '', [string]$ShareDrivesWrite = '', [switch]$ShareLocal, [switch]$ShareNetwork)
 $ErrorActionPreference = 'Stop'
+# 復旧とインストールの起動は、速い形の値を足さない (src/ydkd-xnu/defaults.c)。ディスクに書いている途中で落ちるとイメージが壊れる
+if ($null -eq $env:YDK_PLAIN) { $env:YDK_PLAIN = '1' }
 $d = $PSScriptRoot
 # 本物の Sandbox.kext は本物の AMFI に依存する (代役の YdkAMFI の bundle では結べない)
 if ($RealSandbox) { $RealAmfi = [switch]$true }

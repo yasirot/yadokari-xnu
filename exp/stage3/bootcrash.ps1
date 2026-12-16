@@ -7,7 +7,7 @@ foreach ($l in Get-Content '.env') {
 	elseif ($l -match '^\s*pass\s*=\s*(.*?)\s*$') { $env:YDK_INPUT_PASS = $Matches[1] }
 }
 $t0 = Get-Date
-$a = @('-NoProfile', '-File', 'tools\start-macos.ps1', '-Fast', '-NoRestart', '-Trap', $Trap)
+$a = @('-NoProfile', '-File', 'tools\start-macos.ps1', '-NoRestart', '-Trap', $Trap)
 if ($BootArgs) { $a += @('-BootArgs', "`"$BootArgs`"") }
 $p = Start-Process pwsh -ArgumentList $a -PassThru -WindowStyle Minimized
 Start-Sleep 5

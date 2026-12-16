@@ -1,5 +1,5 @@
 # ターミナルで 1 行のコマンドを打って結果をファイルに残させ、システム終了の後に target.img から読む起動 (12-11、user mode の速さの比べ)。
-# tools/start-macos.ps1 -Fast で起こし、リポジトリの .env があればログインし (sim-run.ps1 と同じ)、Dock の -Settle 秒後に Spotlight で
+# tools/start-macos.ps1 で起こし、リポジトリの .env があればログインし (sim-run.ps1 と同じ)、Dock の -Settle 秒後に Spotlight で
 # ターミナルを開いて -Cmd を打つ。-Wait 秒待ってシステム終了 (S) を頼む。-Out (ゲストのファイル。Data のボリュームの中の道) を終わった後に
 # exp/stage3/apfsr.py で読んで画面に出す。-Cmd は自分で結果を -Out に書き、最後に sync すること。
 #   pwsh -File exp\stage3\term-run.ps1 -Cmd '(time perl -e ...) > ~/ydkbench.txt 2>&1; sync' [-Out /Users/tomo/ydkbench.txt] [-Wait 30] [-Perf]
@@ -19,7 +19,7 @@ if (Test-Path '.env') {
 	}
 }
 $old = @(Get-ChildItem 'build\logs\daily' -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
-$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Fast')
+$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path)
 if ($Perf) { $sa += '-Perf' }
 if ($BootArgs) { $sa += @('-BootArgs', "`"$BootArgs`"") }
 if ($Share) { $sa += @('-Share', "`"$Share`"", '-ShareName', 'ydk', '-ShareWrite') }

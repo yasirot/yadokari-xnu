@@ -50,7 +50,7 @@ static const float kLogLine = 20;
 static const wchar_t kIconCheck[] = L"\uE73E", kIconCopy[] = L"\uE8C8", kIconWarning[] = L"\uE7BA";
 
 static const wchar_t *const kLogStopped[] = {
-	L"10:53:17  起動しました (CPU 12、メモリ 16384 MB、GPU 使用、Fast mode)",
+	L"10:53:17  起動しました (CPU 12、メモリ 16384 MB、GPU 使用)",
 	L"10:53:19  書き換えの表を読み込みました (2007 ファイル、15.5 MB)",
 	L"10:53:41  Safari を取り込みました (62 ms)",
 	L"10:55:02  ydkproc を 1490 回作成しました (平均 27.9 ms)",
@@ -58,7 +58,7 @@ static const wchar_t *const kLogStopped[] = {
 	L"10:55:03  停止しました",
 };
 static const wchar_t *const kLogRunning[] = {
-	L"11:20:04  起動しました (CPU 12、メモリ 16384 MB、GPU 使用、Fast mode、AMFI オフ)",
+	L"11:20:04  起動しました (CPU 12、メモリ 16384 MB、GPU 使用、AMFI オフ)",
 	L"11:20:06  書き換えの表を読み込みました (2007 ファイル、15.5 MB)",
 	L"11:21:15  Xcode を取り込みました (1.2 秒)",
 	L"11:26:40  Safari を取り込みました (58 ms)",
@@ -282,7 +282,6 @@ static void draw_launch_card(float x, float y, float w)
 	text(L"空欄なら download\\macos-image.txt のイメージを使う", g_fCaption, p.x + kLabelW, p.y, p.w - kLabelW, kCapH,
 	     C->muted_foreground);
 	p.y += kCapH;
-	toggle_row(p, L"Fast mode", L"速くするための設定をまとめて有効にする (推奨)", true);
 	toggle_row(p, L"GPU を使用する", nullptr, true);
 	toggle_row(p, L"自動で起動し直す", L"macOS で再起動を選んだとき", true);
 

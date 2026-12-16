@@ -1,5 +1,5 @@
 # iPad のシミュレーターの起動で PC の CPU をどれだけ使うかを測る起動 (todo の simcpu、12-13)。
-# tools/start-macos.ps1 -Fast で起こし (YDK_GUEST_RUN=1)、.env でログインし、Dock の -Settle 秒後に、ゲストの ydkclip に
+# tools/start-macos.ps1 で起こし (YDK_GUEST_RUN=1)、.env でログインし、Dock の -Settle 秒後に、ゲストの ydkclip に
 #   xcrun simctl bootstatus <-Udid> -b && exit 77 || exit 78
 # を頼む (入力の項目 R。Spotlight もターミナルも使わない)。iPad が起動し終わると bootstatus が返り、記録に
 # 「ydk_exit: pid N bash exit 77」が出る (/bin/sh は bash を exec し直すので名前は bash。12-13 の 191641)。その後 -After 秒そのまま測ってからシステム終了 (S)。
@@ -30,7 +30,7 @@ foreach ($l in Get-Content '.env') {
 $env:YDK_GUEST_RUN = '1'
 $ncpu = [Environment]::ProcessorCount
 $old = @(Get-ChildItem 'build\logs\daily' -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
-$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Fast')
+$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path)
 if ($Perf) { $sa += '-Perf' }
 if ($BootArgs) { $sa += @('-BootArgs', "`"$BootArgs`"") }
 if ($Cpus) { $sa += @('-Cpus', "$Cpus") }

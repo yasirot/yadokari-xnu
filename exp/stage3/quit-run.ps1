@@ -1,6 +1,6 @@
 # アプリを開く時と閉じる時の待ちを短く測る起動 (internal/todo/decisions-2026-12-04.md の「閉じる時の待ちの正体」「siriactionsd が
 # 落ちる訳」「アプリを開く時間」)。
-# tools/start-macos.ps1 -Fast -Perf で起こし、リポジトリの .env があればログインし (typing-run.ps1 と同じ)、Dock の 30 秒後に:
+# tools/start-macos.ps1 -Perf で起こし、リポジトリの .env があればログインし (typing-run.ps1 と同じ)、Dock の 30 秒後に:
 #   Spotlight (⌘Space) でターミナル → open -a <-App、既定 Safari> を打つ → Return から窓が出て出そろうまでを測る → ⌘Q から
 #   ydk_exit までを測る → これを -Launches 回 (既定 2。1 回目は起動して初めて = 冷たい回、2 回目は温かい回) → システム終了 (S)。
 #   Spotlight に直に Safari と打つと「システム設定」が一番上に出た回があったので (20261204-133833)、開くのはターミナルから。
@@ -107,7 +107,7 @@ function Get-Diff($a, $b, [int]$Row0 = 0, [int]$Col0 = 0) {
 }
 function Get-GridNow { $b = Get-Shot; if (-not $b) { return $null }; $g = Get-Grid $b; $b.Dispose(); , $g }
 $old = @(Get-ChildItem 'build\logs\daily' -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
-$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Fast', '-Trap', $Trap)
+$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Trap', $Trap)
 if (-not $NoPerf) { $sa += '-Perf' }
 if ($BootArgs) { $sa += @('-BootArgs', "`"$BootArgs`"") }
 if ($Launch -eq 'agent') { $env:YDK_GUEST_RUN = '1' } else { Remove-Item Env:YDK_GUEST_RUN -ErrorAction SilentlyContinue }

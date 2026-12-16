@@ -23,7 +23,7 @@ if (Test-Path '.env') {
 	}
 }
 $old = @(Get-ChildItem 'build\logs\daily' -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
-$proc = Start-Process pwsh -ArgumentList (@('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Fast') + $Extra) -PassThru
+$proc = Start-Process pwsh -ArgumentList (@('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path) + $Extra) -PassThru
 $log = $null; $t0 = $null
 for ($i = 0; $i -lt 300 -and -not ($log -and $t0); $i++) {
 	Start-Sleep 1

@@ -20,9 +20,8 @@ BEGIN
     EDITTEXT        IDC_IMAGE, 56, 16, 212, 12, ES_AUTOHSCROLL
     PUSHBUTTON      "参照...", IDC_IMAGE_BROWSE, 272, 15, 44, 14
     LTEXT           "(空なら download\\macos-image.txt のイメージ)", -1, 56, 30, 212, 8
-    AUTOCHECKBOX    "Fast mode", IDC_FAST, 14, 43, 90, 10
-    AUTOCHECKBOX    "GPU を使用する", IDC_GPU, 110, 43, 90, 10
-    AUTOCHECKBOX    "自動で再起動しない", IDC_NORESTART, 206, 43, 110, 10
+    AUTOCHECKBOX    "GPU を使用する", IDC_GPU, 14, 43, 90, 10
+    AUTOCHECKBOX    "自動で再起動しない", IDC_NORESTART, 110, 43, 110, 10
     LTEXT           "正規の kext をロードする:", -1, 14, 57, 92, 8
     AUTOCHECKBOX    "AMFI", IDC_REALAMFI, 108, 56, 44, 10
     AUTOCHECKBOX    "Sandbox と Quarantine", IDC_REALSBX, 156, 56, 110, 10

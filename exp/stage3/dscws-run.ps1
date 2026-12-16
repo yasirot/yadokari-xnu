@@ -1,5 +1,5 @@
 # 共有キャッシュの影の触った量を測る起動 (internal/todo/handoff-2026-12-04.md の次の手 1。ydkd-xnu の YDK_DSCWS=1)。
-# tools/start-macos.ps1 -Fast で起こし、リポジトリの .env があればログインし (bootbench.ps1 と同じ)、入力の項目 W を
+# tools/start-macos.ps1 で起こし、リポジトリの .env があればログインし (bootbench.ps1 と同じ)、入力の項目 W を
 # 送る: Dock が出た時 (dock)、その 20 秒後 (dock20)、ターミナルを開いた後 (terminal)、Safari を開いた後 (safari)。
 # ターミナルは Dock のアイコンを押して開き、Safari はそのターミナルで open -a Safari (前の閉じ方で窓が復元されていれば
 # ログインの時にもう開いている)。最後に W (end) を送ってシステム終了を頼む。画面は 15 秒ごとに -Out に書く。
@@ -45,7 +45,7 @@ $env:YDK_FB_DUMP = Join-Path $Out 'fb.bmp'
 $env:YDK_FB_DUMP_EVERY = '15'
 $old = @(Get-ChildItem 'build\logs\daily' -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
 $sm = (Resolve-Path 'tools\start-macos.ps1').Path
-$sa = @('-NoProfile', '-File', $sm, '-Fast')
+$sa = @('-NoProfile', '-File', $sm)
 if ($Perf) { $sa += '-Perf' }
 $proc = Start-Process pwsh -ArgumentList $sa -PassThru
 $log = $null; $t0 = $null

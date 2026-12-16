@@ -1,11 +1,11 @@
 # ゲストで決まったスクリプトを走らせて、結果を共有フォルダで受け取る起動 (12-12。アプリの窓ではなく、コマンドの仕事の速さを測る)。
-# tools/start-macos.ps1 -Fast で起こし (YDK_GUEST_RUN=1、-Share <フォルダ> を /Volumes/ydk に書ける形で見せる)、.env があればログインし、
+# tools/start-macos.ps1 で起こし (YDK_GUEST_RUN=1、-Share <フォルダ> を /Volumes/ydk に書ける形で見せる)、.env があればログインし、
 # Dock の -Settle 秒後に入力の項目 R で「zsh /Volumes/ydk/<-Script の名前>」を頼む (quit-run.ps1 の -Launch agent と同じ口。打つ字は使わない)。
 # スクリプトは結果を /Volumes/ydk/out.txt に書き、終わったら /Volumes/ydk/done.txt を作ること。done.txt が出たら (または -Timeout 秒で)
 # システム終了 (S) を頼む。-Files のファイルは共有フォルダへ写す (スクリプトが使う入力)。out.txt などは記録のフォルダにも写す。
 #   pwsh -File exp\stage3\cmd-run.ps1 -Script exp\stage3\bench-compile.zsh -Files tools\perf\ubench\ubench.c,exp\stage3\bench-t.swift
 #     [-BootArgs 'ydk_faround_exec=0'] [-Perf] [-Settle 20] [-Timeout 900]
-# -BootArgs はランチャーが Fast mode の同じ名前の値を抜いてから足す (12-12 から。前は後ろに足すだけで、先に出た Fast mode の値が勝っていた)
+# -BootArgs はランチャーが 同じ名前の値を抜いてから足す
 param([Parameter(Mandatory)][string]$Script, [string[]]$Files = @(), [string]$BootArgs = '', [switch]$Perf, [int]$Settle = 20,
 	[int]$Timeout = 900, [int]$MaxWait = 900, [ValidateSet('debug', 'veh', 'hybrid')][string]$Trap = 'debug')
 $ErrorActionPreference = 'Stop'
@@ -26,7 +26,7 @@ Copy-Item $Script (Join-Path $share $sname)
 # pwsh -File で渡すと「a,b」は 1 つの文字列で届く (guest-cmds.ps1 の -Fetch と同じ)
 foreach ($f in @($Files | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { Copy-Item $f $share }
 $old = @(Get-ChildItem 'build\logs\daily' -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
-$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Fast', '-Share', "`"$share`"", '-ShareName', 'ydk', '-ShareWrite', '-Trap', $Trap)
+$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Share', "`"$share`"", '-ShareName', 'ydk', '-ShareWrite', '-Trap', $Trap)
 if ($Perf) { $sa += '-Perf' }
 if ($BootArgs) { $sa += @('-BootArgs', "`"$BootArgs`"") }
 $env:YDK_GUEST_RUN = '1'

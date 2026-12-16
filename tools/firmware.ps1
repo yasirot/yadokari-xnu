@@ -24,12 +24,13 @@
 # 12-13: 5 の前に GPU の bundle と本物の AMFI の鍵を入れる (-NoGpu でない時。Data の /Library/GPUBundles に bundle が無いか、NVRAM に
 # AMFITrustedKeys が無ければ tools/install-gpu-bundle.ps1 -NvramInPlace -Fat <-GpuFat>。Recovery を 1 回起こす。本物の Mac には無い起動)。
 # GPU なしでは設定アシスタントが終わらない (todo の nogpusetup)。-Backup で、bundle を入れる前のイメージと NVRAM を
-# <イメージの横>\backup-before-gpu に控える。-Fast は start-macos.ps1 に渡す (毎日と同じ書き換えの切り替えにして、共有キャッシュの
-# 見出し .ydkdsch を上書きしない。todo の dsctag)
+# <イメージの横>\backup-before-gpu に控える。ここで起こすものは
+# 全部 YDK_PLAIN=1 (速い形の値を足さない。src/ydkd-xnu/defaults.c)
 param([Parameter(Mandatory = $true)][string]$Image, [Parameter(Mandatory = $true)][string]$Nvram, [switch]$DryRun,
 	[int]$Cpus = 8, [int]$Mem = 6144, [string]$SmbiosFile = '', [int]$MaxBoots = 10, [switch]$FakeGraft, [switch]$NoGpu, [switch]$FakeAmfi, [switch]$FakeSandbox,
-	[switch]$Fast, [string]$GpuFat = '', [switch]$Backup)
+	[string]$GpuFat = '', [switch]$Backup)
 $ErrorActionPreference = 'Stop'
+if ($null -eq $env:YDK_PLAIN) { $env:YDK_PLAIN = '1' }
 # コンソールの簡易編集 (QuickEdit) を切る: 最小化した窓をクリックすると選択の状態になり、台本もゲストの記録の書き出しも止まる (12-13)。
 # コンソールでない時 (入力を繋ぎ替えた時) は何もしない
 try {
@@ -157,7 +158,6 @@ for ($boot = 1; $boot -le $MaxBoots; $boot++) {
 if ($FakeAmfi) { $sa += '-FakeAmfi' }
 if ($FakeSandbox) { $sa += '-FakeSandbox' }
 	if ($NoGpu) { $sa += '-NoGpu' }
-	if ($Fast) { $sa += '-Fast' }
 	if (-not (Test-Path $plist)) {
 		Note "Boot.plist が無い ($vol $folder): ふつうの起動"
 		Note ("起こすコマンド: start-macos.ps1 " + (($sa | Select-Object -Skip 3) -join ' '))

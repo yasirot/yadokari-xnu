@@ -306,7 +306,6 @@ static int ini_int(const wchar_t *key, int def)
 static void cfg_defaults(struct cfg *c)
 {
 	memset(c, 0, sizeof *c);
-	c->fast = 1;
 	c->gpu = 1;
 	c->clipboard = 1; /* Windows とゲストでクリップボードの文字を行き来させる (ydkd-xnu の --clipboard) */
 	c->real_amfi = 1;
@@ -330,7 +329,6 @@ static void cfg_load(struct cfg *c)
 {
 	cfg_defaults(c);
 	ini_str(L"image", c->image, MAX_PATH);
-	c->fast = ini_int(L"fast", c->fast);
 	c->gpu = ini_int(L"gpu", c->gpu);
 	c->clipboard = ini_int(L"clipboard", c->clipboard);
 	/* 速さの記録 (YDK_PERF=1): プロセスの名前ごとのフォルトとトラップの時間を数え、システム終了の時に記録 (play-1.log) に出す。
@@ -384,7 +382,6 @@ static void cfg_save(const struct cfg *c)
 		}
 	}
 	ini_put(L"image", c->image);
-	ini_put_int(L"fast", c->fast);
 	ini_put_int(L"gpu", c->gpu);
 	ini_put_int(L"clipboard", c->clipboard);
 	ini_put_int(L"perf", c->perf);
@@ -581,7 +578,7 @@ static void drive_lists(const struct cfg *c, wchar_t *skip, wchar_t *write, int 
 
 /*
  * ba から、extra の項目と名前 (= の前まで。= が無ければ全体) が同じ項目を抜く (12-12)。XNU の PE_parse_boot_argn は先に出た方を
- * 使うので、--boot-args を後ろに足すだけでは Fast mode の値 (例 ydk_faround_exec=16) を上書きできなかった
+ * 使うので、--boot-args を後ろに足すだけでは前にある同じ名前の値を上書きできない
  */
 static void ba_drop_same(wchar_t *ba, const wchar_t *extra)
 {
@@ -732,41 +729,8 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 	/* 起動の引数 (play.ps1 の段 3 の形に、start-macos.ps1 の足すもの、正規の AMFI と Sandbox) */
 	wchar_t ba[2048];
 	wchar_t wsnap[256], wgrp[40], wsys[40];
-	swprintf(ba, 2048, L"ydk_unauth_root=1 ydk_rootsnap=%ls ydk_bootuuid=%ls -no_panic_dialog ydk_rootuuid=%ls%ls%ls%ls%ls",
+	swprintf(ba, 2048, L"ydk_unauth_root=1 ydk_rootsnap=%ls ydk_bootuuid=%ls -no_panic_dialog ydk_rootuuid=%ls%ls%ls%ls",
 		 W8(p->bi.snap, wsnap, 256), W8(p->bi.group, wgrp, 40), W8(p->bi.system, wsys, 40), p->gpu ? L" ydk_gpu=1" : L"",
-		 c->fast ? L" ydk_srreplay_file=1 ydk_faround_file=1 ydk_srreplay_fork=1 ydk_contig=1 ydk_famax=256 ydk_resfast=1"
-			   /* ydk_stackfault=3 (12-13。前は 1 = 頭の 4 枚): 小さな環境の pthread_create_join 74 → 69〜71 µs。2 枚ではフォルトが戻り 82〜88 µs */
-			   L" ydk_protfault=1 ydk_mmapfault=1 ydk_stackfault=3 ydk_srreplay_probe=32 ydk_bigrun=1"
-			   /* __DATA_CONST を写しに替えても影を外さない (パッチ 0037。Safari の更新の WebKit を読む WebContent の立ち上げのフォルト。利用者「入れちゃっていいよ」12-06) */
-			   L" ydk_dckeep=1"
-			   /* ファイルの私的な写しへの書きの先置き (user_ydk.c。利用者「フォルトを減らしまくって」12-06)。
-			    * ファイルのコードの実行の先置き (ydk_faround_exec=16) は 12-12 に外した: 置いたページの約 27% しか使われず、ubench の spawn、
-			    * clang --version (約 3 割遅い)、Safari の主スレッドの trap (温かい回 65〜83 ms、初回 181 ms 多い) のどれでも損 (internal/todo/review-claude-2026-12-12.md) */
-			   L" ydk_facow=1 ydk_forkcow=1"
-			   /* 名前ごとに前に踏んだ共有キャッシュの単位をまとめて置く (shadow_ydk.c。12-06) */
-			   L" ydk_shadow_byname=1"
-			   /* 初めて動くファイルの依存を裏で先に取り込む (ingest_ydk.c。todo の firstrun、12-06) */
-			   L" ydk_ingest_deps=1"
-			   /* 返された大きいデータ用バッファを使い回す (パッチ 0039。Apple の zlib の kext が展開のたびに取っては返す。1 回目の Safari 4.32 → 3.87 秒、
-			    * 3 回ずつ。todo の coldlaunch、12-09 に入れた) */
-			   L" ydk_klcache=1"
-			   /* iOS シミュレーターの process で、dyld_sim が貼った iPad の共有キャッシュにも影を置く (shadow_ydk.c の simshadow。
-			    * iPad の起動 29.3 / 29.7 → 21.4〜26.2 秒。12-11 に入れた) */
-			   L" ydk_simshadow=1"
-			   /* dyld_sim から見た macOS 側の libsystem_kernel / platform / pthread の st_dev を dyld_sim のものに合わせ、キャッシュの上書きと
-			    * 見られないようにする (user_ydk.c の sd_leave。xpcproxy_sim 1 回の読み / 書きのフォルト 547 / 574 → 84 / 102、
-			    * iPad の起動 28.3 → 23.5 / 25.2 秒。利用者「入れちゃっていいよ」12-15) */
-			   L" ydk_simdev=1"
-			   /* macOS の共有キャッシュを band に page-in し、影のファイルを使わない (band_ydk.c、パッチ 0040。ydkd-xnu の YDK_DSCBAND=1 と組。
-			    * 影の回と同じ条件で交互に測って同じ所: Safari 3.47 / 2.64 秒 (影 3.72 / 2.71)、umap 530 万 (影 538 万)。12-11) */
-			   L" ydk_band=1"
-			   /* vCPU と ydkproc のやり取りの競合・空回りを削る (todo の simcpu、12-13〜14):
-			    * - ydk_kslot=1: 共通 mailbox を取り合わずスレッドの枠の state だけを見る (busybox 8 並列で syscall 160 → 880 万回/秒)
-			    * - ydk_kspin_adapt=1: urun 後の空回りを早く戻りそうなスレッドだけにする (空回り 38% → 12%)
-			    * - ydk_pollclaim=1: 数の変化ごとに cmpxchg で取った 1 CPU だけ upoll (YDK_IDLE_CLAIM=1・YDK_IDLE_SPINNERS=2 と組。
-			    *   iPad 起動 37.6 秒 638 コア秒 → 34.1 秒 543 コア秒) */
-			   L" ydk_kslot=1 ydk_kspin_adapt=1 ydk_pollclaim=1"
-			 : L"",
 		 p->real_amfi ? L" ydk_realamfi=1" : L"", p->real_sbx ? L" ydk_realsbx=1" : L"");
 	/* 速さの記録: 全部のプロセスの名前ごとにフォルトの種類 (共有キャッシュ / ファイル / 無名) も数える (replay_ydk.c の ydk_pfkind=*) */
 	if (c->perf && wcslen(ba) + 16 < 2048)
@@ -885,41 +849,8 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 	return 0;
 }
 
-/* 子の環境変数: 今の環境に、常に置くもの (入力のファイル、YDK_DSCVIEW_DC、YDK_TRAP) と、Fast mode の値 (前もって決めて
- * あるものはそのまま。start-macos.ps1 と同じ) を足す。並びは名前の順 (CreateProcess の決まり) */
-static const wchar_t *fast_env[][2] = {
-	{L"YDK_UNMAP_KNOWN", L"1"}, {L"YDK_PH_KNOWN", L"1"}, {L"YDK_UPROT", L"1"}, {L"YDK_BIGVIEW", L"2"}, {L"YDK_BIGPH", L"1"},
-	{L"YDK_SPARE_THREAD", L"1"}, {L"YDK_RAM_TOUCH", L"2"},
-	/* ydkproc の作り置きと使い回し:
-	 * - 12-06: 4 個ではログイン前後の XPC 同時起動で尽きていた (093014)。
-	 * - 12-13: 並列 cptest で Windows の CreateProcess が直列化 (10〜15 ms/個) していることを確認。作り手 24 本は待ち行列と
-	 *   CPU 競合を増やすだけなので 6 本 + 低優先度 (YDK_SPARE_LOWPRIO=1) に抑え、短命・単一スレッドの ydkproc を非同期に掃除して
-	 *   再利用する (YDK_PROC_REUSE=2)。macOS 全体で fork_exit 9.1 → 2.4 ms、fork_exec 21.7 → 11.0 ms、posix_spawn 12.2 → 8.0 ms */
-	{L"YDK_SPARE", L"32"}, {L"YDK_SPARE_WORKERS", L"6"}, {L"YDK_SPARE_LOWPRIO", L"1"}, {L"YDK_PROC_REUSE", L"2"},
-	{L"YDK_HOST_CURSOR", L"1"}, {L"YDK_GPU_HIRES", L"1"}, {L"YDK_GPU_WINDOW", L"1"}, {L"YDK_GPU_WINDOW_CAPTURE", L"0"},
-	{L"YDK_GS_MOVE", L"1"}, {L"YDK_THREAD_POOL", L"4"},
-	/* 置き場所が足りない %gs を低い番地の置き場で受ける (src/ydkd-xnu/gsabs.h。Safari の更新の WebKit で、ページのロードが 11 秒 → 2.9 秒) */
-	{L"YDK_GS_ABS", L"1"},
-	/* 共有キャッシュの影を疎なファイルにし、触った粒だけゲストに埋めさせる (src/ydkd-xnu/shadow.c の sparse_create。影 4.88 → 1.97 GB。12-06) */
-	{L"YDK_DSCFILL", L"sparse"},
-	/* ディスクの先読みの記録を前の起動と混ぜず、上限 (4 GB) までの印にする (src/ydkd-xnu/hostdisk.c の rd_save。混ぜ続けて 24.5 GB に
-	 * 積み上がり、先読みが効いていなかった。1 回目の Safari の区間のディスクの待ち 500 → 110 ms。12-08、todo の coldlaunch)。
-	 * 12-09: fresh → recent (直近 3 回の起動の記録を、2 つ以上に出る所 → 直前だけ → 古いだけの順に先読み。直前の起動で Safari を
-	 * 開かなかった次の起動でも、1 回目の Safari の区間のディスクの待ち 1,317 → 95 ms) */
-	{L"YDK_DISK_RECORD", L"recent"},
-	/*
-	 * macOS の共有キャッシュの band (起動の引数 ydk_band=1 と組。影のファイルを使わない。12-11。decisions の「shadow file を外す」)。
-	 * iOS シミュレーターのキャッシュの直の map (YDK_DSCDIRECT=1) はまだ入れない (iPad の起動 25.6 / 28.0 秒で影の温まった回 24.8 / 25.2 秒に
-	 * 届かず、起動の時の先読みが macOS の Dock までを数秒遅くする)
-	 */
-	{L"YDK_DSCBAND", L"1"},
-	/* idle の群れの起こしと空回り見張りの上限 (起動の引数 ydk_pollclaim=1 と組。12-13〜14、todo の simcpu) */
-	{L"YDK_IDLE_CLAIM", L"1"},
-	{L"YDK_IDLE_SPINNERS", L"2"},
-	/* img_scan の busy_lo..hi を使い、初回 64KB 確保と uproc_busy の VirtualQueryEx を省く (12-14。衝突時は -2 で従来の道にフォールバック) */
-	{L"YDK_VAD_TRACK", L"1"},
-};
-
+/* 子の環境変数: 今の環境に、常に置くもの (入力のファイル、YDK_TRAP など) を足す。速さの値は ydkd-xnu が自分で決める (defaults.c)。
+ * 並びは名前の順 (CreateProcess の決まり) */
 static int env_name_cmp(const void *a, const void *b)
 {
 	const wchar_t *x = *(const wchar_t *const *)a, *y = *(const wchar_t *const *)b;
@@ -969,9 +900,6 @@ static wchar_t *build_env(const struct cfg *c, const wchar_t *logdir, int print)
 	} while (0)
 	for (size_t i = 0; i < sizeof always / sizeof always[0]; i++)
 		SETVAR(always[i][0], always[i][1], 0);
-	if (c->fast)
-		for (size_t i = 0; i < sizeof fast_env / sizeof fast_env[0]; i++)
-			SETVAR(fast_env[i][0], fast_env[i][1], 1);
 	if (c->perf)
 		SETVAR(L"YDK_PERF", L"1", 0);
 	if (c->trap[0])
@@ -1284,7 +1212,6 @@ static void cfg_to_dialog(HWND d, const struct cfg *c)
 {
 	wchar_t n[32];
 	SetDlgItemTextW(d, IDC_IMAGE, c->image);
-	CheckDlgButton(d, IDC_FAST, c->fast ? BST_CHECKED : BST_UNCHECKED);
 	CheckDlgButton(d, IDC_GPU, c->gpu ? BST_CHECKED : BST_UNCHECKED);
 	CheckDlgButton(d, IDC_CLIPBOARD, c->clipboard ? BST_CHECKED : BST_UNCHECKED);
 	CheckDlgButton(d, IDC_PERF, c->perf ? BST_CHECKED : BST_UNCHECKED);
@@ -1314,7 +1241,6 @@ static void cfg_from_dialog(HWND d, struct cfg *c)
 {
 	cfg_defaults(c);
 	GetDlgItemTextW(d, IDC_IMAGE, c->image, MAX_PATH);
-	c->fast = IsDlgButtonChecked(d, IDC_FAST) == BST_CHECKED;
 	c->gpu = IsDlgButtonChecked(d, IDC_GPU) == BST_CHECKED;
 	c->clipboard = IsDlgButtonChecked(d, IDC_CLIPBOARD) == BST_CHECKED;
 	c->perf = IsDlgButtonChecked(d, IDC_PERF) == BST_CHECKED;
@@ -1640,11 +1566,7 @@ static int parse_opts(int argc, wchar_t **argv, int i, struct cfg *c, wchar_t *e
 		} else if (!wcscmp(a, L"--fb")) {
 			TAKE();
 			wcopy(c->fb, 32, v);
-		} else if (!wcscmp(a, L"--fast"))
-			c->fast = 1;
-		else if (!wcscmp(a, L"--no-fast"))
-			c->fast = 0;
-		else if (!wcscmp(a, L"--gpu"))
+		} else if (!wcscmp(a, L"--gpu"))
 			c->gpu = 1;
 		else if (!wcscmp(a, L"--no-gpu"))
 			c->gpu = 0;
@@ -1752,7 +1674,7 @@ static const wchar_t *const usage =
 	L"引数 (download\\launcher.ini の設定の上に重ねる):\r\n"
 	L"  --defaults            ini を読まず既定から (スクリプト用)\r\n"
 	L"  --image <img>  --nvram <file>  --cpus <n>  --mem <MB>  --fb <WxH>\r\n"
-	L"  --[no-]fast  --[no-]gpu  --[no-]real-amfi  --[no-]real-sandbox  --[no-]restart (--no-restart)  --[no-]clipboard\r\n"
+	L"  --[no-]gpu  --[no-]real-amfi  --[no-]real-sandbox  --[no-]restart (--no-restart)  --[no-]clipboard\r\n"
 	L"  --share <dir> --share-name <名前> --share-write  --no-share\r\n"
 	L"  --drives  --drives-hide <文字>  --drives-write <文字>  --no-drives  --share-network\r\n"
 	L"  --boot-args \"...\"  --env 名前=値 (値が空なら消す)  --[no-]perf (速さの記録)  --trap debug|veh\r\n"

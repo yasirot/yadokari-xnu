@@ -643,11 +643,8 @@ int32_t hostdisk_io(uint32_t idx, uint32_t write, uint64_t off, uint64_t buf, ui
 	return ret;
 }
 
-static void aio_drain(void);
-
 void hostdisk_flush(void)
 {
-	aio_drain(); /* 非同期ディスク I/O の進行中のものを待つ */
 	dq_drain(); /* 後に回した穴開けの残り */
 	for (uint32_t i = 0; i < ndisks; i++)
 		if (!disks[i].readonly)
@@ -919,119 +916,4 @@ int hostdisk_unmap_stats(uint64_t *calls, uint64_t *bytes, uint64_t *fails)
 	*bytes = (uint64_t)unmap_bytes;
 	*fails = (uint64_t)unmap_fail;
 	return *calls || *fails;
-}
-
-/*
- * --- 非同期ディスク I/O (版 37。ydk_disk_async=1/2) ---
- *
- * XNU の vCPU スレッドの上で ReadFile / WriteFile を同期で待つと、キャッシュミスや書き込みの間その CPU が
- * 完全にブロックされ、UI や他プロセスの応答が止まる。ワーカースレッドに投げて vCPU を即解放し、完了時に
- * mailbox を増やして CPU 0 を起こす。
- */
-#define AIO_Q 64
-#define AIO_WORKERS 4
-struct aio_comp {
-	uint32_t tag;
-	int32_t ret;
-};
-static struct ydk_disk_req aio_q[AIO_Q];
-static uint32_t aio_qhead, aio_qtail;
-static SRWLOCK aio_qlock = SRWLOCK_INIT;
-static CONDITION_VARIABLE aio_qcv = CONDITION_VARIABLE_INIT;
-static struct aio_comp aio_c[AIO_Q];
-static uint32_t aio_chead, aio_ctail;
-static SRWLOCK aio_clock = SRWLOCK_INIT;
-static volatile int32_t aio_mb;
-static volatile LONG aio_inflight;
-static volatile LONG aio_started;
-static void (*aio_wake_fn)(void);
-
-static DWORD WINAPI aio_worker(LPVOID arg)
-{
-	(void)arg;
-	for (;;) {
-		struct ydk_disk_req r;
-		AcquireSRWLockExclusive(&aio_qlock);
-		while (aio_qhead == aio_qtail)
-			SleepConditionVariableSRW(&aio_qcv, &aio_qlock, INFINITE, 0);
-		r = aio_q[aio_qtail % AIO_Q];
-		aio_qtail++;
-		ReleaseSRWLockExclusive(&aio_qlock);
-
-		int32_t ret = hostdisk_io(r.idx, r.write & 1u, r.off, r.buf, r.len);
-
-		AcquireSRWLockExclusive(&aio_clock);
-		aio_c[aio_chead % AIO_Q].tag = r.tag;
-		aio_c[aio_chead % AIO_Q].ret = ret;
-		aio_chead++;
-		ReleaseSRWLockExclusive(&aio_clock);
-
-		InterlockedIncrement((volatile LONG *)&aio_mb);
-		if (aio_wake_fn)
-			aio_wake_fn();
-		InterlockedDecrement(&aio_inflight);
-	}
-	return 0;
-}
-
-static void aio_ensure_workers(void)
-{
-	if (InterlockedCompareExchange(&aio_started, 1, 0) == 0) {
-		for (int i = 0; i < AIO_WORKERS; i++) {
-			HANDLE th = CreateThread(NULL, 0, aio_worker, NULL, 0, NULL);
-			if (th)
-				CloseHandle(th);
-		}
-	}
-}
-
-void hostdisk_set_wake(void (*wake)(void))
-{
-	aio_wake_fn = wake;
-}
-
-volatile int32_t *hostdisk_mailbox(void)
-{
-	return &aio_mb;
-}
-
-int32_t hostdisk_io_submit(const struct ydk_disk_req *req)
-{
-	if (!req || req->idx >= ndisks || req->off > disks[req->idx].size || req->len > disks[req->idx].size - req->off ||
-	    ((req->write & 1u) && disks[req->idx].readonly))
-		return -1;
-	aio_ensure_workers();
-	AcquireSRWLockExclusive(&aio_qlock);
-	if (aio_qhead - aio_qtail >= AIO_Q - 1) {
-		ReleaseSRWLockExclusive(&aio_qlock);
-		return -2; /* キュー満杯: arch 層は同期パスにフォールバック */
-	}
-	InterlockedIncrement(&aio_inflight);
-	aio_q[aio_qhead % AIO_Q] = *req;
-	aio_qhead++;
-	ReleaseSRWLockExclusive(&aio_qlock);
-	WakeConditionVariable(&aio_qcv);
-	return 0;
-}
-
-int32_t hostdisk_io_poll(uint32_t *tag, int32_t *ret)
-{
-	AcquireSRWLockExclusive(&aio_clock);
-	if (aio_chead == aio_ctail) {
-		ReleaseSRWLockExclusive(&aio_clock);
-		return 0;
-	}
-	struct aio_comp c = aio_c[aio_ctail % AIO_Q];
-	aio_ctail++;
-	ReleaseSRWLockExclusive(&aio_clock);
-	*tag = c.tag;
-	*ret = c.ret;
-	return 1;
-}
-
-static void aio_drain(void)
-{
-	ULONGLONG t0 = GetTickCount64();
-	while (aio_inflight > 0 && GetTickCount64() - t0 < 5000)
-		Sleep(1);
 }

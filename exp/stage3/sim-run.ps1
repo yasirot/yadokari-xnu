@@ -1,5 +1,5 @@
 # iOS シミュレーターの起動で、初めて動くファイルの取り込みの時間を測る起動 (todo の firstfast、12-06)。
-# tools/start-macos.ps1 -Fast -Perf で起こし、リポジトリの .env があればログインし (quit-run.ps1 と同じ)、Dock の -Settle 秒後に
+# tools/start-macos.ps1 -Perf で起こし、リポジトリの .env があればログインし (quit-run.ps1 と同じ)、Dock の -Settle 秒後に
 # Spotlight でターミナルを開いて `xcrun simctl bootstatus <-Udid> -b` を打つ (iPad を起動して、起動し終わるまで待つ)。
 # iOS 側 (simruntime / CoreSimulator) のファイルの取り込みが -Quiet 秒続けて無くなるか、-SimWait 秒たったらシステム終了 (S) を頼む。
 # 終わったら、その回の iOS 側の取り込みの数と時間の内訳 (送る、順番を待つ、調べる、それぞれの中身) を summary.txt と画面に出す。
@@ -22,7 +22,7 @@ if (Test-Path '.env') {
 	}
 }
 $old = @(Get-ChildItem 'build\logs\daily' -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
-$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Fast')
+$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path)
 if (-not $NoPerf) { $sa += '-Perf' } # -NoPerf: ydk_pfkind=* を付けない (-BootArgs で名前を絞って数える時)
 if ($BootArgs) { $sa += @('-BootArgs', "`"$BootArgs`"") }
 $proc = Start-Process pwsh -ArgumentList $sa -PassThru

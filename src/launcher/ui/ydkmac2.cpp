@@ -7,7 +7,7 @@
 //   描き、フォーカスは窓の中で持つ (Tab / Shift+Tab、Space で切り替え、Enter で起動、Alt+S/D/K/L)
 // - 引数: --ini <path> (設定のファイルを替える)、--dark / --light (launcher.ini の theme より先)、--noactivate (確かめ用。
 //   focus を取らずに出して後ろに置く)。ほかの引数は ydkmac と同じ: 1 つ目が --print-args、start、stop、status ならコマンド、
-//   そうでなければ設定の引数 (--perf、--no-fast など) を launcher.ini の上に重ねて画面を開く
+//   そうでなければ設定の引数 (--perf、--no-gpu など) を launcher.ini の上に重ねて画面を開く
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -49,7 +49,7 @@ static const wchar_t kIconCheck[] = L"", kIconCopy[] = L"", kIconWarning[]
 
 enum Kind { K_BUTTON, K_TOGGLE, K_CHECK, K_CHIP, K_EDIT, K_ICON };
 enum Id {
-	ID_START = 1, ID_SHUTDOWN, ID_KILL, ID_LOGS, ID_IMAGE, ID_IMAGE_BROWSE, ID_FAST, ID_GPU, ID_RESTART, ID_AMFI, ID_SBX,
+	ID_START = 1, ID_SHUTDOWN, ID_KILL, ID_LOGS, ID_IMAGE, ID_IMAGE_BROWSE, ID_GPU, ID_RESTART, ID_AMFI, ID_SBX,
 	ID_CPUS, ID_MEM, ID_CLIP, ID_SHAREON, ID_SHARE, ID_SHARE_BROWSE, ID_SHARENAME, ID_SHAREWRITE, ID_DRIVESON, ID_SHARENET,
 	ID_PERF, ID_COPY, ID_OUTPUT, ID_DRV0 = 100
 };
@@ -539,7 +539,6 @@ static void draw_launch_card(float x, float y, float w, float h)
 	text(L"空欄なら download\\macos-image.txt のイメージを使う", g_fCaption, rc(p.x + kLabelW, p.y, p.w - kLabelW, kCapH),
 	     C->muted_foreground);
 	p.y += kCapH;
-	toggle_row(p, ID_FAST, L"Fast mode", L"速くするための設定をまとめて有効にする (推奨)", g_cfg.fast);
 	toggle_row(p, ID_GPU, L"GPU を使用する", nullptr, g_cfg.gpu);
 	toggle_row(p, ID_RESTART, L"自動で起動し直す", L"macOS で再起動を選んだとき", !g_cfg.no_restart);
 
@@ -872,7 +871,6 @@ static void activate(int id)
 	case ID_LOGS: ydkc_open_logs(); break;
 	case ID_IMAGE_BROWSE: browse_image(); break;
 	case ID_SHARE_BROWSE: browse_folder(); break;
-	case ID_FAST: g_cfg.fast = !g_cfg.fast; break;
 	case ID_GPU: g_cfg.gpu = !g_cfg.gpu; break;
 	case ID_RESTART: g_cfg.no_restart = !g_cfg.no_restart; break;
 	case ID_AMFI: g_cfg.real_amfi = !g_cfg.real_amfi; break;

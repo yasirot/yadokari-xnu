@@ -1,4 +1,4 @@
-# 長時間の試験 (12-15、利用者「1,2 だね」)。macOS を -Fast で起こし (iPad は起こさない)、Dock の後にまず -IdleFirst 秒そのまま置き
+# 長時間の試験 (12-15、利用者「1,2 だね」)。macOS を起こし (iPad は起こさない)、Dock の後にまず -IdleFirst 秒そのまま置き
 # (印 i0 → i1。静かな時の ydkd-xnu の内訳を見る区間)、それから soak.zsh を -Hours 時間まわす (印 w0、以後 -MarkEvery 秒ごとに w1, w2 ...)。
 # 終わったら (done.txt か時間切れ) 印 end を置いてシステム終了。
 #   pwsh -File exp\stage3\soak-run.ps1 [-Hours 2] [-Idle 60] [-IdleFirst 300] [-Perf] [-MarkEvery 600] [-Tag 名前]
@@ -23,7 +23,7 @@ $share = Join-Path (Resolve-Path 'build\logs').Path ('soakshare-' + (Get-Date -F
 New-Item -ItemType Directory -Force $share | Out-Null
 Copy-Item 'exp\stage3\soak.zsh', 'tools\perf\ubench\ubench.c', 'exp\stage3\bench-t.swift' $share
 $old = @(Get-ChildItem 'build\logs\daily' -Directory -ErrorAction SilentlyContinue | ForEach-Object Name)
-$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Fast', '-Share', "`"$share`"", '-ShareName', 'ydk', '-ShareWrite')
+$sa = @('-NoProfile', '-File', (Resolve-Path 'tools\start-macos.ps1').Path, '-Share', "`"$share`"", '-ShareName', 'ydk', '-ShareWrite')
 if ($Perf) { $sa += '-Perf' }
 if ($BootArgs) { $sa += @('-BootArgs', "`"$BootArgs`"") }
 $env:YDK_GUEST_RUN = '1'
