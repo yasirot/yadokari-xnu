@@ -25,7 +25,7 @@
 #include "../xnu-arch/include/ydk_xnu/host.h"
 
 #define YDK_USHARED_MAGIC 0x55444b59u /* "YDKU" */
-#define YDK_USHARED_VERSION 14
+#define YDK_USHARED_VERSION 16
 
 /*
  * CreateRemoteThread に渡す引数 (枠の番号) に足す印 (版 6): デバッガーの口でも入口で止まらず (ydk_park を踏まず)、
@@ -70,7 +70,11 @@ enum {
 };
 
 struct ydk_uslot {
-	volatile int32_t state;
+	/*
+	 * 版 16: 枠を 64 バイトに揃える。ほかのスレッドの枠と同じキャッシュの行に載ると、2 本のスレッドのやりとり (mach_msg、pipe) が 3〜6% 遅い。
+	 * 版 13 までは 320 バイトで、たまたま揃っていた (arm64 の欄を足して崩れた)
+	 */
+	_Alignas(64) volatile int32_t state;
 	/* ydkproc のスレッドが答えを空回りで待っている (カーネルは urun のイベントを鳴らさなくてよい) */
 	volatile int32_t child_spinning;
 	uint32_t kind; /* YDK_UEV_* */
@@ -106,8 +110,11 @@ struct ydk_uslot {
 	uint64_t n_local_ulock;       /* ローカル完結した ulock 回数 */
 	/* 版 14: arm64 のプロセス。uproc_stop が 1 にし、インタプリタが命令の切れ目で見て、自分から渡す (YDK_UEV_STOP) */
 	volatile int32_t a64_stop;
-	int32_t pad_a64;
+	/* 版 15: カーネルが下の a64_cpu を書き換えた (thread_set_state)。ydkproc は、止まっていた所を捨てて新しい状態から走る */
+	volatile int32_t a64_set;
+	uint64_t a64_cpu; /* 版 15: この枠のスレッドの struct a64_cpu (ydkproc の中の番地)。US_PENDING と US_KERNEL の間は正しい */
 };
+_Static_assert(sizeof(struct ydk_uslot) % 64 == 0, "ydk_uslot");
 
 struct ydk_ushared {
 	uint32_t magic, version;

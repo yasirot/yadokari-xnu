@@ -2354,7 +2354,8 @@ hfs_do_mount(thread_call_param_t p0, thread_call_param_t p1)
 			hfs_mount_share = i; /* hfs_mount が読む (付けるのはこのスレッドだけ) */
 			hfs_mount_local = local;
 			err = kernel_mount("ydkhost", NULLVP, NULLVP, path, NULL, 0,
-			    (writable ? 0 : MNT_RDONLY) | MNT_NOEXEC | MNT_NOSUID | MNT_NODEV | MNT_IGNORE_OWNERSHIP,
+			    (writable ? 0 : MNT_RDONLY) | MNT_NOEXEC | MNT_NOSUID | MNT_NODEV | MNT_IGNORE_OWNERSHIP |
+			    (got && (r.flags & YDK_SHARE_F_HIDDEN) != 0 ? MNT_DONTBROWSE : 0),
 			    KERNEL_MOUNT_NOAUTH | KERNEL_MOUNT_PERMIT_UNMOUNT, ctx);
 		}
 		kprintf("hostfs: %s を付けた (%s%s) → %d%s\n", path, writable ? "読み書き" : "読むだけ", local ? "、ローカル" : "", err,

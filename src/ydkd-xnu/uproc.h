@@ -24,6 +24,7 @@ int32_t uproc_run(int32_t upid, int32_t *utid, const struct ydk_uregs *regs);
 int32_t uproc_stop(int32_t upid, int32_t utid, struct ydk_uregs *regs);
 /* 版 27: トラップで止めてあるスレッドのレジスタを取る (レジスタを後で取る形。host.h の YDK_UEV_LAZY) */
 int32_t uproc_getregs(int32_t upid, int32_t utid, struct ydk_uregs *regs);
+int32_t uproc_a64(int32_t upid, int32_t utid, struct ydk_a64_regs *regs, uint32_t write);
 /* デバッガーが書いた番地 (host ops 版 34 の udbg_site) */
 int32_t uproc_dbg_site(int32_t upid, uint64_t addr, uint64_t len);
 /* 書き換えずに debug register で受ける %gs の命令がある物理ページ (hostfs.c の page_patch から。todo の fairplay) */

@@ -19,7 +19,8 @@
  *
  * fork: 子に写るのはゲストのメモリと x86_64 のレジスタだけなので、渡す前に全部の状態を自分のスタックの下に書き、その番地を rbx で渡す。
  *
- * まだ無いもの: thread_get_state / thread_set_state の arm64 の形、例外のポートに渡す状態。
+ * thread_get_state / thread_set_state と例外のポートの arm64 の形: XNU (src/xnu-arch/user_ydk.c) が、渡してある間に cpu を直に読み書きする。
+ * 書いた時は枠の a64_set が立つので、止まっていた所 (変換したコードや svc の途中) を捨てて、新しい cpu から走り直す (take_set)。
  */
 #include <windows.h>
 #include <stdint.h>
@@ -131,11 +132,32 @@ void ydk_a64_fill(int idx, struct ydk_uregs *r, const void *context)
 	r->gsbase = gs;
 }
 
+int ydk_a64_tbi(int idx, void *context)
+{
+	struct a64_thr *t = thr[idx];
+	return !t->busy && jit_on && a64_jit_tbi(&t->j, context);
+}
+
+/* XNU が cpu を書き換えていた: XNU の見せる場所がそこと違えば、その上にシグナルが来ている */
+static void take_set(int idx)
+{
+	struct a64_thr *t = thr[idx];
+	const struct ydk_uregs *r = &ydk_slot(idx)->regs;
+	InterlockedExchange((volatile LONG *)&ydk_slot(idx)->a64_set, 0);
+	t->npend = 0;
+	if (r->rip != t->j.cpu.pc || r->gpr[RSP] != t->j.cpu.sp)
+		t->pend[t->npend++] = *r;
+}
+
 /* main.c の host_wait から: フォルトの答えを見る。1: ホストの例外の所から続ける、0: シグナルを始める (ydk_a64_enter) */
 int ydk_a64_resume(int idx)
 {
 	struct a64_thr *t = thr[idx];
 	const struct ydk_uregs *r = &ydk_slot(idx)->regs;
+	if (ydk_slot(idx)->a64_set) {
+		take_set(idx);
+		return 0;
+	}
 	uint64_t pc = t->npend ? t->pend[t->npend - 1].rip : t->j.cpu.pc, sp = t->npend ? t->pend[t->npend - 1].gpr[RSP] : t->j.cpu.sp;
 	if (r->rip == pc && r->gpr[RSP] == sp)
 		return 1;
@@ -161,6 +183,10 @@ static struct ydk_uregs trip(int idx, const struct ydk_uregs *r, uint32_t kind, 
 	if (s->fresh_fp) { /* このスレッドは終わり (bsdthread_terminate など)、器を新しいスレッドが使う */
 		s->fresh_fp = 0;
 		ydk_a64_enter(idx, ydk_hstack(idx), 1);
+	}
+	if (s->a64_set) {
+		take_set(idx);
+		ydk_a64_enter(idx, ydk_hstack(idx), 0);
 	}
 	return s->regs;
 }
@@ -467,6 +493,7 @@ static void __attribute__((noreturn, used)) a64_entry(int idx, int first)
 	a64_jit_abandon(&t->j);
 	if (first) {
 		const struct ydk_uregs r = ydk_slot(idx)->regs; /* 下のフォルトで枠は書き換わる */
+		InterlockedExchange((volatile LONG *)&ydk_slot(idx)->a64_set, 0);
 		t->npend = 0;
 		t->nrec = 0;
 		a64_init(c);
@@ -482,6 +509,7 @@ static void __attribute__((noreturn, used)) a64_entry(int idx, int first)
 		} else { /* 最初のスレッドと、pthread の作ったスレッド (引数の並びは x86_64 と同じ) */
 			start_state(c, &r);
 		}
+		ydk_slot(idx)->a64_cpu = (uint64_t)(uintptr_t)c;
 		c->counter = abs_time;
 		c->icache_inval = NULL;
 		if (jit_on)

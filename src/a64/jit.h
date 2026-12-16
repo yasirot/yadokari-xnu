@@ -38,6 +38,8 @@ enum a64_stop a64_jit_run(struct a64_jthr *j);
  * 同じ所から続けられる。1: 変換したコードの中だった
  */
 int a64_jit_fault(struct a64_jthr *j, const void *context);
+/* #GP の時に、a64_jit_fault の前に呼ぶ: 上の 8 ビットに印の付いた番地なら、その命令を済ませる所へ CONTEXT を向けて 1 を返す */
+int a64_jit_tbi(struct a64_jthr *j, void *context);
 /* 変換したコードを途中で捨てた後 (シグナル) に、a64_jit_run の前に呼ぶ */
 void a64_jit_abandon(struct a64_jthr *j);
 /* [va, va + len) のコードが変わった */
@@ -55,7 +57,7 @@ int a64_aot_save(void);
 
 /* 数えたもの。wall は rdtsc の数 */
 struct a64_jstat {
-	uint64_t blocks, insns, code, trans_tsc, resolves, links, steps, invals, full;
+	uint64_t blocks, insns, code, trans_tsc, resolves, links, steps, invals, full, tbi;
 	uint64_t aot_pages, aot_blocks, aot_miss, aot_saved, aot_tsc;
 };
 extern struct a64_jstat a64_jstat;

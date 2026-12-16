@@ -40,7 +40,7 @@ static struct a64_jthr *threads;
 #define FEAT_CLMUL 8
 
 /* 共通の部分 (置き場の頭) の中の番地 */
-static u8 *S_enter, *S_interp, *S_interpf, *S_link, *S_miss, *S_retmiss, *S_stop, *S_svc;
+static u8 *S_enter, *S_interp, *S_interpf, *S_link, *S_miss, *S_retmiss, *S_stop, *S_svc, *S_tbi;
 
 /* --- 帳簿 --- */
 #define META_RESERVE ((size_t)1 << 30)
@@ -1541,6 +1541,56 @@ static void one(struct tr *t, u32 i, struct opd m)
 	x_load(&t->a, d, m, sz, opc >= 2, opc == 2 ? W1 : 0);
 	dput(t, rt, W1, d);
 }
+/*
+ * x の 2 つ組を 16 バイト 1 回で読み書きする。FEAT_LSE2 (M1 以降) では、16 の倍数の番地の LDP / STP は途中が見えない。Objective-C の呼び出しの表は
+ * (番地, 名前) の組をこれで書き、錠なしで読むので、2 回に分けると名前だけ新しい組が見えて番地 0 へ飛んだ。x86 の 16 バイトの読み書きは、
+ * 番地が揃っていれば 1 回 (AVX のある CPU。Intel の手引きが約束するのは vmovdqa だが、揃った番地の vmovdqu は同じ動き)。自分のスタックは
+ * ほかから見えないので、速い 2 回のまま (sp と x29)
+ */
+static void pair_x(struct tr *t, struct opd m, unsigned rt, unsigned rt2, int load)
+{
+	struct as *a = &t->a;
+	if (load) {
+		int d0 = dreg(rt, RCX), d1 = dreg(rt2, RDX);
+		v_op(a, 0, 0, 0xf3016f, 12, 0, m, 0);       /* vmovdqu xmm12, m */
+		v_op(a, 1, 0, 0x66017e, 12, 0, R(d0), 0);   /* vmovq d0, xmm12 */
+		v_op(a, 1, 0, 0x660316, 12, 0, R(d1), 1);   /* vpextrq d1, xmm12, 1 */
+		e8(a, 1);
+		dput(t, rt, W1, d0);
+		dput(t, rt2, W1, d1);
+		return;
+	}
+	if (rt == 31 && rt2 == 31) {
+		v_op(a, 0, 0, 0x6601ef, 12, 12, R(12), 0);  /* vpxor */
+	} else {
+		int s0 = greg(t, rt, W1, RCX), s1 = greg(t, rt2, W1, RDX);
+		v_op(a, 1, 0, 0x66016e, 12, 0, R(s0), 0);   /* vmovq xmm12, s0 */
+		v_op(a, 1, 0, 0x660322, 12, 12, R(s1), 1);  /* vpinsrq xmm12, xmm12, s1, 1 */
+		e8(a, 1);
+	}
+	v_op(a, 0, 0, 0xf3017f, 12, 0, m, 0);               /* vmovdqu m, xmm12 */
+}
+/* w の 2 つ組を 8 バイト 1 回で (訳は上と同じ)。フラグは壊さない */
+static void pair_w(struct tr *t, struct opd m, unsigned rt, unsigned rt2, int load, int sign)
+{
+	struct as *a = &t->a;
+	if (load) {
+		int d0 = dreg(rt, RCX), d1 = dreg(rt2, RDX);
+		x_op(a, W1, 0x8b, RCX, m, 0);
+		v_op(a, 1, 0, 0xf203f0, RDX, 0, R(RCX), 1); /* rorx rdx, rcx, 32 */
+		e8(a, 32);
+		x_op(a, sign ? W1 : 0, sign ? 0x63 : 0x8b, d0, R(RCX), 0);
+		x_op(a, sign ? W1 : 0, sign ? 0x63 : 0x8b, d1, R(RDX), 0);
+		dput(t, rt, W1, d0);
+		dput(t, rt2, W1, d1);
+		return;
+	}
+	int s0 = greg(t, rt, W1, RCX), s1 = greg(t, rt2, W1, RDX);
+	v_op(a, 0, 0, 0x66016e, 12, 0, R(s0), 0);           /* vmovd xmm12, s0 */
+	v_op(a, 0, 0, 0x660322, 12, 12, R(s1), 1);          /* vpinsrd xmm12, xmm12, s1, 1 */
+	e8(a, 1);
+	v_op(a, 0, 0, 0x6601d6, 12, 0, m, 0);               /* vmovq m, xmm12 */
+}
 static int ldst_pair(struct tr *t, u32 i)
 {
 	struct as *a = &t->a;
@@ -1569,6 +1619,11 @@ static int ldst_pair(struct tr *t, u32 i)
 			v_store(t, rt, m0, sz);
 			v_store(t, rt2, m1, sz);
 		}
+	} else if (rn != 31 && rn != 29) {
+		if (sz == 3)
+			pair_x(t, m0, rt, rt2, load);
+		else
+			pair_w(t, m0, rt, rt2, load, opc == 1);
 	} else if (load) {
 		/* 後ろのフォルトでやり直せるように、番地のレジスタを壊す形なら作業用に読む */
 		int d0 = dreg(rt, RCX), d1 = dreg(rt2, RDX);
@@ -2495,6 +2550,21 @@ int a64_jit_fault(struct a64_jthr *j, const void *context)
 	return 1;
 }
 
+/*
+ * 印の付いた番地 (TBI。interp.c の UA) は x86 では使えない形なので、変換したコードは #GP になる。その命令だけをインタプリタに渡し、次の命令から続ける。
+ * 番地が本当に悪い時は、インタプリタの中でもう一度例外になる (その時は in_jit でもコードの外なので 0 を返す)
+ */
+int a64_jit_tbi(struct a64_jthr *j, void *context)
+{
+	CONTEXT *x = context;
+	if (!a64_jit_fault(j, x))
+		return 0;
+	a64_jstat.tbi++;
+	j->jf = to_jf(j->cpu.nzcv);
+	x->Rip = (u64)(uintptr_t)S_tbi;
+	return 1;
+}
+
 u64 jit_stamp(void)
 {
 	static const char when[] = __DATE__ " " __TIME__;
@@ -2598,6 +2668,7 @@ static void make_stubs(void)
 	a->p = (u8 *)(((uintptr_t)a->p + 15) & ~(uintptr_t)15);
 	u8 *go = a->p;
 	spill(a, 0);
+	u8 *go2 = a->p;
 	x_lea(a, W1, RSP, Mem(RSP, -32));
 	call_c(a, (const void *)jit_resolve);
 	x_lea(a, W1, RSP, Mem(RSP, 32));
@@ -2631,6 +2702,17 @@ static void make_stubs(void)
 	x_store(a, W1, Mem(RBP, JO(cpu.pc)), RAX);
 	x_movi(a, RDX, 0);
 	x_jmps(a, go);
+	a->p = (u8 *)(((uintptr_t)a->p + 15) & ~(uintptr_t)15);
+	S_tbi = a->p; /* a64_jit_tbi が例外から向ける。cpu は揃っている: 1 命令をインタプリタで進め、続きを探す */
+	x_lea(a, W1, RSP, Mem(RSP, -32));
+	call_c(a, (const void *)jit_stepf);
+	x_lea(a, W1, RSP, Mem(RSP, 32));
+	x_test(a, 0, RAX, RAX);
+	e8(a, 0x0f);
+	e8(a, 0x85);
+	e_srel(a, bad, 0);
+	x_movi(a, RDX, 0);
+	x_jmps(a, go2);
 	if (a->over == 2)
 		abort();
 	jit_stubs_end = jit_ptr = (u8 *)(((uintptr_t)a->p + 63) & ~(uintptr_t)63);
@@ -2731,9 +2813,9 @@ void a64_jit_print(void *file)
 {
 	FILE *f = file;
 	const struct a64_jstat *s = &a64_jstat;
-	fprintf(f, "a64jit: ブロック %llu、命令 %llu、コード %llu KB、変換 %.2f ms、探す %llu、つなぐ %llu、インタプリタへ %llu、捨てる %llu、あふれ %llu\n",
+	fprintf(f, "a64jit: ブロック %llu、命令 %llu、コード %llu KB、変換 %.2f ms、探す %llu、つなぐ %llu、インタプリタへ %llu、捨てる %llu、あふれ %llu、印の付いた番地 %llu\n",
 		(unsigned long long)s->blocks, (unsigned long long)s->insns, (unsigned long long)s->code >> 10, (double)s->trans_tsc / 3.9e6, (unsigned long long)s->resolves,
-		(unsigned long long)s->links, (unsigned long long)s->steps, (unsigned long long)s->invals, (unsigned long long)s->full);
+		(unsigned long long)s->links, (unsigned long long)s->steps, (unsigned long long)s->invals, (unsigned long long)s->full, (unsigned long long)s->tbi);
 	fprintf(f, "a64jit: AOT: ページ %llu、ブロック %llu、無かったページ %llu、書いたページ %llu、%.2f ms\n", (unsigned long long)s->aot_pages,
 		(unsigned long long)s->aot_blocks, (unsigned long long)s->aot_miss, (unsigned long long)s->aot_saved, (double)s->aot_tsc / 3.9e6);
 	for (int k = 0; a64_jit_count && k < 40; k++) {

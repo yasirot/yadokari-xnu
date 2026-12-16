@@ -119,6 +119,8 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS *e)
 	}
 	if (!armed || e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
 		return EXCEPTION_CONTINUE_SEARCH;
+	if (jt.in_jit && e->ExceptionRecord->ExceptionInformation[1] == UINT64_MAX && a64_jit_tbi(&jt, e->ContextRecord))
+		return EXCEPTION_CONTINUE_EXECUTION; /* 印の付いた番地 (TBI) */
 	armed = 0;
 	if (getenv("A64_FAULT"))
 		printf("フォルト: rip %#llx (exe %#llx、JIT +%#llx) 番地 %#llx rsp %#llx rax %#llx rbp %#llx\n", (unsigned long long)e->ContextRecord->Rip, 0x140000000ull + e->ContextRecord->Rip - (uintptr_t)GetModuleHandleA(NULL),
@@ -291,6 +293,13 @@ static int diff(uint64_t count)
 			for (int r = 0; r < 31; r += 2)
 				init.x[r] = (uint64_t)((int64_t)(rnd() >> 40) % 512 - 256);
 		init.sp = (uint64_t)(uintptr_t)dmem + 4096;
+		if (!(rnd() >> 61)) { /* 番地の上の 8 ビットに印 (TBI) */
+			for (int r = 1; r < 31; r += 2)
+				if (rnd() >> 63)
+					init.x[r] |= rnd() & 0xff00000000000000ull;
+			if (!(rnd() >> 61))
+				init.sp |= 0x8000000000000000ull;
+		}
 		for (int r = 0; r < 32; r++)
 			init.v[r].d[0] = val(), init.v[r].d[1] = val();
 		if (rnd() >> 62 == 0) /* 単精度の並び */

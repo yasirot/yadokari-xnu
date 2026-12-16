@@ -19,6 +19,7 @@ extern "C" {
 struct cfg {
 	wchar_t image[MAX_PATH];
 	int gpu, no_restart, real_amfi, real_sbx, cpus, mem, clipboard;
+	int arm; /* アプリを ARM で動かす (build\\play-a64 の版で起こす。internal/design/arm64.md) */
 	int share_on, share_write;
 	wchar_t share[MAX_PATH], share_name[64];
 	int drives_on, share_net;
@@ -55,6 +56,7 @@ int ydkc_init(const wchar_t *ini_override); /* リポジトリを探し、ドラ
 const wchar_t *ydkc_root(void);
 const wchar_t *ydkc_play(void);
 const wchar_t *ydkc_ini(void);
+int ydkc_arm_ready(void); /* ARM の一式 (tools/install-arm.ps1 が作る) があるか */
 void ydkc_cfg_defaults(struct cfg *c);
 void ydkc_cfg_load(struct cfg *c);
 void ydkc_cfg_save(const struct cfg *c);

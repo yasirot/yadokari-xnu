@@ -16,7 +16,7 @@ param([string]$Image = '', [string]$Nvram = '', [int]$Cpus = 0, [int]$Mem = 0, [
 	[string]$BootArgs = '', [switch]$NoRestart, [switch]$NoClipboard, [switch]$RealGraft, [switch]$FakeGraft, [switch]$RealAmfi, [switch]$FakeAmfi,
 	[switch]$RealSandbox, [switch]$FakeSandbox, [string]$Share = '', [string]$ShareName = '', [switch]$ShareWrite, [switch]$ShareDrives,
 	[string]$ShareDrivesSkip = '', [string]$ShareDrivesWrite = '', [switch]$ShareLocal, [switch]$ShareNetwork, [switch]$PrintArgs,
-	[switch]$Launcher)
+	[switch]$Launcher, [switch]$Arm64)
 # -RealGraft、-RealAmfi、-RealSandbox、-ShareLocal は前の呼び方のために受けるだけ (今は既定)
 $ErrorActionPreference = 'Stop'
 # 相対のパスは呼んだ所から見る (下でリポジトリの直下に移る前に解く)
@@ -36,6 +36,7 @@ if ($Mem -gt 0) { $a += '--mem', $Mem } # 0 はランチャーの既定 (ホス�
 if ($Image) { $a += @('--image', $Image) }
 if ($Nvram) { $a += @('--nvram', $Nvram) }
 if ($NoGpu) { $a += '--no-gpu' }
+if ($Arm64) { $a += '--arm64' } # 開くアプリを ARM で (build\play-a64 の版。tools/install-arm.ps1 で作る)
 if ($Perf) { $a += '--perf' }
 if ($NoRestart) { $a += '--no-restart' }
 if ($NoClipboard) { $a += '--no-clipboard' }

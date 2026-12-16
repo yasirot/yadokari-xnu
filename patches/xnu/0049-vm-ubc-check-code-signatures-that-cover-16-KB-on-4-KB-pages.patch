@@ -1,0 +1,741 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0049] vm, ubc: check code signatures that cover 16 KB on 4 KB pages
+
+Patch 0048 accepted arm64 code signatures, whose hashes cover 16 KB each,
+but passed their pages without comparing the contents. This closes the gap.
+
+With YDK_XNU_USER defined, and only with the boot argument ydk_a64=1:
+
+- ydk_cs_unit_validate() (vm_fault.c) checks a whole unit when all of its
+  pages are resident, with the object locked exclusively, and gives every
+  page of the unit the result.
+- When a page of the unit is missing or busy, vm_fault_internal() drops its
+  locks and its page, brings the unit in (ydk_cs_unit_fill()), and starts the
+  fault over. Copy-on-write faults do the same before they copy.
+- The pagers in front of a file (shared region, dyld, apple protect) and the
+  check of the first pages of an exec fill the unit beforehand.
+- cs_validate_hash() no longer passes a page that it cannot check: the page
+  counts as not validated, which code signing enforcement rejects.
+- cs_invalid_page() did nothing since patch 0005, because the host rewrites
+  x86_64 code. For an arm64 process, whose code is never rewritten, it now
+  kills (CS_KILL), refuses the page (CS_HARD) or drops CS_VALID again.
+- A change to any part of a unit makes the whole unit fail, as on a machine
+  with 16 KB pages. The first 32 failures are printed.
+
+Pages signed one by one (x86_64) take the same path as before. Builds
+without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-16 to 2026-12-17.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -260,15 +260,16 @@
+ 	 * them as they are), so pages of signed binaries always fail validation. The difference is only the host's
+ 	 * deliberate patch; treat the file's signature as valid: do not kill (CS_KILL), deny (CS_HARD) or drop
+ 	 * CS_VALID, which would also lose entitlements.
++	 * Code of arm64 processes is never rewritten (patch 0049), so a page that fails there did change: they get what
++	 * the flags ask for.
+ 	 */
+-	(void)verbose;
+-	(void)send_kill;
+-	(void)retval;
+-	(void)flags;
+-	if (cs_killed) {
+-		*cs_killed = FALSE;
++	extern bool ydk_a64_self(void);
++	if (!ydk_a64_self()) {
++		if (cs_killed) {
++			*cs_killed = FALSE;
++		}
++		return 0;
+ 	}
+-	return 0;
+ #endif
+ 
+ 	if (verbose) {
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -1822,7 +1822,13 @@
+ 							if (ydk_cs_resident_page_vouches((memory_object_control_t)control, (vm_object_offset_t)(file_offset + off),
+ 							    (const void *)((uintptr_t)addr + off), MIN(PAGE_SIZE, cmds_size))) {
+ 								/* the first 16, or every one with cs_debug (dyld alone comes here on every exec) */
+-								if (cs_debug || ydk_vouch_logs < 16) {
++								extern bool ydk_cs_unit_of(struct vnode *vp, memory_object_offset_t page_offset,
++								    memory_object_offset_t *start, vm_size_t *size);
++								memory_object_offset_t ydk_start;
++								vm_size_t ydk_size;
++								if (ydk_cs_unit_of(vp, file_offset + off, &ydk_start, &ydk_size)) {
++									/* patch 0049: signed in 16 KB units; the VM has just checked the whole unit */
++								} else if (cs_debug || ydk_vouch_logs < 16) {
+ 									ydk_vouch_logs++;
+ 									printf("ydk: %s[%d]: initial page at offset %lld matches a validated resident page (rewritten code)\n",
+ 									    vp->v_name, proc_getpid(p), (long long)(file_offset + off));
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5902,12 +5902,13 @@
+ #if defined(YDK_XNU_USER)
+ 			if (blob->csb_hash_pageshift > PAGE_SHIFT) {
+ 				/*
+-				 * yadokari-xnu (patch 0048): the hash covers 16 KB, and only one 4 KB page of it is here, with its
+-				 * object locked. The contents are NOT checked yet; the page counts as validated.
++				 * yadokari-xnu (patch 0049): the hash covers 16 KB and only one 4 KB page of it is here. The VM
++				 * checks such pages with ydk_cs_unit_check() once the whole unit is resident; a caller that gets
++				 * here has no answer, so the page counts as not validated.
+ 				 */
+ 				*tainted = 0;
+-				*bytes_processed = PAGE_SIZE;
+-				return TRUE;
++				*bytes_processed = 0;
++				return FALSE;
+ 			}
+ #endif
+ 			if (offset & ((1U << blob->csb_hash_pageshift) - 1)) {
+@@ -6014,6 +6015,109 @@
+ 	return validated;
+ }
+ 
++#if defined(YDK_XNU_USER)
++/*
++ * yadokari-xnu (patch 0049): code signatures whose hashes cover more than one page (arm64 code is signed in 16 KB
++ * units, and this kernel's pages are 4 KB). The VM gathers the pages of a unit (vm_fault.c, ydk_cs_unit_validate())
++ * and compares them here. The blob is chosen the way cs_validate_hash() chooses it.
++ */
++#define YDK_CS_UNIT_SHIFT_MAX   14
++static struct cs_blob *
++ydk_cs_unit_blob(struct vnode *vp, memory_object_offset_t page_offset, off_t *offset_p)
++{
++	struct cs_blob *blob;
++
++	for (blob = ubc_get_cs_blobs(vp); blob != NULL; blob = blob->csb_next) {
++		off_t offset = page_offset - blob->csb_base_offset;
++		if (offset < blob->csb_start_offset || offset >= blob->csb_end_offset ||
++		    blob->csb_mem_kaddr == NULL || blob->csb_cd == NULL) {
++			continue;
++		}
++		if (blob->csb_hash_pageshift <= PAGE_SHIFT || blob->csb_hash_pageshift > YDK_CS_UNIT_SHIFT_MAX ||
++		    blob->csb_hash_firstlevel_pageshift != 0 || offset >= (off_t)ntohl(blob->csb_cd->codeLimit)) {
++			return NULL;
++		}
++		*offset_p = offset;
++		return blob;
++	}
++	return NULL;
++}
++
++/* Does the signature of `page_offset` cover more than its page? Then: where its unit starts and how much is hashed. */
++bool
++ydk_cs_unit_of(struct vnode *vp, memory_object_offset_t page_offset, memory_object_offset_t *start, vm_size_t *size)
++{
++	off_t offset;
++	struct cs_blob *blob = ydk_cs_unit_blob(vp, page_offset, &offset);
++	if (blob == NULL) {
++		return false;
++	}
++	off_t unit = (off_t)1 << blob->csb_hash_pageshift;
++	off_t limit = (off_t)ntohl(blob->csb_cd->codeLimit);
++	offset &= ~(unit - 1);
++	*start = blob->csb_base_offset + offset;
++	*size = (vm_size_t)MIN(unit, limit - offset);
++	return true;
++}
++
++/*
++ * Hash the unit that starts at `start` (from ydk_cs_unit_of()). pages[i] is the i-th page, readable and stable.
++ * Returns false when there is no hash to compare with.
++ */
++unsigned long ydk_cs_units_checked, ydk_cs_units_bad;
++bool
++ydk_cs_unit_check(struct vnode *vp, memory_object_offset_t start, vm_size_t size, const void *const *pages, bool *bad)
++{
++	off_t offset;
++	struct cs_blob *blob = ydk_cs_unit_blob(vp, start, &offset);
++	union cs_hash_union ctx;
++	unsigned char actual[CS_HASH_MAX_SIZE];
++
++	if (blob == NULL) {
++		return false;
++	}
++	struct cs_hash const *type = blob->csb_hashtype;
++	if (type == NULL || type->cs_digest_size > sizeof(actual)) {
++		panic("%s: hash type", __func__);
++	}
++	const char *lower = (const char *)blob->csb_mem_kaddr + blob->csb_mem_offset;
++	const unsigned char *hash = hashes(blob->csb_cd, (uint32_t)(offset >> blob->csb_hash_pageshift), type->cs_size,
++	    lower, lower + blob->csb_mem_size);
++	if (hash == NULL) {
++		return false;
++	}
++	type->cs_init(&ctx);
++	for (vm_size_t done = 0; done < size; done += PAGE_SIZE) {
++		type->cs_update(&ctx, pages[done / PAGE_SIZE], MIN(size - done, PAGE_SIZE));
++	}
++	type->cs_final(actual, &ctx);
++	*bad = bcmp(hash, actual, type->cs_size) != 0;
++
++	unsigned long n = os_atomic_inc(&ydk_cs_units_checked, relaxed);
++	unsigned long nbad = *bad ? os_atomic_inc(&ydk_cs_units_bad, relaxed) : ydk_cs_units_bad;
++	if (*bad && (cs_debug || nbad <= 32)) {
++		printf("ydk: code signature: %s: the contents at %#llx (%lu bytes) do not match\n",
++		    vp->v_name ? vp->v_name : "?", (unsigned long long)start, (unsigned long)size);
++	}
++	/* with the boot-arg ydk_csv=1 (patch 0030), report the totals */
++	extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
++	static int csv = -1;
++	if (csv < 0) {
++		int v = 0;
++		csv = PE_parse_boot_argn("ydk_csv", &v, sizeof(v)) ? v : 0;
++	}
++	if (csv > 1) {
++		printf("ydk_csv: unit %lu %s %#llx%s\n", n, vp->v_name ? vp->v_name : "?", (unsigned long long)start, *bad ? " BAD" : "");
++	}
++	if (csv && (n % 500) == 0) {
++		extern unsigned long ydk_cs_unit_restarts, ydk_cs_unit_pageins;
++		printf("ydk_csv: units of 16 KB: checked %lu bad %lu, faults started over %lu, pages brought in %lu\n", n, nbad,
++		    ydk_cs_unit_restarts, ydk_cs_unit_pageins);
++	}
++	return true;
++}
++#endif
++
+ boolean_t
+ cs_validate_range(
+ 	struct vnode    *vp,
+--- a/osfmk/vm/vm_apple_protect.c
++++ b/osfmk/vm/vm_apple_protect.c
+@@ -51,6 +51,11 @@
+ #include <sys/kdebug_triage.h>
+ 
+ #include <vm/vm_fault_internal.h>
++#if defined(YDK_XNU_USER)
++/* yadokari-xnu (patch 0049): see ydk_cs_unit_validate() in vm_fault.c */
++extern void ydk_cs_prefill(vm_object_t object, vm_object_offset_t offset);
++extern bool ydk_cs_unit_incomplete(vm_object_t object, vm_page_t page);
++#endif
+ #include <vm/vm_map.h>
+ #include <vm/memory_object_internal.h>
+ #include <vm/vm_pageout_xnu.h>
+@@ -421,6 +426,10 @@
+ 		 * We already hold a reference on the src_top_object.
+ 		 */
+ retry_src_fault:
++#if defined(YDK_XNU_USER)
++		/* yadokari-xnu (patch 0049): a signature that covers 16 KB is checked before the page is taken */
++		ydk_cs_prefill(src_top_object, pager->backing_offset + offset + cur_offset);
++#endif
+ 		vm_page_grab_prime();
+ 		vm_object_lock(src_top_object);
+ 		vm_object_paging_begin(src_top_object);
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -48,6 +48,11 @@
+ #include <vm/memory_object_internal.h>
+ #include <vm/vm_kern.h>
+ #include <vm/vm_fault_internal.h>
++#if defined(YDK_XNU_USER)
++/* yadokari-xnu (patch 0049): see ydk_cs_unit_validate() in vm_fault.c */
++extern void ydk_cs_prefill(vm_object_t object, vm_object_offset_t offset);
++extern bool ydk_cs_unit_incomplete(vm_object_t object, vm_page_t page);
++#endif
+ #include <vm/vm_map_xnu.h>
+ #include <vm/vm_pageout_xnu.h>
+ #include <vm/vm_protos_internal.h>
+@@ -1061,6 +1066,10 @@
+ 		 * We already hold a reference on the src_top_object.
+ 		 */
+ retry_src_fault:
++#if defined(YDK_XNU_USER)
++		/* yadokari-xnu (patch 0049): a signature that covers 16 KB is checked before the page is taken */
++		ydk_cs_prefill(src_top_object, offset + cur_offset);
++#endif
+ 		vm_page_grab_prime();
+ 		vm_object_lock(src_top_object);
+ 		vm_object_paging_begin(src_top_object);
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -258,6 +258,14 @@
+ 	vm_map_offset_t pmap_addr,
+ 	ppnum_t         *physpage_p);
+ 
++#if defined(YDK_XNU_USER)
++/* yadokari-xnu (patch 0049): code signatures that cover 16 KB, on 4 KB pages. See ydk_cs_unit_validate() */
++static bool ydk_cs_pending(vm_object_t object, vm_page_t page, vm_object_fault_info_t fault_info);
++static kern_return_t ydk_cs_unit_fill(vm_object_t object, vm_object_offset_t offset, wait_interrupt_t interruptible);
++extern void ydk_cs_prefill(vm_object_t object, vm_object_offset_t offset);
++extern bool ydk_cs_unit_incomplete(vm_object_t object, vm_page_t page);
++#endif
++
+ static kern_return_t vm_fault_internal(
+ 	vm_map_t               map,
+ 	vm_map_offset_t        vaddr,
+@@ -2262,6 +2270,15 @@
+ 			 */
+ 			assert(!must_be_resident);
+ 
++#if defined(YDK_XNU_USER)
++			if (fault_info->ydk_cs_can_retry && ydk_cs_pending(object, m, fault_info)) {
++				/* patch 0049: check the signature of the whole 16 KB before copying from it */
++				vm_fault_page_release_page(m, &clear_absent_on_error);
++				vm_fault_cleanup(object, first_m);
++				thread_interrupt_level(interruptible_state);
++				return VM_FAULT_RETRY;
++			}
++#endif
+ 			/*
+ 			 * If we try to collapse first_object at this
+ 			 * point, we may deadlock when we try to get
+@@ -2489,6 +2506,19 @@
+ 			 * Allocate a page for the copy
+ 			 */
+ 
++#if defined(YDK_XNU_USER)
++			if (fault_info->ydk_cs_can_retry && ydk_cs_pending(object, m, fault_info)) {
++				/* patch 0049: check the signature of the whole 16 KB before copying from it */
++				vm_fault_page_release_page(m, &clear_absent_on_error);
++				vm_object_lock_assert_exclusive(copy_object);
++				os_ref_release_live_locked_raw(&copy_object->ref_count,
++				    &vm_object_refgrp);
++				vm_object_unlock(copy_object);
++				vm_fault_cleanup(object, first_m);
++				thread_interrupt_level(interruptible_state);
++				return VM_FAULT_RETRY;
++			}
++#endif
+ 			copy_m = vm_page_grab_options(grab_options);
+ 
+ 			if (copy_m == VM_PAGE_NULL) {
+@@ -5017,6 +5047,19 @@
+ 	}
+ RetryFault:
+ 	assert3p(written_on_object, ==, VM_OBJECT_NULL);
++#if defined(YDK_XNU_USER)
++	/* patch 0049: no locks are held here. Bring in the 16 KB unit that the last try could not check */
++	fault_info->ydk_cs_can_retry = true;
++	if (__improbable(fault_info->ydk_cs_object != VM_OBJECT_NULL)) {
++		vm_object_t ydk_object = fault_info->ydk_cs_object;
++		fault_info->ydk_cs_object = VM_OBJECT_NULL;
++		kr = ydk_cs_unit_fill(ydk_object, fault_info->ydk_cs_offset, fault_info->interruptible);
++		vm_object_deallocate(ydk_object);
++		if (kr != KERN_SUCCESS) {
++			goto done;
++		}
++	}
++#endif
+ 
+ 	/*
+ 	 * assume we will hit a page in the cache
+@@ -5669,6 +5712,20 @@
+ 				}
+ 				assertf(VM_PAGE_OBJECT(m) == m_object, "m=%p m_object=%p object=%p", m, m_object, object);
+ 				assert(VM_PAGE_OBJECT(m) != VM_OBJECT_NULL);
++#if defined(YDK_XNU_USER)
++				if (!fault_info->cs_bypass &&
++				    vm_fault_cs_need_validation(caller_pmap ? caller_pmap : pmap, m, m_object, PAGE_SIZE, 0) &&
++				    ydk_cs_pending(m_object, m, fault_info)) {
++					/* patch 0049: nothing is busy on this path. Drop the locks, fill the unit, start over */
++					vm_object_unlock(object);
++					if (top_object != VM_OBJECT_NULL) {
++						vm_object_unlock(top_object);
++						top_object = VM_OBJECT_NULL;
++					}
++					vm_fault_unlock_ctx(ctx, vml_ctx_for_vaddr);
++					goto RetryFault;
++				}
++#endif
+ 				need_retry = false;
+ 				if (caller_pmap) {
+ 					kr = vm_fault_enter(m,
+@@ -5779,6 +5836,16 @@
+ 			    PAGE_SIZE, 0)) {
+ 				goto upgrade_lock_and_retry;
+ 			}
++#if defined(YDK_XNU_USER)
++			if (vm_fault_cs_need_validation(NULL, m, m_object, PAGE_SIZE, 0) &&
++			    ydk_cs_pending(m_object, m, fault_info)) {
++				/* patch 0049: check the signature of the whole 16 KB before copying from it */
++				vm_object_unlock(object);
++				vm_object_unlock(cur_object);
++				vm_fault_unlock_ctx(ctx, vml_ctx_for_vaddr);
++				goto RetryFault;
++			}
++#endif
+ 
+ #if MACH_ASSERT
+ 			if (resilient_media_retry &&
+@@ -6976,6 +7043,18 @@
+ 		}
+ 		assertf(VM_PAGE_OBJECT(m) == m_object, "m=%p m_object=%p", m, m_object);
+ 		assert(VM_PAGE_OBJECT(m) != VM_OBJECT_NULL);
++#if defined(YDK_XNU_USER)
++		if (!fault_info->cs_bypass &&
++		    vm_fault_cs_need_validation(caller_pmap ? caller_pmap : pmap, m, m_object, PAGE_SIZE, 0) &&
++		    ydk_cs_pending(m_object, m, fault_info)) {
++			/* patch 0049: the rest of the 16 KB unit is not here. Let go of the page, fill the unit, start over */
++			RELEASE_PAGE(m);
++			vm_fault_cleanup(m_object, top_page);
++			vm_object_deallocate(object);
++			vm_fault_unlock_ctx(ctx, vml_ctx_for_vaddr);
++			goto RetryFault;
++		}
++#endif
+ 		need_retry = false;
+ 		if (caller_pmap) {
+ 			kr = vm_fault_enter(m,
+@@ -8015,6 +8094,12 @@
+ 	fault_page_size = MIN(VM_MAP_PAGE_SIZE(map), PAGE_SIZE);
+ 	fault_phys_offset = offset - vm_object_trunc_page(offset);
+ 
++#if defined(YDK_XNU_USER)
++	if (vm_fault_cs_need_validation(pmap, m, object, PAGE_SIZE, 0) && ydk_cs_pending(object, m, &fault_info)) {
++		kr = KERN_FAILURE; /* patch 0049: the caller goes on with vm_fault_internal(), which can fill the unit */
++		goto wakeup_unlock_and_deallocate;
++	}
++#endif
+ 	/*
+ 	 *	Put this page into the physical map.
+ 	 */
+@@ -8921,6 +9006,229 @@
+ 	return FALSE;
+ }
+ 
++#if defined(YDK_XNU_USER)
++/*
++ * yadokari-xnu (patch 0049): arm64 code is signed in 16 KB units, and this kernel's pages are 4 KB, so one page cannot
++ * be checked alone. A unit is checked when all of its pages are resident and stable, with the object locked
++ * exclusively, and the result goes to all of them. When some are missing, the fault drops its locks, brings them in
++ * (ydk_cs_unit_fill()) and starts over. Nothing here waits while it keeps a page busy: two threads, each holding one
++ * page of the same unit, would wait for each other.
++ *
++ * As on a machine with 16 KB pages, a change to any part of a unit makes the whole unit fail.
++ */
++extern bool ydk_a64_on(void);
++extern bool ydk_cs_unit_of(struct vnode *vp, memory_object_offset_t page_offset, memory_object_offset_t *start,
++    vm_size_t *size);
++extern bool ydk_cs_unit_check(struct vnode *vp, memory_object_offset_t start, vm_size_t size, const void *const *pages,
++    bool *bad);
++
++#define YDK_CS_UNIT_PAGES       4
++unsigned long ydk_cs_unit_restarts, ydk_cs_unit_pageins;        /* shown with the boot-arg ydk_csv=1 */
++
++enum ydk_cs_unit_result {
++	YDK_CS_NOT_A_UNIT,      /* signed page by page, or not signed: the usual way */
++	YDK_CS_UNIT_DONE,       /* checked: vmp_cs_validated, vmp_cs_tainted and vmp_cs_nx are set */
++	YDK_CS_UNIT_INCOMPLETE, /* a page of the unit is missing or busy */
++};
++
++/* the unit of the page at `offset`: its first offset in the object and its hashed size */
++static bool
++ydk_cs_unit_lookup(vm_object_t object, vm_object_offset_t offset, struct vnode **vp, vm_object_offset_t *first,
++    vm_size_t *size)
++{
++	memory_object_offset_t start;
++
++	if (!ydk_a64_on() || !object->code_signed || object->internal || !object->alive || object->terminating ||
++	    object->pager == MEMORY_OBJECT_NULL || !object->pager_ready) {
++		return false;
++	}
++	*vp = vnode_pager_lookup_vnode(object->pager);
++	if (*vp == NULL || !ydk_cs_unit_of(*vp, offset + object->paging_offset, &start, size)) {
++		return false;
++	}
++	if (start < object->paging_offset || ((start - object->paging_offset) & PAGE_MASK_64) != 0 ||
++	    *size > YDK_CS_UNIT_PAGES * PAGE_SIZE) {
++		return false;
++	}
++	*first = start - object->paging_offset;
++	return true;
++}
++
++static enum ydk_cs_unit_result
++ydk_cs_unit_validate(vm_object_t object, vm_page_t page)
++{
++	struct vnode *vp;
++	vm_object_offset_t first;
++	vm_size_t size;
++	vm_page_t m[YDK_CS_UNIT_PAGES];
++	const void *va[YDK_CS_UNIT_PAGES];
++	bool bad = false;
++
++	vm_object_lock_assert_exclusive(object);
++	if (!ydk_cs_unit_lookup(object, page->vmp_offset, &vp, &first, &size)) {
++		return YDK_CS_NOT_A_UNIT;
++	}
++	unsigned int n = (unsigned int)(round_page(size) / PAGE_SIZE);
++	for (unsigned int i = 0; i < n; i++) {
++		vm_object_offset_t off = first + ptoa_64(i);
++		m[i] = off == page->vmp_offset ? page : vm_page_lookup(object, off);
++		if (m[i] == VM_PAGE_NULL || vm_page_is_fictitious(m[i]) ||
++		    (m[i] != page && (m[i]->vmp_busy || m[i]->vmp_absent || m[i]->vmp_error || m[i]->vmp_restart))) {
++			return YDK_CS_UNIT_INCOMPLETE;
++		}
++		va[i] = (const void *)phystokv(ptoa_64(VM_PAGE_GET_PHYS_PAGE(m[i])));
++	}
++	if (!ydk_cs_unit_check(vp, first + object->paging_offset, size, va, &bad)) {
++		return YDK_CS_NOT_A_UNIT;
++	}
++	for (unsigned int i = 0; i < n; i++) {
++		if (m[i] != page && (m[i]->vmp_cs_validated || m[i]->vmp_cs_tainted || m[i]->vmp_wpmapped)) {
++			continue; /* has its own state already (a page mapped writable is judged on its own fault) */
++		}
++		m[i]->vmp_cs_validated = VMP_CS_ALL_TRUE;
++		if (bad) {
++			m[i]->vmp_cs_tainted = VMP_CS_ALL_TRUE;
++		}
++		if (ptoa_64(i + 1) > size) {
++			m[i]->vmp_cs_nx = VMP_CS_ALL_TRUE; /* the rest of this page is not covered by the hash */
++		}
++	}
++	return YDK_CS_UNIT_DONE;
++}
++
++/* with the object locked exclusively: is the page's unit still waiting for other pages? */
++bool
++ydk_cs_unit_incomplete(vm_object_t object, vm_page_t page)
++{
++	return ydk_a64_on() && ydk_cs_unit_validate(object, page) == YDK_CS_UNIT_INCOMPLETE;
++}
++
++/*
++ * For a page that is about to be mapped or copied, with its object locked: check its unit now if that is possible.
++ * True when it is not: then the caller must release everything and start over at RetryFault, where the unit is filled.
++ */
++static bool
++ydk_cs_pending(vm_object_t object, vm_page_t page, vm_object_fault_info_t fault_info)
++{
++	if (!ydk_a64_on() || !object->code_signed || page->vmp_cs_validated || page->vmp_cs_tainted || page->vmp_wpmapped ||
++	    !ydk_cs_unit_incomplete(object, page)) {
++		return false;
++	}
++	if (fault_info->ydk_cs_can_retry && fault_info->ydk_cs_object == VM_OBJECT_NULL) {
++		vm_object_reference_locked(object);
++		fault_info->ydk_cs_object = object;
++		fault_info->ydk_cs_offset = page->vmp_offset;
++		os_atomic_inc(&ydk_cs_unit_restarts, relaxed);
++	}
++	return true;
++}
++
++/* bring in the missing pages of the unit and check it. No locks, and no busy pages, are held by the caller */
++static kern_return_t
++ydk_cs_unit_fill(vm_object_t object, vm_object_offset_t offset, wait_interrupt_t interruptible)
++{
++	offset = vm_object_trunc_page(offset);
++	for (;;) {
++		struct vnode *vp;
++		vm_object_offset_t first, missing = (vm_object_offset_t)-1;
++		vm_size_t size;
++		vm_page_t m;
++
++		vm_page_grab_prime();
++		vm_object_lock(object);
++		if (!ydk_cs_unit_lookup(object, offset, &vp, &first, &size)) {
++			vm_object_unlock(object);
++			return KERN_SUCCESS; /* nothing to wait for */
++		}
++		bool slept = false;
++		for (vm_object_offset_t off = first; off < first + size; off += PAGE_SIZE) {
++			m = vm_page_lookup(object, off);
++			if (m != VM_PAGE_NULL && m->vmp_busy) {
++				wait_result_t wr = vm_page_sleep(object, m, interruptible, LCK_SLEEP_UNLOCK);
++				if (wr != THREAD_AWAKENED && wr != THREAD_RESTART) {
++					return KERN_ABORTED;
++				}
++				slept = true;
++				break;
++			}
++			if (m == VM_PAGE_NULL || m->vmp_absent || m->vmp_error || m->vmp_restart) {
++				missing = off;
++				break;
++			}
++		}
++		if (slept) {
++			continue;
++		}
++		if (missing == (vm_object_offset_t)-1) {
++			m = vm_page_lookup(object, offset);
++			if (m != VM_PAGE_NULL && !m->vmp_cs_validated && !m->vmp_cs_tainted && !m->vmp_wpmapped) {
++				(void)ydk_cs_unit_validate(object, m);
++			}
++			vm_object_unlock(object);
++			return KERN_SUCCESS;
++		}
++
++		struct vm_object_fault_info fi = {
++			.interruptible = interruptible,
++			.behavior = VM_BEHAVIOR_SEQUENTIAL,
++			.cluster_size = (vm_size_t)(round_page_64(first + size) - missing),
++			.lo_offset = first,
++			.hi_offset = round_page_64(first + size),
++		};
++		vm_prot_t prot = VM_PROT_READ;
++		vm_page_t top_page = VM_PAGE_NULL;
++		kern_return_t error_code = KERN_SUCCESS;
++		m = VM_PAGE_NULL;
++		vm_object_paging_begin(object);
++		vm_fault_return_t r = vm_fault_page(object, missing, VM_PROT_READ, FALSE, FALSE, &prot, &m, &top_page, NULL,
++		    &error_code, FALSE, &fi, NULL);
++		switch (r) {
++		case VM_FAULT_SUCCESS:
++			os_atomic_inc(&ydk_cs_unit_pageins, relaxed);
++			vm_page_wakeup_done(object, m);
++			vm_fault_cleanup(object, top_page);
++			continue;
++		case VM_FAULT_RETRY:
++			continue;
++		case VM_FAULT_MEMORY_SHORTAGE:
++			if (vm_page_wait(interruptible)) {
++				continue;
++			}
++			return KERN_ABORTED;
++		case VM_FAULT_INTERRUPTED:
++			return KERN_ABORTED;
++		case VM_FAULT_SUCCESS_NO_VM_PAGE:
++			vm_object_paging_end(object);
++			vm_object_unlock(object);
++			return KERN_MEMORY_ERROR;
++		default:
++			return error_code ? error_code : KERN_MEMORY_ERROR;
++		}
++	}
++}
++
++/*
++ * For those who take pages with vm_fault_page() and check them afterwards (the pagers in front of a file, the first
++ * pages of an exec): check the unit beforehand. The caller holds a reference on the object and no locks. An error is
++ * left to the caller's own vm_fault_page().
++ */
++void
++ydk_cs_prefill(vm_object_t object, vm_object_offset_t offset)
++{
++	if (!ydk_a64_on() || object == VM_OBJECT_NULL || !object->code_signed) {
++		return;
++	}
++	offset = vm_object_trunc_page(offset);
++	vm_object_lock_shared(object);
++	vm_page_t m = vm_page_lookup(object, offset);
++	bool done = m != VM_PAGE_NULL && !m->vmp_busy && (m->vmp_cs_validated || m->vmp_cs_tainted);
++	vm_object_unlock(object);
++	if (!done) {
++		(void)ydk_cs_unit_fill(object, offset, THREAD_UNINT);
++	}
++}
++#endif
++
+ void
+ vm_page_validate_cs_mapped_slow(
+ 	vm_page_t       page,
+@@ -8938,6 +9246,11 @@
+ 
+ 	vm_cs_validates++;
+ 
++#if defined(YDK_XNU_USER)
++	if (ydk_cs_unit_validate(object, page) == YDK_CS_UNIT_DONE) {
++		return; /* patch 0049: checked together with the other pages of its 16 KB unit */
++	}
++#endif
+ 	/*
+ 	 * Since we get here to validate a page that was brought in by
+ 	 * the pager, we know that this pager is all setup and ready
+@@ -9103,6 +9416,7 @@
+ 	if (object == VM_OBJECT_NULL) {
+ 		return false;
+ 	}
++	ydk_cs_prefill(object, offset); /* patch 0049: 16 KB units can only be checked here, not from a copy in a buffer */
+ 	vm_object_lock_shared(object);
+ 	if (object->alive && !object->terminating && !object->internal && object->code_signed) {
+ 		m = vm_page_lookup(object, offset);
+--- a/osfmk/vm/vm_object_xnu.h
++++ b/osfmk/vm/vm_object_xnu.h
+@@ -125,6 +125,16 @@
+ 	/* boolean_t */ fi_no_sleep:1,
+ 	    __vm_object_fault_info_unused_bits:19;
+ 	int             pmap_options;
++#if defined(YDK_XNU_USER)
++	/*
++	 * yadokari-xnu (patch 0049): vm_fault_internal() can release everything and start over. When a page's code
++	 * signature covers more than the page and the other pages of the unit are not resident, the object (with a
++	 * reference) and the offset are left here, and the unit is brought in before the next try.
++	 */
++	bool                    ydk_cs_can_retry;
++	vm_object_t             ydk_cs_object;
++	vm_object_offset_t      ydk_cs_offset;
++#endif
+ };
+ 
+ #define vo_size                         vo_un1.vou_size
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -49,6 +49,11 @@
+ #include <vm/memory_object_internal.h>
+ #include <vm/vm_kern.h>
+ #include <vm/vm_fault_internal.h>
++#if defined(YDK_XNU_USER)
++/* yadokari-xnu (patch 0049): see ydk_cs_unit_validate() in vm_fault.c */
++extern void ydk_cs_prefill(vm_object_t object, vm_object_offset_t offset);
++extern bool ydk_cs_unit_incomplete(vm_object_t object, vm_page_t page);
++#endif
+ #include <vm/vm_map.h>
+ #include <vm/vm_pageout_xnu.h>
+ #include <vm/vm_protos_internal.h>
+@@ -497,7 +502,9 @@
+ 	kern_return_t           error_code;
+ 	const char              *src_vaddr;
+ 
++again:
+ 	for (;;) {
++		ydk_cs_prefill(src_top_object, off); /* patch 0049 */
+ 		vm_page_grab_prime();
+ 		vm_object_lock(src_top_object);
+ 		vm_object_paging_begin(src_top_object);
+@@ -536,6 +543,19 @@
+ 	src_page_object = VM_PAGE_OBJECT(src_page);
+ 	if (src_page_object->code_signed) {
+ 		vm_page_validate_cs_mapped(src_page, PAGE_SIZE, 0, (const void *)src_vaddr);
++		if (!src_page->vmp_cs_validated && ydk_cs_unit_incomplete(src_page_object, src_page)) {
++			/* patch 0049: another page of the 16 KB unit went away after ydk_cs_prefill() */
++			vm_page_wakeup_done(src_page_object, src_page);
++			vm_object_paging_end(src_page_object);
++			vm_object_unlock(src_page_object);
++			if (top_page != VM_PAGE_NULL) {
++				vm_object_lock(src_top_object);
++				VM_PAGE_FREE(top_page);
++				vm_object_paging_end(src_top_object);
++				vm_object_unlock(src_top_object);
++			}
++			goto again;
++		}
+ 	}
+ 	cs->validated = src_page->vmp_cs_validated;
+ 	cs->tainted = src_page->vmp_cs_tainted;
+@@ -762,6 +782,10 @@
+ 		 * We already hold a reference on the src_top_object.
+ 		 */
+ retry_src_fault:
++#if defined(YDK_XNU_USER)
++		/* yadokari-xnu (patch 0049): a signature that covers 16 KB is checked before the page is taken */
++		ydk_cs_prefill(src_top_object, pager->srp_backing_offset + offset + cur_offset);
++#endif
+ 		vm_page_grab_prime();
+ 		vm_object_lock(src_top_object);
+ 		vm_object_paging_begin(src_top_object);

@@ -770,9 +770,14 @@ static LONG veh_body(EXCEPTION_POINTERS *ep)
 			hc->repeats = (c->Rip == hc->last_rip && a == hc->last_addr) ? hc->repeats + 1 : 0;
 			hc->last_rip = c->Rip;
 			hc->last_addr = a;
-			if (hc->repeats >= 8) {
-				log_line("同じ所で同じ番地のページフォルトを繰り返す: %s+%#llx 番地 %#llx", fn ? fn : "?",
-					 (unsigned long long)off, (unsigned long long)a);
+			/*
+			 * 解けないフォルトは arch 層 (trap_ydk.c) が 8 回で名指しする。ここは、そこまで届かない時の最後の止め方 (1 回 数 µs なので
+			 * 数秒)。前は 8 回で、同じ番地に「置く、触る、外す」を繰り返すだけのもの (1 ページの IOSurface) まで止めていた
+			 */
+			if (hc->repeats >= 1 << 20) {
+				char where[160];
+				log_line("同じ所で同じ番地のページフォルトを繰り返す: %s (%s) 番地 %#llx", describe_ip(ip, where, sizeof where),
+					 er->ExceptionInformation[0] == 1 ? "書く" : er->ExceptionInformation[0] == 8 ? "実行" : "読む", (unsigned long long)a);
 				print_callers(c);
 				host_exit(4);
 			}
@@ -960,13 +965,13 @@ enum { HC_WRITE, HC_TLS_SET, HC_HALT, HC_ADDR2SYM, HC_KMAP, HC_KUNMAP, HC_KPROTE
        HC_UTC_TIME, HC_USTOP, HC_HFILE_READ, HC_UFREE, HC_UBUSY, HC_DISK_IO, HC_PAGE_PATCH, HC_CPU_START, HC_CPU_WAKE,
        HC_CODE_INGEST, HC_NET_SEND, HC_NVRAM_IO, HC_DISK_UNMAP, HC_SHADOW_OPEN, HC_SHADOW_SAME, HC_USHADOW_SYNC, HC_SMC_IO,
        HC_UGETREGS, HC_GPU_CFG, HC_SHARE_CALL, HC_CLIP_CALL, HC_UDBG_SITE, HC_BLOB_GET, HC_BLOB_PUT, HC_SHADOW_BAND,
-       HC_UMAP_BATCH, HC_USHADOW_SYNC_UNITS, HC_PAGE_ORIG, HC_COUNT };
+       HC_UMAP_BATCH, HC_USHADOW_SYNC_UNITS, HC_PAGE_ORIG, HC_UA64, HC_COUNT };
 static const char *const hc_names[HC_COUNT] = {"write", "tls_set", "halt", "addr2sym", "kmap", "kunmap", "kprotect",
 	"idle_wait", "uproc_create", "uproc_destroy", "umap", "uunmap", "uprotect", "urun", "upoll", "utake", "uthread_exit",
 	"cons_getc", "utc_time", "ustop", "hfile_read", "ufree", "ubusy", "disk_io", "page_patch", "cpu_start", "cpu_wake",
 	"code_ingest", "net_send", "nvram_io", "disk_unmap", "shadow_open", "shadow_same", "ushadow_sync", "smc_io", "ugetregs", "gpu_cfg",
 	"share_call", "clip_call", "udbg_site", "blob_get", "blob_put", "shadow_band",
-	"umap_batch", "ushadow_sync_units", "page_orig"};
+	"umap_batch", "ushadow_sync_units", "page_orig", "ua64"};
 
 /* --nvram=ファイル: 再起動しても消えない NVRAM の像 (版 22) */
 static const char *nvram_path;
@@ -1337,6 +1342,7 @@ static void host_dispatch(void *p)
 	case HC_UFREE:
 	case HC_UBUSY:
 	case HC_UGETREGS:
+	case HC_UA64:
 		/* CPU のスレッドは CPU ごとの区間 (uproc.c の rd_sync)、ほかは共有の錠。upoll は全部の ydkproc を見るので 0 */
 		how = uproc_read_enter(cpu, h->op == HC_UPOLL ? 0 : (int32_t)(uint32_t)h->a);
 		locked = 1;
@@ -1695,6 +1701,9 @@ static void host_dispatch_body(struct host_call *h)
 	case HC_UGETREGS:
 		h->ret = uproc_getregs((int32_t)h->a, (int32_t)h->b, (struct ydk_uregs *)(uintptr_t)h->c);
 		break;
+	case HC_UA64:
+		h->ret = uproc_a64((int32_t)h->a, (int32_t)h->b, (struct ydk_a64_regs *)(uintptr_t)h->c, (uint32_t)h->d);
+		break;
 	case HC_SHARE_CALL:
 		h->ret = hostshare_call((struct ydk_share_req *)(uintptr_t)h->a);
 		break;
@@ -1828,6 +1837,11 @@ static int64_t YDK_SYSV host_clip_call(uint32_t op, char *buf, uint64_t len, uin
 static int32_t YDK_SYSV host_ugetregs(int32_t upid, int32_t utid, struct ydk_uregs *regs)
 {
 	return (int32_t)host_call(HC_UGETREGS, (uint64_t)(uint32_t)upid, (uint64_t)(uint32_t)utid, (uint64_t)(uintptr_t)regs, 0);
+}
+
+static int32_t YDK_SYSV host_ua64(int32_t upid, int32_t utid, struct ydk_a64_regs *regs, uint32_t write)
+{
+	return (int32_t)host_call(HC_UA64, (uint64_t)(uint32_t)upid, (uint64_t)(uint32_t)utid, (uint64_t)(uintptr_t)regs, write);
 }
 
 /* --- ユーザーのプロセス (版 7。uproc.c) --- */
@@ -2647,6 +2661,7 @@ int main(int argc, char **argv)
 	const char *gpu_dll = NULL;
 	const char *share_dir = NULL, *share_nm = NULL, *share_skip = NULL, *share_dwrite = NULL;
 	int share_write = 0, share_drives = 0, share_local = 0;
+	const char *a64_dir = NULL;
 	int hostdirs = 0;
 	const char *shadow_dir = NULL, *first_patchdir = NULL;
 	int kextdirs = 0, no_kexts = 0;
@@ -2791,6 +2806,10 @@ int main(int argc, char **argv)
 			/* --share=Windows のフォルダ: ゲストの /Volumes の下に見せる (hostFS。internal/todo/plan-hostfs.md) */
 			share_dir = argv[i] + 8;
 		}
+		else if (!strncmp(argv[i], "--a64=", 6)) {
+			/* --a64=フォルダ: arm64e の共有キャッシュなど (internal/design/arm64.md)。/Volumes/.ydk-arm64 に、読むだけで見せる */
+			a64_dir = argv[i] + 6;
+		}
 		else if (!strncmp(argv[i], "--share-name=", 13)) {
 			share_nm = argv[i] + 13;
 		}
@@ -2898,7 +2917,8 @@ int main(int argc, char **argv)
 	}
 	/* GPU (--gpu): region と BAR 0 を RAM の後ろの物理番地に置き、ライブラリで装置を作る */
 	hostshare_set_local(share_local);
-	if ((share_dir && hostshare_add(share_dir, share_nm, share_write, err, sizeof err) < 0) ||
+	if ((a64_dir && hostshare_add_a64(a64_dir, err, sizeof err) < 0) ||
+	    (share_dir && hostshare_add(share_dir, share_nm, share_write, err, sizeof err) < 0) ||
 	    (share_drives && hostshare_add_drives(share_skip, share_dwrite, err, sizeof err) < 0)) {
 		log_line("共有: %s", err);
 		return 2;
@@ -3132,6 +3152,7 @@ int main(int argc, char **argv)
 		.smc_present = smc_present ? 1u : 0u,
 		.smc_io = smc_present ? host_smc_io : NULL,
 		.ugetregs = host_ugetregs,
+		.ua64 = host_ua64,
 		.smbios_kv = smbios_kv,
 		.share_names = hostshare_names(),
 		.share_count = hostshare_count(),

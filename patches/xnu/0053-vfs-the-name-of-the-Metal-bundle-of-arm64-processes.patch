@@ -1,0 +1,58 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0053] vfs: the name of the Metal bundle of arm64 processes
+
+An arm64 process that opens /Library/GPUBundles/reims-graphics.bundle gets the
+bundle for arm64 from the directory of the arm64e shared cache (patch 0050 and
+the arch layer). The Sandbox profiles allow /Library/GPUBundles and not that
+directory, so a sandboxed application (Maps, the GPU process of Chrome) had no
+Metal device. With YDK_XNU_USER defined, and only with the boot argument
+ydk_a64=1, vn_getpath_ext_with_mntlen() gives such a file its name in
+/Library/GPUBundles when an arm64 process asks.
+
+Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-17.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -3720,6 +3720,18 @@ vn_getpath_ext_with_mntlen(struct vnode
+ 	error = build_path_with_parent(vp, dvp, pathbuf, local_len, &local_len,
+ 	    mntlen, bpflags, vfs_context_current());
+ 
++#if defined(YDK_XNU_USER)
++	if (error == 0) {
++		/*
++		 * yadokari-xnu (patch 0053): the Metal bundle that an arm64 process finds in /Library/GPUBundles lies elsewhere
++		 * (patch 0050). Tell its name there, which is the one that the Sandbox profiles know.
++		 */
++		extern bool ydk_a64_gpu_name(struct vnode *vp, char *path, int *len, int cap);
++		if (ydk_a64_gpu_name(vp, pathbuf, &local_len, (int)MIN(*len, INT_MAX)) && mntlen != NULL) {
++			*mntlen = 0;
++		}
++	}
++#endif
+ 	if (local_len >= 0 && local_len <= (int)*len) {
+ 		*len = (size_t)local_len;
+ 	}

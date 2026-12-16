@@ -221,6 +221,10 @@ ydk_code_ingest(struct vnode *vp)
 	if (ydk_host->version < 20 || ydk_host->code_ingest == NULL || vp == NULL) {
 		return 0;
 	}
+	extern bool ydk_a64_dsc_vnode(struct vnode *vp);
+	if (ydk_a64_dsc_vnode(vp)) {
+		return 0; /* arm64e の共有キャッシュ。書き換える命令は無い */
+	}
 	if (ydk_hostfs_vnode(vp)) {
 		return EPERM; /* hostFS (noexec) のファイルは実行させない (段 4 の関門まで) */
 	}

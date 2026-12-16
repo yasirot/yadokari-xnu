@@ -22,6 +22,7 @@
 #include "uproc.h"
 #include "../xnu-arch/include/ydk_xnu/window.h"
 #include "ushared.h"
+#include "../a64/a64.h"
 #include "rzcount.h"
 #include "gstramp.h"
 #include "gsabs.h"
@@ -6204,6 +6205,50 @@ int32_t uproc_getregs(int32_t upid, int32_t utid, struct ydk_uregs *regs)
 		InterlockedIncrement64(&perf_lazy_fill);
 		InterlockedAdd64(&perf_lazy_fill_tsc, (LONG64)(__rdtsc() - t0));
 	}
+	return 0;
+}
+
+/* arm64 のスレッドのレジスタを読み書きする (host ops 版 47 の ua64)。XNU に渡してある間だけ、ydkproc の中の a64_cpu が正しい */
+int32_t uproc_a64(int32_t upid, int32_t utid, struct ydk_a64_regs *r, uint32_t write)
+{
+	struct uproc *u = get(upid);
+	if (!u || !u->a64 || !u->sh || utid <= 0 || utid >= YDK_USLOTS)
+		return -1;
+	struct ydk_uslot *s = &u->sh->slot[utid];
+	struct a64_cpu c;
+	SIZE_T n = 0;
+	_Static_assert(sizeof c.v == sizeof r->v && sizeof c.x == sizeof r->x, "a64 regs");
+	if (!s->a64_cpu)
+		return -1;
+	if (s->state == US_USER) { /* まだ走っている: 切れ目で渡すように頼む (呼んだ側がもう一度聞く) */
+		InterlockedExchange((volatile LONG *)&s->a64_stop, 1);
+		return -2;
+	}
+	if ((s->state != US_PENDING && s->state != US_KERNEL) ||
+	    !ReadProcessMemory(u->proc, (void *)(uintptr_t)s->a64_cpu, &c, sizeof c, &n) || n != sizeof c)
+		return -1;
+	if (!write) {
+		memcpy(r->x, c.x, sizeof r->x);
+		r->sp = c.sp;
+		r->pc = c.pc;
+		r->nzcv = c.nzcv;
+		r->fpcr = c.fpcr;
+		r->fpsr = c.fpsr;
+		r->pad = 0;
+		memcpy(r->v, c.v, sizeof r->v);
+		return 0;
+	}
+	memcpy(c.x, r->x, sizeof c.x);
+	c.sp = r->sp;
+	c.pc = r->pc;
+	c.nzcv = r->nzcv & 0xf0000000u;
+	c.fpcr = r->fpcr;
+	c.fpsr = r->fpsr;
+	memcpy(c.v, r->v, sizeof c.v);
+	c.ex_size = 0;
+	if (!WriteProcessMemory(u->proc, (void *)(uintptr_t)s->a64_cpu, &c, sizeof c, &n) || n != sizeof c)
+		return -1;
+	InterlockedExchange((volatile LONG *)&s->a64_set, 1);
 	return 0;
 }
 

@@ -1,0 +1,68 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0054] vm: kmem_free() from a kext takes an address in either form
+
+In a user-mode XNU a kernel address has two forms: integers hold the real form
+(upper half), and memory is reached through the window form (lower half). An
+unmodified kext gets the real form from kmem_alloc(). When it first writes
+there, the host turns the register into the window form and goes on, so the
+address that the kext keeps from then on is in window form.
+AppleMobileFileIntegrity does this for the entitlements that it converts to
+DER (applications signed without them), and kmem_free() then looked for an
+address that the kernel map does not have: the system panicked when the last
+vnode of such an application went away, at the latest at shutdown.
+
+With YDK_XNU_USER defined, kmem_free_external() turns the address back into the
+real form. An address in real form is unchanged.
+
+Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-17.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -102,6 +102,9 @@
+ #include <kern/backtrace.h>
+ #include <os/hash.h>
+ #include <kern/zalloc_internal.h>
++#if defined(YDK_XNU_USER)
++#include <ydk_xnu/window.h>
++#endif
+ 
+ #if CONFIG_SPTM
+ #include <arm64/sptm/sptm.h>
+@@ -2668,6 +2671,13 @@ kmem_free_external(
+ 	vm_offset_t     addr,
+ 	vm_size_t       size)
+ {
++#if defined(YDK_XNU_USER)
++	/*
++	 * yadokari-xnu (patch 0054): a kext that has stored through the address since kmem_alloc() may hold it in window form.
++	 * The map knows the real form only.
++	 */
++	addr = (vm_offset_t)ydk_xnu_addr(addr);
++#endif
+ 	if (size) {
+ 		kmem_free(map, trunc_page(addr), size);
+ #if MACH_ASSERT

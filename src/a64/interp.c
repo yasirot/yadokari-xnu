@@ -586,7 +586,7 @@ static enum a64_stop sys_insn(struct a64_cpu *c, u32 i)
 		u64 va = rx(c, rt);
 		switch (crm) {
 		case 4: /* DC ZVA */
-			memset((void *)(uintptr_t)(va & ~63ull), 0, 64);
+			memset((void *)((uintptr_t)((i64)(va << 8) >> 8) & ~(uintptr_t)63), 0, 64); /* 上の 8 ビットは見ない (下の UA) */
 			return A64_OK;
 		case 5: /* IC IVAU */
 			if (c->icache_inval)
@@ -657,9 +657,14 @@ static enum a64_stop branch(struct a64_cpu *c, u32 i, u64 *next)
 }
 
 /* --- メモリ --- */
+/*
+ * データの番地の上の 8 ビットは目印に使ってよく、読み書きでは見ない (TBI。macOS のユーザーモードは有効。libobjc はメソッドの表の番地のビット 63 に印を
+ * 付けたまま書き込む)。書き戻しと LDXR の覚えには、印の付いたままの値を使う
+ */
+#define UA(va) ((uintptr_t)((i64)((u64)(va) << 8) >> 8))
 static inline u64 ld(u64 va, unsigned sz)
 {
-	const volatile void *p = (const volatile void *)(uintptr_t)va;
+	const volatile void *p = (const volatile void *)UA(va);
 	switch (sz) {
 	case 0: return *(const volatile u8 *)p;
 	case 1: return *(const volatile u16 *)p;
@@ -669,7 +674,7 @@ static inline u64 ld(u64 va, unsigned sz)
 }
 static inline void st(u64 va, unsigned sz, u64 v)
 {
-	volatile void *p = (volatile void *)(uintptr_t)va;
+	volatile void *p = (volatile void *)UA(va);
 	switch (sz) {
 	case 0: *(volatile u8 *)p = (u8)v; break;
 	case 1: *(volatile u16 *)p = (u16)v; break;
@@ -680,7 +685,7 @@ static inline void st(u64 va, unsigned sz, u64 v)
 /* STLR: 後の LDAR に追い越されないように、ロックの付く命令で書く */
 static inline void st_rel(u64 va, unsigned sz, u64 v)
 {
-	void *p = (void *)(uintptr_t)va;
+	void *p = (void *)UA(va);
 	switch (sz) {
 	case 0: __atomic_store_n((u8 *)p, (u8)v, __ATOMIC_SEQ_CST); break;
 	case 1: __atomic_store_n((u16 *)p, (u16)v, __ATOMIC_SEQ_CST); break;
@@ -691,7 +696,7 @@ static inline void st_rel(u64 va, unsigned sz, u64 v)
 /* 比べて入れ替える。元の中身を返す */
 static u64 cas(u64 va, unsigned sz, u64 old, u64 new)
 {
-	void *p = (void *)(uintptr_t)va;
+	void *p = (void *)UA(va);
 	switch (sz) {
 	case 0: { u8 o = (u8)old; __atomic_compare_exchange_n((u8 *)p, &o, (u8)new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return o; }
 	case 1: { u16 o = (u16)old; __atomic_compare_exchange_n((u16 *)p, &o, (u16)new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return o; }
@@ -703,9 +708,39 @@ static u64 cas(u64 va, unsigned sz, u64 old, u64 new)
 static int cas16(u64 va, u64 val[2], u64 n0, u64 n1)
 {
 	u8 ok;
-	__asm__ volatile("lock cmpxchg16b %1" : "=@ccz"(ok), "+m"(*(volatile u128 *)(uintptr_t)va), "+a"(val[0]), "+d"(val[1])
+	__asm__ volatile("lock cmpxchg16b %1" : "=@ccz"(ok), "+m"(*(volatile u128 *)UA(va)), "+a"(val[0]), "+d"(val[1])
 			 : "b"(n0), "c"(n1) : "memory");
 	return ok;
+}
+
+/*
+ * 2 つ組の読み書き (sz は 1 つの大きさ、2 か 3)。揃っていれば、全体を 1 回で (FEAT_LSE2。訳は jit.c の pair_x)
+ */
+static void ld_pair(u64 va, unsigned sz, u64 v[2])
+{
+	u64 p = UA(va);
+	if (sz == 3 && !(p & 15)) {
+		__asm__ volatile("movdqa %1, %%xmm0\n\tmovdqu %%xmm0, %0" : "=m"(*(u128 *)v) : "m"(*(const volatile u128 *)p) : "xmm0");
+	} else if (sz == 2 && !(p & 7)) {
+		u64 x = ld(va, 3);
+		v[0] = (u32)x;
+		v[1] = x >> 32;
+	} else {
+		v[0] = ld(va, sz);
+		v[1] = ld(va + (1u << sz), sz);
+	}
+}
+static void st_pair(u64 va, unsigned sz, u64 a, u64 b)
+{
+	u64 p = UA(va), v[2] = {a, b};
+	if (sz == 3 && !(p & 15)) {
+		__asm__ volatile("movdqu %1, %%xmm0\n\tmovdqa %%xmm0, %0" : "=m"(*(volatile u128 *)p) : "m"(*(const u128 *)v) : "xmm0");
+	} else if (sz == 2 && !(p & 7)) {
+		st(va, 3, (u32)a | b << 32);
+	} else {
+		st(va, sz, a);
+		st(va + (1u << sz), sz, b);
+	}
 }
 
 static enum a64_stop ldst_excl(struct a64_cpu *c, u32 i)
@@ -747,8 +782,10 @@ static enum a64_stop ldst_excl(struct a64_cpu *c, u32 i)
 	if (load) {
 		u64 v0, v1 = 0;
 		if (o1 && sz == 3) {
-			v0 = ld(va, 3);
-			v1 = ld(va + 8, 3);
+			u64 v[2];
+			ld_pair(va, 3, v);
+			v0 = v[0];
+			v1 = v[1];
 		} else if (o1) {
 			u64 v = ld(va, 3);
 			v0 = (u32)v;
@@ -787,7 +824,7 @@ static void vld(u64 va, unsigned sz, union a64_v *v)
 {
 	union a64_v t = {{0}};
 	if (sz == 4)
-		memcpy(&t, (const void *)(uintptr_t)va, 16);
+		memcpy(&t, (const void *)UA(va), 16);
 	else
 		t.d[0] = ld(va, sz);
 	*v = t;
@@ -795,7 +832,7 @@ static void vld(u64 va, unsigned sz, union a64_v *v)
 static void vst(u64 va, unsigned sz, const union a64_v *v)
 {
 	if (sz == 4)
-		memcpy((void *)(uintptr_t)va, v, 16);
+		memcpy((void *)UA(va), v, 16);
 	else
 		st(va, sz, v->d[0]);
 }
@@ -821,7 +858,9 @@ static enum a64_stop ldst_pair(struct a64_cpu *c, u32 i)
 			vst(va + (1u << sz), sz, &c->v[rt2]);
 		}
 	} else if (load) {
-		u64 a = ld(va, sz), b = ld(va + (1u << sz), sz);
+		u64 q[2];
+		ld_pair(va, sz, q);
+		u64 a = q[0], b = q[1];
 		if (opc == 1) {
 			a = (u64)(i64)(i32)a;
 			b = (u64)(i64)(i32)b;
@@ -832,8 +871,7 @@ static enum a64_stop ldst_pair(struct a64_cpu *c, u32 i)
 		wx(c, rt2, b);
 		return A64_OK;
 	} else {
-		st(va, sz, rx(c, rt));
-		st(va + (1u << sz), sz, rx(c, rt2));
+		st_pair(va, sz, rx(c, rt), rx(c, rt2));
 	}
 	if (type & 1)
 		wsp_(c, rn, base + (u64)off);
@@ -997,9 +1035,9 @@ static enum a64_stop ldst_struct(struct a64_cpu *c, u32 i)
 				for (unsigned s = 0; s < sel; s++, va += 1u << sz) {
 					u8 *p = &t[r + s].b[e << sz];
 					if (load)
-						memcpy(p, (const void *)(uintptr_t)va, 1u << sz);
+						memcpy(p, (const void *)UA(va), 1u << sz);
 					else
-						memcpy((void *)(uintptr_t)va, p, 1u << sz);
+						memcpy((void *)UA(va), p, 1u << sz);
 				}
 		if (load)
 			for (unsigned k = 0; k < regs; k++)
@@ -1042,9 +1080,9 @@ static enum a64_stop ldst_struct(struct a64_cpu *c, u32 i)
 				t[k].d[0] = v;
 				t[k].d[1] = q ? v : 0;
 			} else if (load) {
-				memcpy(&t[k].b[idx << scale], (const void *)(uintptr_t)va, 1u << scale);
+				memcpy(&t[k].b[idx << scale], (const void *)UA(va), 1u << scale);
 			} else {
-				memcpy((void *)(uintptr_t)va, &t[k].b[idx << scale], 1u << scale);
+				memcpy((void *)UA(va), &t[k].b[idx << scale], 1u << scale);
 			}
 		}
 		if (load)

@@ -21,8 +21,8 @@ With YDK_XNU_USER defined, and only with the boot argument ydk_a64=1:
 
 - cs_validate_codedirectory() accepts signatures whose hashes cover 16 KB,
   and cs_validate_hash() passes their pages WITHOUT comparing the hash: only
-  one 4 KB page is at hand there, with its object locked. This is a gap to
-  close (internal/design/arm64.md), not a property to rely on.
+  one 4 KB page is at hand there, with its object locked. Patch 0049 closes
+  this gap.
 
 Builds without YDK_XNU_USER are unchanged.
 SPDX-License-Identifier: APSL-2.0

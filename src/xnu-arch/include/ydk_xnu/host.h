@@ -18,7 +18,7 @@
 
 #define YDK_SYSV __attribute__((sysv_abi))
 
-#define YDK_HOST_OPS_VERSION 46
+#define YDK_HOST_OPS_VERSION 47
 
 /* CPU の数の上限 (XNU の x86 の MAX_CPUS と同じ) */
 #define YDK_MAX_CPUS 64
@@ -45,6 +45,13 @@
 #define YDK_PROT_EXEC 4
 
 /* ユーザーのスレッドのレジスタ (版 7) */
+/* arm64 のスレッドのレジスタ (版 47) */
+struct ydk_a64_regs {
+	uint64_t x[31], sp, pc;
+	uint32_t nzcv, fpcr, fpsr, pad;
+	uint64_t v[64];         /* v0〜v31 (下の 64 ビット、上の 64 ビット) */
+};
+
 struct ydk_uregs {
 	uint64_t gpr[16];       /* Windows の CONTEXT の順: rax rcx rdx rbx rsp rbp rsi rdi r8〜r15 */
 	uint64_t rip;
@@ -413,6 +420,11 @@ struct ydk_host_ops {
 	 */
 	volatile uint8_t *rw_map;
 	int32_t (YDK_SYSV *page_orig)(uint64_t pa, uint64_t buf, uint32_t lo, uint32_t hi);
+	/*
+	 * 版 47 (2026-12-17): XNU に渡してある arm64 のスレッドのレジスタを読む (write が 0) か、書き換える (1。次に走る時はそこから)。
+	 * カーネルの PCB には pc と sp しか無い。0、-1 (まだ一度も走っていない)、-2 (走っている。止まるように頼んだので、少し後でもう一度)
+	 */
+	int32_t (YDK_SYSV *ua64)(int32_t upid, int32_t utid, struct ydk_a64_regs *regs, uint32_t write);
 };
 
 /* 版 41: umap_batch の 1 項目 */
@@ -577,6 +589,8 @@ struct ydk_input_event {
 
 #define YDK_SHARE_F_WRITABLE 0x1 /* STATFS: 書いてよい (--share-write、--share-drives-write) */
 #define YDK_SHARE_F_LOCAL    0x2 /* STATFS: ローカルのボリュームとして付ける (--share-local。試し。Finder でディスクの扱い) */
+#define YDK_A64_SHARE ".ydk-arm64" /* --a64 の共有の名前 (起動の引数は ydk_a64_dsc=/Volumes/.ydk-arm64) */
+#define YDK_SHARE_F_HIDDEN   0x4 /* STATFS: Finder に出さない (--a64 の arm64 の部品のフォルダだけ) */
 #define YDK_SHARE_F_EXCL     0x1 /* RENAME: 先があれば置き換えない */
 
 #define YDK_SHARE_SET_ATIME    0x01 /* attr.atime_ns */

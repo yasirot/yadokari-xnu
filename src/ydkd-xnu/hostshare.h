@@ -15,6 +15,8 @@ struct ydk_share_req;
 
 /* 共有を 1 つ足す (--share)。0 か -1 (err に訳)。name が NULL ならフォルダの名前。write が 0 なら書く操作は全部 EROFS */
 int hostshare_add(const char *dir, const char *name, int write, char *err, size_t errlen);
+/* --a64: arm64 のプロセスに見せる部品 (共有キャッシュと Metal の bundle) のフォルダ。読むだけ、ローカル、Finder に出さない */
+int hostshare_add_a64(const char *dir, char *err, size_t errlen);
 /*
  * ドライブを全部足す (--share-drives。WSL の /mnt/c の形で /Volumes/C)。固定のディスクと RAM ディスクのうち NTFS のもの
  * だけ。skip と write はドライブの文字の並び (例「EF」)。0 か -1

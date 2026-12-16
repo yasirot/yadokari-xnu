@@ -1,0 +1,219 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0051] vm, kern: fill signature units behind a shadow; thread states of arm64 threads
+
+Found when every application of an installed macOS ran as arm64
+(internal/design/arm64.md, stage 4).
+
+With YDK_XNU_USER defined, and only with the boot argument ydk_a64=1:
+
+- ydk_cs_prefill() (patch 0049) did nothing for an object that is a copy in
+  front of the signed one, so the shared region pager asked for the same page
+  for ever when a neighbour in the 16 KB unit was not resident (Safari and
+  Books hung in libobjc). It now walks to the object that has the page, and
+  the pager itself brings in the unit that it found incomplete.
+- machine_thread_get_state() and machine_thread_set_state() let the arch layer
+  answer when an arm64 process asks about an arm64 thread. The garbage
+  collector of JavaScriptCore stops the process when it gets no answer.
+- exception_deliver() uses the size of the arm64 states for such threads.
+
+Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-17.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/i386/pcb.c
++++ b/osfmk/i386/pcb.c
+@@ -907,6 +907,16 @@ machine_thread_set_state(
+ 	thread_state_t tstate,
+ 	mach_msg_type_number_t count)
+ {
++#if defined(YDK_XNU_USER)
++	{
++		/* yadokari-xnu (patch 0051): an arm64 process asks about an arm64 thread. The arch layer has its registers */
++		extern bool ydk_a64_set_state(thread_t th, int flavor, const uint32_t *state, mach_msg_type_number_t count, kern_return_t *kr);
++		kern_return_t ydk_kr;
++		if (ydk_a64_set_state(thr_act, flavor, (const uint32_t *)tstate, count, &ydk_kr)) {
++			return ydk_kr;
++		}
++	}
++#endif
+ 	switch (flavor) {
+ 	case x86_SAVED_STATE32:
+ 	{
+@@ -1301,6 +1311,16 @@ machine_thread_get_state(
+ 	thread_state_t tstate,
+ 	mach_msg_type_number_t *count)
+ {
++#if defined(YDK_XNU_USER)
++	{
++		/* yadokari-xnu (patch 0051): an arm64 process asks about an arm64 thread. The arch layer has its registers */
++		extern bool ydk_a64_get_state(thread_t th, int flavor, uint32_t *state, mach_msg_type_number_t *count, kern_return_t *kr);
++		kern_return_t ydk_kr;
++		if (ydk_a64_get_state(thr_act, flavor, (uint32_t *)tstate, count, &ydk_kr)) {
++			return ydk_kr;
++		}
++	}
++#endif
+ 	switch (flavor) {
+ 	case THREAD_STATE_FLAVOR_LIST:
+ 	{
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -137,6 +137,9 @@ extern char     *proc_name_address(struc
+ TUNABLE_WRITEABLE(unsigned int, exception_log_max_pid, "exception_log_max_pid", 0);
+ #endif /* (DEVELOPMENT || DEBUG) */
+ 
++#if defined(YDK_XNU_USER)
++extern void ydk_a64_state_count(thread_t th, int flavor, mach_msg_type_number_t *count);
++#endif
+ /*
+  * Routine: exception_init
+  * Purpose:
+@@ -310,6 +313,9 @@ exception_deliver(
+ 		c_thr_exc_raise_state++;
+ 		assert(flavor < THREAD_STATE_FLAVORS);
+ 		old_state_cnt = (flavor < THREAD_STATE_FLAVORS) ? _MachineStateCount[flavor] : 0;
++#if defined(YDK_XNU_USER)
++		ydk_a64_state_count(thread, flavor, &old_state_cnt); /* yadokari-xnu (patch 0051): the table has the sizes of x86 */
++#endif
+ 		kr = thread_getstatus_to_user(thread, flavor,
+ 		    (thread_state_t)old_state,
+ 		    &old_state_cnt, get_flags);
+@@ -457,6 +463,9 @@ exception_deliver(
+ 		/* task token ref consumed */
+ 
+ 		old_state_cnt = _MachineStateCount[flavor];
++#if defined(YDK_XNU_USER)
++		ydk_a64_state_count(thread, flavor, &old_state_cnt); /* yadokari-xnu (patch 0051): the table has the sizes of x86 */
++#endif
+ 		kr = thread_getstatus_to_user(thread, flavor,
+ 		    (thread_state_t)old_state,
+ 		    &old_state_cnt, get_flags);
+@@ -529,6 +538,9 @@ exception_deliver(
+ 
+ 		assert(flavor < THREAD_STATE_FLAVORS);
+ 		old_state_cnt = (flavor < THREAD_STATE_FLAVORS) ? _MachineStateCount[flavor] : 0;
++#if defined(YDK_XNU_USER)
++		ydk_a64_state_count(thread, flavor, &old_state_cnt); /* yadokari-xnu (patch 0051): the table has the sizes of x86 */
++#endif
+ 		kr = thread_getstatus_to_user(thread, flavor,
+ 		    (thread_state_t)old_state,
+ 		    &old_state_cnt, get_flags);
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -9215,18 +9215,51 @@ ydk_cs_unit_fill(vm_object_t object, vm_
+ void
+ ydk_cs_prefill(vm_object_t object, vm_object_offset_t offset)
+ {
+-	if (!ydk_a64_on() || object == VM_OBJECT_NULL || !object->code_signed) {
++	if (!ydk_a64_on() || object == VM_OBJECT_NULL) {
+ 		return;
+ 	}
+ 	offset = vm_object_trunc_page(offset);
+-	vm_object_lock_shared(object);
+-	vm_page_t m = vm_page_lookup(object, offset);
+-	bool done = m != VM_PAGE_NULL && !m->vmp_busy && (m->vmp_cs_validated || m->vmp_cs_tainted);
+-	vm_object_unlock(object);
+-	if (!done) {
+-		(void)ydk_cs_unit_fill(object, offset, THREAD_UNINT);
++	/*
++	 * patch 0051: the object may be a copy in front of the signed one (a shadow). The unit has to be filled in the
++	 * object that has the page; filling only `object` left the neighbours missing for ever.
++	 */
++	vm_object_t cur = object;       /* when it is not `object`, it has a reference of ours */
++	for (;;) {
++		vm_object_t next = VM_OBJECT_NULL;
++		bool fill = false;
++
++		vm_object_lock_shared(cur);
++		vm_page_t m = vm_page_lookup(cur, offset);
++		if (cur->code_signed && !cur->internal) {
++			fill = m == VM_PAGE_NULL || m->vmp_busy || !(m->vmp_cs_validated || m->vmp_cs_tainted);
++		} else if (m == VM_PAGE_NULL && cur->shadow != VM_OBJECT_NULL) {
++			next = cur->shadow;
++			offset += cur->vo_shadow_offset;
++			vm_object_lock_shared(next);
++			vm_object_reference_shared(next);
++			vm_object_unlock(next);
++		}
++		vm_object_unlock(cur);
++		if (fill) {
++			(void)ydk_cs_unit_fill(cur, offset, THREAD_UNINT);
++		}
++		if (cur != object) {
++			vm_object_deallocate(cur);
++		}
++		if (next == VM_OBJECT_NULL) {
++			return;
++		}
++		cur = next;
+ 	}
+ }
++
++/* patch 0051: for a caller that found the unit of a page incomplete, after it let go of everything: why, if not for good */
++extern kern_return_t ydk_cs_fill(vm_object_t object, vm_object_offset_t offset);
++kern_return_t
++ydk_cs_fill(vm_object_t object, vm_object_offset_t offset)
++{
++	return ydk_cs_unit_fill(object, offset, THREAD_UNINT);
++}
+ #endif
+ 
+ void
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -53,6 +53,7 @@
+ /* yadokari-xnu (patch 0049): see ydk_cs_unit_validate() in vm_fault.c */
+ extern void ydk_cs_prefill(vm_object_t object, vm_object_offset_t offset);
+ extern bool ydk_cs_unit_incomplete(vm_object_t object, vm_page_t page);
++extern kern_return_t ydk_cs_fill(vm_object_t object, vm_object_offset_t offset);
+ #endif
+ #include <vm/vm_map.h>
+ #include <vm/vm_pageout_xnu.h>
+@@ -544,7 +545,12 @@ again:
+ 	if (src_page_object->code_signed) {
+ 		vm_page_validate_cs_mapped(src_page, PAGE_SIZE, 0, (const void *)src_vaddr);
+ 		if (!src_page->vmp_cs_validated && ydk_cs_unit_incomplete(src_page_object, src_page)) {
+-			/* patch 0049: another page of the 16 KB unit went away after ydk_cs_prefill() */
++			/*
++			 * patch 0049: another page of the 16 KB unit is missing or busy.
++			 * patch 0051: bring the unit in, in the object that has the page, before the next try.
++			 */
++			vm_object_offset_t ydk_off = src_page->vmp_offset;
++			vm_object_reference_locked(src_page_object);
+ 			vm_page_wakeup_done(src_page_object, src_page);
+ 			vm_object_paging_end(src_page_object);
+ 			vm_object_unlock(src_page_object);
+@@ -554,6 +560,11 @@ again:
+ 				vm_object_paging_end(src_top_object);
+ 				vm_object_unlock(src_top_object);
+ 			}
++			error_code = ydk_cs_fill(src_page_object, ydk_off);
++			vm_object_deallocate(src_page_object);
++			if (error_code != KERN_SUCCESS) {
++				return error_code;
++			}
+ 			goto again;
+ 		}
+ 	}

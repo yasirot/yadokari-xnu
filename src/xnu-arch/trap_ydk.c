@@ -36,6 +36,14 @@ extern void ydk_pmap_sync(pmap_t pmap, vm_map_offset_t start, vm_map_offset_t en
 static uint64_t ydk_oos_addr[YDK_MAX_CPUS];
 static uint32_t ydk_oos_n[YDK_MAX_CPUS];
 static uint32_t ydk_oos_logged;
+/*
+ * vm_fault が解けたと言うのに、ページの表が空のままだった回数 (CPU ごと、同じ番地で続いた分)。8 回で本当の行き詰まりとして止める。
+ * 同じ所と同じ番地のフォルトが続くだけなら止めない: 1 ページの写しを「置く、触る、外す」と繰り返すと、毎回同じ番地になる
+ * (Digital Color Meter の IOSurface。前はホストが 8 回で止めていた)
+ */
+static uint64_t ydk_stuck_addr[YDK_MAX_CPUS];
+static uint32_t ydk_stuck_n[YDK_MAX_CPUS];
+extern void ydk_kfault_stuck(uint64_t va, uint64_t rip, uint64_t err);
 
 /* ホストが書く (CPU ごと。フォルトしたスレッドが受け持つ CPU の番号で引く) */
 __attribute__((visibility("default"), used))
@@ -136,6 +144,17 @@ ydk_trap_c(struct ydk_resume *res)
 		ydk_trap_test_hook(ss);
 	} else {
 		kernel_trap(&state, NULL);
+		int cpu = cpu_number();
+		pt_entry_t *ptep = YDK_KADDR_IN_HOST_KERNEL(r.addr) ? pmap_pte(kernel_pmap, ss->cr2) : PT_ENTRY_NULL;
+		if (!YDK_KADDR_IN_HOST_KERNEL(r.addr) || ss->isf.rip != ydk_xnu_addr(r.rip) || (ptep != PT_ENTRY_NULL && (*ptep & INTEL_PTE_VALID))) {
+			ydk_stuck_addr[cpu] = 0;
+		} else if (ydk_stuck_addr[cpu] != r.addr) {
+			ydk_stuck_addr[cpu] = r.addr;
+			ydk_stuck_n[cpu] = 1;
+		} else if (++ydk_stuck_n[cpu] == 8) {
+			ydk_kfault_stuck(ss->cr2, ss->isf.rip, r.err);
+			panic("ydk: kernel page fault at %#llx (rip %#llx, err %#llx) is not resolved by vm_fault", r.addr, r.rip, r.err);
+		}
 	}
 
 	/* iret と同じく、割り込みの許可の印を戻す */

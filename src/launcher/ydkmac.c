@@ -41,7 +41,7 @@
 static struct drive g_drv[MAXDRV];
 static int g_ndrv;
 
-static wchar_t g_root[MAX_PATH], g_play[MAX_PATH], g_work[MAX_PATH], g_ini[MAX_PATH];
+static wchar_t g_root[MAX_PATH], g_play[MAX_PATH], g_arm[MAX_PATH], g_work[MAX_PATH], g_ini[MAX_PATH];
 static int g_cli;
 
 /* 今の回 (GUI と start が同じものを使う) */
@@ -202,12 +202,26 @@ static int find_root(void)
 		if (file_exists(t)) {
 			wcscpy(g_root, p);
 			swprintf(g_play, MAX_PATH, L"%ls\\build\\play-s3", g_root);
+			swprintf(g_arm, MAX_PATH, L"%ls\\build\\play-a64", g_root);
 			swprintf(g_work, MAX_PATH, L"%ls\\download\\work", g_root);
 			swprintf(g_ini, MAX_PATH, L"%ls\\download\\launcher.ini", g_root);
 			return 1;
 		}
 	}
 	return 0;
+}
+
+/* アプリを ARM で動かす一式 (g_arm) がそろっているか。作るのは tools/install-arm.ps1 */
+static int arm_ready(void)
+{
+	static const wchar_t *const need[] = {L"ydkd-xnu.exe", L"ydkproc.exe", L"xnu.dylib", L"xnu.dylib.poison", L"arm64\\dyld_shared_cache_arm64e"};
+	wchar_t p[MAX_PATH + 64];
+	for (size_t i = 0; i < sizeof need / sizeof need[0]; i++) {
+		swprintf(p, sizeof p / sizeof p[0], L"%ls\\%ls", g_arm, need[i]);
+		if (!file_exists(p))
+			return 0;
+	}
+	return 1;
 }
 
 /* --- プロセス --- */
@@ -235,23 +249,28 @@ static int guest_running(void)
 	return find_procs(L"ydkd-xnu.exe", NULL, 0) > 0;
 }
 
+/* path がフォルダ dir の直下のファイルか */
+static int directly_in(const wchar_t *path, const wchar_t *dir)
+{
+	size_t l = wcslen(dir);
+	return l && wcslen(path) > l && _wcsnicmp(path, dir, l) == 0 && path[l] == L'\\' && !wcschr(path + l + 1, L'\\');
+}
+
 /*
- * 名前の合うプロセスのうち、実行ファイルがこのリポジトリの play-s3 (g_play) にあるものだけを止める。12-08 まで名前だけで止めて
+ * 名前の合うプロセスのうち、実行ファイルがこのリポジトリの play-s3 (g_play) か play-a64 (g_arm) にあるものだけを止める。12-08 まで名前だけで止めて
  * いたので、ほかの yadokari (Linux の方。G:\ydk\ydkd.exe などが同じ名前の ydkproc.exe を使う) のプロセスまで止めていた
  */
 static void kill_by_name(const wchar_t *name)
 {
 	DWORD pids[256];
 	int n = find_procs(name, pids, 256);
-	size_t pl = wcslen(g_play);
 	for (int i = 0; i < n && i < 256; i++) {
 		HANDLE h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pids[i]);
 		if (!h)
 			continue;
 		wchar_t path[MAX_PATH * 2];
 		DWORD len = sizeof path / sizeof path[0];
-		if (pl && QueryFullProcessImageNameW(h, 0, path, &len) && len > pl && _wcsnicmp(path, g_play, pl) == 0 &&
-		    path[pl] == L'\\' && !wcschr(path + pl + 1, L'\\'))
+		if (QueryFullProcessImageNameW(h, 0, path, &len) && (directly_in(path, g_play) || directly_in(path, g_arm)))
 			TerminateProcess(h, 1);
 		CloseHandle(h);
 	}
@@ -330,6 +349,7 @@ static void cfg_load(struct cfg *c)
 	cfg_defaults(c);
 	ini_str(L"image", c->image, MAX_PATH);
 	c->gpu = ini_int(L"gpu", c->gpu);
+	c->arm = ini_int(L"arm64", c->arm);
 	c->clipboard = ini_int(L"clipboard", c->clipboard);
 	/* 速さの記録 (YDK_PERF=1): プロセスの名前ごとのフォルトとトラップの時間を数え、システム終了の時に記録 (play-1.log) に出す。
 	 * ふだん使いながら、重いと感じた所を後で記録と突き合わせる (利用者「実際に触ってとかになると思う」12-06) */
@@ -383,6 +403,7 @@ static void cfg_save(const struct cfg *c)
 	}
 	ini_put(L"image", c->image);
 	ini_put_int(L"gpu", c->gpu);
+	ini_put_int(L"arm64", c->arm);
 	ini_put_int(L"clipboard", c->clipboard);
 	ini_put_int(L"perf", c->perf);
 	ini_put_int(L"no_restart", c->no_restart);
@@ -418,7 +439,8 @@ static const wchar_t *W8(const char *s, wchar_t *buf, int cap)
 struct plan {
 	wchar_t image[MAX_PATH], nvram[MAX_PATH], gpu_dll[MAX_PATH], exe[MAX_PATH];
 	struct apfs_bootinfo bi;
-	int real_amfi, real_sbx, gpu, cpus, mem, drives;
+	int real_amfi, real_sbx, gpu, cpus, mem, drives, arm;
+	const wchar_t *play; /* 起こす一式のフォルダ (g_play か g_arm) */
 	wchar_t skip[32], write[32];
 	wchar_t cmd[CMD_CAP];
 };
@@ -619,11 +641,13 @@ static void ba_drop_same(wchar_t *ba, const wchar_t *extra)
 static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct plan *p, wchar_t *err, size_t errcap)
 {
 	memset(p, 0, sizeof *p);
-	swprintf(p->exe, MAX_PATH, L"%ls\\ydkd-xnu.exe", g_play);
+	p->arm = c->arm && arm_ready();
+	const wchar_t *play = p->play = p->arm ? g_arm : g_play;
+	swprintf(p->exe, MAX_PATH, L"%ls\\ydkd-xnu.exe", play);
 	wchar_t dylib[MAX_PATH];
-	swprintf(dylib, MAX_PATH, L"%ls\\xnu.dylib", g_play);
+	swprintf(dylib, MAX_PATH, L"%ls\\xnu.dylib", play);
 	if (!file_exists(p->exe) || !file_exists(dylib)) {
-		swprintf(err, errcap, L"%ls に ydkd-xnu.exe か xnu.dylib が無い", g_play);
+		swprintf(err, errcap, L"%ls に ydkd-xnu.exe か xnu.dylib が無い", play);
 		return -1;
 	}
 	/* イメージ (既定は download\macos-image.txt の 1 行目) と NVRAM (<イメージ>.nvram) */
@@ -691,6 +715,8 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 		swprintf(S.note, 320, L"正規の AMFI の kext をロードしない (NVRAM に AMFITrustedKeys が無く、GPU の bundle を正規の AMFI が通せない。署名を確かめない形で起こす。"
 				      L"tools/install-gpu-bundle.ps1 -NvramInPlace で入れる)");
 	}
+	if (c->arm && !p->arm && !S.note[0])
+		swprintf(S.note, 320, L"ARM の一式が %ls にそろっていない (tools/install-arm.ps1 で作る)。アプリは今までどおり x86 で動く", g_arm);
 	p->real_sbx = p->real_amfi && c->real_sbx;
 	wchar_t t2[MAX_PATH + 64];
 	swprintf(t, sizeof t / sizeof t[0], L"%ls\\Sandbox.kext", sbx);
@@ -711,8 +737,8 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 		drive_lists(c, p->skip, p->write, &p->drives);
 	/* 本物の AMFI のモードの AppleUSBTDM の代わりだけの置き場 (play.ps1 と同じく毎回作り直す) */
 	wchar_t aks[MAX_PATH], aksr[MAX_PATH];
-	swprintf(aks, MAX_PATH, L"%ls\\aks-kexts", g_play);
-	swprintf(aksr, MAX_PATH, L"%ls\\aks-kexts-realamfi", g_play);
+	swprintf(aks, MAX_PATH, L"%ls\\aks-kexts", play);
+	swprintf(aksr, MAX_PATH, L"%ls\\aks-kexts-realamfi", play);
 	swprintf(t, sizeof t / sizeof t[0], L"%ls\\YdkUSBTDM.kext", aks);
 	int use_aksr = p->real_amfi && dir_exists(t);
 	if (use_aksr && !dry) {
@@ -735,6 +761,12 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 	/* 速さの記録: 全部のプロセスの名前ごとにフォルトの種類 (共有キャッシュ / ファイル / 無名) も数える (replay_ydk.c の ydk_pfkind=*) */
 	if (c->perf && wcslen(ba) + 16 < 2048)
 		wcscat(ba, L" ydk_pfkind=*");
+	/*
+	 * 利用者の開くアプリだけを ARM で。置き場所は --a64 の共有 (まだ載っていない間に起きたものは x86 のまま)。ARM では窓が出ないものは x86 で動かす:
+	 * Music と TV は x86 の fairplayd の返事を待ち続ける
+	 */
+	if (p->arm)
+		wcscat(ba, L" ydk_a64=1 ydk_a64_ok=@apps,-Music,-TV ydk_a64_dsc=/Volumes/.ydk-arm64");
 	if (c->extra_ba[0] && wcslen(ba) + wcslen(c->extra_ba) + 2 < 2048) {
 		ba_drop_same(ba, c->extra_ba);
 		wcscat(ba, L" ");
@@ -776,7 +808,7 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 				       L"W\\kdk26-di", L"W\\kdk26-fsc"};
 	for (size_t i = 0; i < sizeof kx1 / sizeof kx1[0]; i++) {
 		wchar_t d[MAX_PATH];
-		swprintf(d, MAX_PATH, L"%ls\\%ls", kx1[i][0] == L'P' ? g_play : g_work, kx1[i] + 2);
+		swprintf(d, MAX_PATH, L"%ls\\%ls", kx1[i][0] == L'P' ? play : g_work, kx1[i] + 2);
 		if (dir_exists(d))
 			argf(cmd, cap, L"--kextdir=%ls", d);
 	}
@@ -795,6 +827,8 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 	}
 	if (p->real_amfi)
 		argf(cmd, cap, L"--kextdir=%ls", amfi);
+	if (p->arm)
+		argf(cmd, cap, L"--a64=%ls\\arm64", g_arm);
 	int share = c->share_on && c->share[0];
 	if (share) {
 		argf(cmd, cap, L"--share=%ls", c->share);
@@ -821,7 +855,7 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 	swprintf(t, sizeof t / sizeof t[0], L"%ls\\download\\smc-keys.txt", g_root);
 	if (file_exists(t)) {
 		argf(cmd, cap, L"--smc-keys=%ls", t);
-		argf(cmd, cap, L"--kextdir=%ls\\smc-kexts", g_play);
+		argf(cmd, cap, L"--kextdir=%ls\\smc-kexts", play);
 		argf(cmd, cap, L"--kextdir=%ls\\kdk26-smc", g_work);
 	}
 	argf(cmd, cap, L"--hostdir=/.ydk-efi=%ls\\efi", logdir);
@@ -835,8 +869,8 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 	}
 	{
 		wchar_t slirp[MAX_PATH], nk[MAX_PATH], kn[MAX_PATH];
-		swprintf(slirp, MAX_PATH, L"%ls\\libslirp-0.dll", g_play);
-		swprintf(nk, MAX_PATH, L"%ls\\net-kexts", g_play);
+		swprintf(slirp, MAX_PATH, L"%ls\\libslirp-0.dll", play);
+		swprintf(nk, MAX_PATH, L"%ls\\net-kexts", play);
 		swprintf(kn, MAX_PATH, L"%ls\\kdk26-net", g_work);
 		if (file_exists(slirp) && dir_exists(nk) && dir_exists(kn)) {
 			arg_append(cmd, cap, L"--net");
@@ -994,6 +1028,8 @@ static int session_launch(void)
 	msg(L"NVRAM: %ls%ls", p->nvram, file_exists(p->nvram) ? L"" : L" (まだ無い。空の NVRAM で起こす)");
 	msg(L"AMFI: %ls、Sandbox と Quarantine: %ls", p->real_amfi ? L"正規の kext" : L"ロードしない (署名を確かめない)",
 	    p->real_sbx ? L"正規の kext" : L"ロードしない (Sandbox と隔離の確かめをしない)");
+	if (p->arm)
+		msg(L"アプリ: ARM で動かす (%ls の版。ARM 版の無いものと macOS 本体は x86)", p->play);
 	S.launched = 1;
 	S.real_amfi = p->real_amfi;
 	S.real_sbx = p->real_sbx;
@@ -1017,7 +1053,7 @@ static int session_launch(void)
 	STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = in, .hStdOutput = out, .hStdError = er};
 	PROCESS_INFORMATION pi;
 	BOOL ok = out != INVALID_HANDLE_VALUE && er != INVALID_HANDLE_VALUE && env &&
-		  CreateProcessW(p->exe, p->cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env, g_play, &si, &pi);
+		  CreateProcessW(p->exe, p->cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env, p->play, &si, &pi);
 	DWORD e = GetLastError();
 	if (out != INVALID_HANDLE_VALUE)
 		CloseHandle(out);
@@ -1213,6 +1249,8 @@ static void cfg_to_dialog(HWND d, const struct cfg *c)
 	wchar_t n[32];
 	SetDlgItemTextW(d, IDC_IMAGE, c->image);
 	CheckDlgButton(d, IDC_GPU, c->gpu ? BST_CHECKED : BST_UNCHECKED);
+	CheckDlgButton(d, IDC_ARM64, c->arm ? BST_CHECKED : BST_UNCHECKED);
+	EnableWindow(GetDlgItem(d, IDC_ARM64), c->arm || arm_ready());
 	CheckDlgButton(d, IDC_CLIPBOARD, c->clipboard ? BST_CHECKED : BST_UNCHECKED);
 	CheckDlgButton(d, IDC_PERF, c->perf ? BST_CHECKED : BST_UNCHECKED);
 	CheckDlgButton(d, IDC_NORESTART, c->no_restart ? BST_CHECKED : BST_UNCHECKED);
@@ -1242,6 +1280,7 @@ static void cfg_from_dialog(HWND d, struct cfg *c)
 	cfg_defaults(c);
 	GetDlgItemTextW(d, IDC_IMAGE, c->image, MAX_PATH);
 	c->gpu = IsDlgButtonChecked(d, IDC_GPU) == BST_CHECKED;
+	c->arm = IsDlgButtonChecked(d, IDC_ARM64) == BST_CHECKED;
 	c->clipboard = IsDlgButtonChecked(d, IDC_CLIPBOARD) == BST_CHECKED;
 	c->perf = IsDlgButtonChecked(d, IDC_PERF) == BST_CHECKED;
 	c->no_restart = IsDlgButtonChecked(d, IDC_NORESTART) == BST_CHECKED;
@@ -1570,6 +1609,10 @@ static int parse_opts(int argc, wchar_t **argv, int i, struct cfg *c, wchar_t *e
 			c->gpu = 1;
 		else if (!wcscmp(a, L"--no-gpu"))
 			c->gpu = 0;
+		else if (!wcscmp(a, L"--arm64"))
+			c->arm = 1;
+		else if (!wcscmp(a, L"--no-arm64"))
+			c->arm = 0;
 		else if (!wcscmp(a, L"--clipboard"))
 			c->clipboard = 1;
 		else if (!wcscmp(a, L"--no-clipboard"))
@@ -1675,6 +1718,7 @@ static const wchar_t *const usage =
 	L"  --defaults            ini を読まず既定から (スクリプト用)\r\n"
 	L"  --image <img>  --nvram <file>  --cpus <n>  --mem <MB>  --fb <WxH>\r\n"
 	L"  --[no-]gpu  --[no-]real-amfi  --[no-]real-sandbox  --[no-]restart (--no-restart)  --[no-]clipboard\r\n"
+	L"  --[no-]arm64          開くアプリを ARM で動かす (build\\play-a64。tools/install-arm.ps1 で作る)\r\n"
 	L"  --share <dir> --share-name <名前> --share-write  --no-share\r\n"
 	L"  --drives  --drives-hide <文字>  --drives-write <文字>  --no-drives  --share-network\r\n"
 	L"  --boot-args \"...\"  --env 名前=値 (値が空なら消す)  --[no-]perf (速さの記録)  --trap debug|veh\r\n"
@@ -1741,7 +1785,7 @@ static int run_cli(int argc, wchar_t **argv)
 			msg(L"注意: %ls", S.note);
 		msg(L"環境変数 (足すもの):");
 		free(build_env(&c, logdir, 1));
-		msg(L"作業のフォルダ: %ls", g_play);
+		msg(L"作業のフォルダ: %ls", p->play);
 		/* 行は msg (2048 字で切る) を通さずに出す。12-08 まで切れていて、tools/start-macos.ps1 が読んで起こすと kext のフォルダが欠けた */
 		con_puts(p->cmd);
 		free(p);
@@ -1837,6 +1881,7 @@ int ydkc_init(const wchar_t *ini_override)
 const wchar_t *ydkc_root(void) { return g_root; }
 const wchar_t *ydkc_play(void) { return g_play; }
 const wchar_t *ydkc_ini(void) { return g_ini; }
+int ydkc_arm_ready(void) { return arm_ready(); }
 void ydkc_cfg_defaults(struct cfg *c) { cfg_defaults(c); }
 void ydkc_cfg_load(struct cfg *c) { cfg_load(c); }
 void ydkc_cfg_save(const struct cfg *c) { cfg_save(c); }

@@ -22,6 +22,7 @@ BEGIN
     LTEXT           "(空なら download\\macos-image.txt のイメージ)", -1, 56, 30, 212, 8
     AUTOCHECKBOX    "GPU を使用する", IDC_GPU, 14, 43, 90, 10
     AUTOCHECKBOX    "自動で再起動しない", IDC_NORESTART, 110, 43, 110, 10
+    AUTOCHECKBOX    "アプリを ARM で動かす", IDC_ARM64, 226, 43, 94, 10
     LTEXT           "正規の kext をロードする:", -1, 14, 57, 92, 8
     AUTOCHECKBOX    "AMFI", IDC_REALAMFI, 108, 56, 44, 10
     AUTOCHECKBOX    "Sandbox と Quarantine", IDC_REALSBX, 156, 56, 110, 10

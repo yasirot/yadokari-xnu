@@ -1,0 +1,119 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0050] exec, vfs, vm: run a named arm64e application on an installed macOS
+
+The stages up to 5 ran arm64e programs from a RAM disk. On an installed
+macOS (internal/design/arm64.md, stage 4) three more things are in the way.
+
+With YDK_XNU_USER defined, and only with the boot argument ydk_a64=1:
+
+- exec_fat_imgact() looks at ydk_a64_ok before the binary preferences of
+  posix_spawn, because launchd asks for x86_64.
+- With the boot argument ydk_a64_dsc=<directory>, namei() sends an arm64
+  process that looks for dyld_shared_cache_arm64e* to that directory. The
+  Intel version of macOS does not have the arm64e shared cache.
+- shared_region_map_and_slide_setup() accepts the files of that directory
+  without the checks of the owner, SIP and the directory. The code signature
+  is still checked page by page (patch 0049).
+
+Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-17.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -795,6 +795,20 @@
+ 		goto bad;
+ 	}
+ 
++#if defined(YDK_XNU_USER)
++	{
++		/*
++		 * yadokari-xnu (patch 0050): launchd starts applications with a binary preference (x86_64 here), which would
++		 * win over patch 0048. The programs in ydk_a64_ok are named one by one, so the name wins.
++		 */
++		extern bool ydk_a64_exec_ok(struct vnode *vp);
++		if (ydk_a64_exec_ok(imgp->ip_vp) &&
++		    fatfile_getbestarch_for_cputype(CPU_TYPE_ARM64, CPU_SUBTYPE_ANY, (vm_offset_t)fat_header, PAGE_SIZE,
++		    imgp, &fat_arch) == LOAD_SUCCESS) {
++			goto use_arch;
++		}
++	}
++#endif
+ 	/* If posix_spawn binprefs exist, respect those prefs. */
+ 	psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
+ 	if (psa != NULL && psa->psa_binprefs[0] != 0) {
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -445,6 +445,31 @@
+ 	/* At this point we should have stripped off the prefix from the path that has to be looked up */
+ 	assert((resolve_flags & RESOLVE_CHECKED) && (resolve_prefix_len == 0));
+ 
++#if defined(YDK_XNU_USER)
++	if (UIO_SEG_IS_USER_SPACE(ndp->ni_segflg)) {
++		/*
++		 * yadokari-xnu (patch 0050): an arm64 process looks for the arm64e shared cache where an Apple silicon Mac
++		 * has it. The installed system is the Intel one and has none there. ydk_a64_dsc=<directory> says where it is.
++		 */
++		extern bool ydk_a64_dsc_path(const char *path, char *out, size_t cap);
++		char *ydk_path = NULL;
++		if (ydk_a64_dsc_path(cnp->cn_pnbuf, NULL, 0)) {
++			ydk_path = namei_alloc(MAXPATHLEN);
++			if (ydk_a64_dsc_path(cnp->cn_pnbuf, ydk_path, MAXPATHLEN)) {
++				if (cnp->cn_flags & HASBUF) {
++					namei_free(cnp->cn_pnbuf, cnp->cn_pnlen);
++				}
++				cnp->cn_pnbuf = ydk_path;
++				cnp->cn_pnlen = MAXPATHLEN;
++				cnp->cn_flags |= HASBUF;
++				ndp->ni_pathlen = (u_int)strlen(ydk_path) + 1;
++			} else {
++				namei_free(ydk_path, MAXPATHLEN);
++			}
++		}
++	}
++#endif
++
+ 	/*
+ 	 * Since the name cache may contain positive entries of
+ 	 * the incorrect case, force lookup() to bypass the cache
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1642,6 +1642,16 @@
+ root_check:
+ #endif /* XNU_TARGET_OS_OSX && defined(__arm64__) */
+ 
++#if defined(YDK_XNU_USER)
++		/*
++		 * yadokari-xnu (patch 0050): the arm64e shared cache in the directory that ydk_a64_dsc names. It is not part of
++		 * the installed system, so its owner, its flags and its directory say nothing.
++		 */
++		extern bool ydk_a64_dsc_vnode(struct vnode *vp);
++		if (ydk_a64_dsc_vnode(srfmp->vp)) {
++			goto scdir_ok;
++		}
++#endif
+ 		/* The shared cache file must be owned by root */
+ 		VATTR_INIT(&va);
+ 		VATTR_WANTED(&va, va_uid);

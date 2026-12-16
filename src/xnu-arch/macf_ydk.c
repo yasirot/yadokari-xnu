@@ -268,6 +268,10 @@ ydk_file_check_mmap(kauth_cred_t cred, struct fileglob *fg, struct label *label,
 	if (vp == NULL || !ydk_hostfs_vnode(vp)) {
 		return 0;
 	}
+	extern bool ydk_a64_dsc_vnode(struct vnode *vp);
+	if (ydk_a64_dsc_vnode(vp)) {
+		return 0; /* arm64e の共有キャッシュ (書き換えないので、ホストのファイルは変わらない) */
+	}
 	if (prot & PROT_EXEC) {
 		static volatile SInt32 nlog;
 		if (OSIncrementAtomic(&nlog) < 16) {
@@ -692,6 +696,11 @@ ydk_sbx_proc_exit(struct proc *p)
 		int st = proc_exitstatus(p);
 		if ((st & 0x7f) != 0) {
 			kprintf("ydk_exit: pid %d %s signal %d\n", pid, nm, st & 0x7f);
+			int sg = st & 0x7f;
+			if (sg >= 4 && sg <= 11 && sg != 9) {
+				extern void ydk_a64_crash_log(int pid);
+				ydk_a64_crash_log(pid);
+			}
 		} else {
 			kprintf("ydk_exit: pid %d %s exit %d\n", pid, nm, (st >> 8) & 0xff);
 		}
@@ -871,7 +880,7 @@ static mac_policy_handle_t ydk_sbx_handle;
  * fskitd は起動のすぐ後で終わって (exit 254 / 1) 起動と終了を繰り返した。意味の分かった番号だけに答え、ほかは
  * 番号と引数の頭を出して ENOTSUP を返す (中身を書かずに成功を返すと、呼んだ側が書かれていない出力を使う)
  *   AMFI 90: dyld の方針 (amfi_check_dyld_policy_self)。引数は {uint64_t 入力の印, uint64_t *出力の印}。下の
- *            ydk_amfi_dyld_policy の印を書く (@ のパスの展開だけ。環境変数などは許さない)
+ *            ydk_amfi_dyld_policy の印を書く (@ のパスの展開と、実行ファイル自身の dyld の変数だけ)
  *   Quarantine 87: プロセスの隔離の情報を取る。隔離されていないプロセスと同じく ENOATTR (93) を返す
  *   Quarantine 80 / 82 / 88: ファイルとマウントの隔離の情報を取る。ENOATTR (隔離されていない。ydk_qtn_syscall)
  */
@@ -897,11 +906,14 @@ ydk_macsc_log(const char *pol, int call, user_addr_t arg)
  * ライブラリが読めない (InstallAssistant が IA.bundle を dlopen できず、「このコンピュータにインストールできません」の
  * 警告になった。internal/design/install.md)。本物の Mac の AMFI は、制限されたプロセス (setuid / setgid、
  * __RESTRICT の区画) でなければ @ のパスを許す (Apple の app も @rpath の framework を使う)。
- * ここで許すのは @ のパスだけ。環境変数 (DYLD_*) の差し替えや表示、別の共有キャッシュ、fallback のパス、interpose は
+ * bit 7 は実行ファイル自身の LC_DYLD_ENVIRONMENT。後から入れた版の Safari は、これで自分の framework (StagedFrameworks) を選ぶ。許さないと
+ * 共有キャッシュの古い SafariCore を読み、SafariBookmarksSyncAgent などが「Symbol missing」で落ち続けた (2026-12-17)。
+ * ydk_a64=1 の時だけ (ほかの起動の動きは変えない)。許すのは @ のパスとこれだけ。外から渡す環境変数 (DYLD_*) の差し替えや表示、別の共有キャッシュ、fallback のパス、interpose は
  * 今までどおり許さない (SIP の効いたプラットフォームのバイナリと同じ。全部のプロセスの動きを一度に変えないため)
  */
 #define YDK_AMFI_DYLD_INPUT_RESTRICT_SEG        (1ULL << 1)
 #define YDK_AMFI_DYLD_OUTPUT_ALLOW_AT_PATH      (1ULL << 0)
+#define YDK_AMFI_DYLD_OUTPUT_ALLOW_EMBEDDED_VARS (1ULL << 7)
 
 static uint64_t
 ydk_amfi_dyld_policy(struct proc *p, uint64_t in)
@@ -909,7 +921,8 @@ ydk_amfi_dyld_policy(struct proc *p, uint64_t in)
 	if (proc_issetugid(p) || (in & YDK_AMFI_DYLD_INPUT_RESTRICT_SEG)) {
 		return 0;
 	}
-	return YDK_AMFI_DYLD_OUTPUT_ALLOW_AT_PATH;
+	extern bool ydk_a64_on(void);
+	return YDK_AMFI_DYLD_OUTPUT_ALLOW_AT_PATH | (ydk_a64_on() ? YDK_AMFI_DYLD_OUTPUT_ALLOW_EMBEDDED_VARS : 0);
 }
 
 /*

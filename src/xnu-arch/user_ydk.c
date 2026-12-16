@@ -938,6 +938,55 @@ ydk_a64_on(void)
 	}
 	return on > 0;
 }
+/*
+ * ydk_a64_ok の 1 項目と名前が合うか。起動の引数は空白で切れるので、空白は ? と書く (? はどの 1 バイトとも合う)
+ */
+static bool
+a64_name_is(const char *p, const char *e, const char *name)
+{
+	while (p < e && *name != 0 && (*p == '?' || *p == *name)) {
+		p++;
+		name++;
+	}
+	return p == e && *name == 0;
+}
+static const char *a64_dsc_dir(void);
+/*
+ * @apps: 利用者の開くアプリの包みの中のもの全部 (本体、extension、XPC)。/Applications、/System/Applications、Safari の Cryptex と、
+ * Safari の持つ WebKit の子。Finder や Dock (CoreServices) とデーモンは入れない。arm64e の共有キャッシュがまだ見えない時 (ログインの途中。
+ * 共有フォルダが載る前) は x86_64 のまま起こす
+ */
+static bool
+a64_is_app(struct vnode *vp)
+{
+	extern int vn_getpath(struct vnode *vp, char *pathbuf, int *len);
+	extern int vnode_lookup(const char *path, int flags, struct vnode **vpp, void *ctx);
+	extern int vnode_put(struct vnode *vp);
+	extern void *vfs_context_kernel(void);
+	extern char *strnstr(const char *s, const char *find, size_t slen);
+	const char *dir = a64_dsc_dir();
+	char path[1024];
+	int len = sizeof(path);
+	if (vn_getpath(vp, path, &len) != 0) {
+		return false;
+	}
+	bool cryptex = strnstr(path, "/Cryptexes/App/", sizeof(path)) != NULL;
+	bool place = cryptex || strncmp(path, "/Applications/", 14) == 0 || strncmp(path, "/System/Applications/", 21) == 0 ||
+	    strncmp(path, "/System/Volumes/Data/Applications/", 34) == 0;
+	if (!place || (strnstr(path, ".app/", sizeof(path)) == NULL && !(cryptex && strnstr(path, "/WebKit.framework/", sizeof(path)) != NULL))) {
+		return false;
+	}
+	if (dir != NULL) {
+		struct vnode *c = NULL;
+		if ((size_t)snprintf(path, sizeof(path), "%s/dyld_shared_cache_arm64e", dir) >= sizeof(path) ||
+		    vnode_lookup(path, 0, &c, vfs_context_kernel()) != 0) {
+			return false;
+		}
+		vnode_put(c);
+	}
+	return true;
+}
+/* ydk_a64_ok=項目,項目: 名前 (そのファイル名を許す)、@apps (上)、-名前 (ほかで許していても除く) */
 bool ydk_a64_exec_ok(struct vnode *vp);
 bool
 ydk_a64_exec_ok(struct vnode *vp)
@@ -951,18 +1000,23 @@ ydk_a64_exec_ok(struct vnode *vp)
 	if (name == NULL) {
 		return false;
 	}
-	size_t n = strlen(name);
-	bool ok = false;
-	for (const char *p = list; n != 0 && *p != 0 && !ok;) {
+	bool ok = false, apps = false, no = false;
+	for (const char *p = list; *name != 0 && *p != 0;) {
 		const char *e = p;
 		while (*e != 0 && *e != ',') {
 			e++;
 		}
-		ok = (size_t)(e - p) == n && strncmp(p, name, n) == 0;
+		if (*p == '-') {
+			no = no || a64_name_is(p + 1, e, name);
+		} else if (a64_name_is(p, e, "@apps")) {
+			apps = true;
+		} else {
+			ok = ok || a64_name_is(p, e, name);
+		}
 		p = *e != 0 ? e + 1 : e;
 	}
 	vnode_putname(name);
-	return ok;
+	return !no && (ok || (apps && a64_is_app(vp)));
 }
 /* 今のプロセスが arm64 か */
 bool ydk_a64_self(void);
@@ -977,6 +1031,91 @@ ydk_a64_self(void)
 	}
 	proc_archinfo_kdp(p, &t, &st);
 	return t == CPU_TYPE_ARM64;
+}
+
+/*
+ * arm64e の共有キャッシュの置き場所 (起動の引数 ydk_a64_dsc=<フォルダ>)。入れた macOS は Intel 用で、arm64e のキャッシュを持たない。arm64 の
+ * プロセスが dyld_shared_cache_arm64e* を探す時、フォルダだけをここに替える (パッチ 0050 が namei から呼ぶ。out が NULL なら当たるかだけ答える)。
+ * Metal の bundle も同じ: 入れてあるのは x86_64 用なので、arm64 のプロセスには、このフォルダの中の同じ名前の bundle (arm64e と arm64) を見せる
+ */
+static const char *
+a64_dsc_dir(void)
+{
+	static int got = -1;
+	static char dir[256];
+	if (got < 0) {
+		got = PE_parse_boot_arg_str("ydk_a64_dsc", dir, sizeof(dir)) && dir[0] == '/';
+	}
+	return got > 0 ? dir : NULL;
+}
+#define A64_DSC_NAME "dyld_shared_cache_arm64e"
+#define A64_GPU_DIR "/Library/GPUBundles"
+#define A64_GPU_NAME "/reims-graphics.bundle"
+bool ydk_a64_dsc_path(const char *path, char *out, size_t cap);
+bool
+ydk_a64_dsc_path(const char *path, char *out, size_t cap)
+{
+	const char *dir;
+	if (!ydk_a64_on() || (dir = a64_dsc_dir()) == NULL) {
+		return false;
+	}
+	const size_t gd = sizeof(A64_GPU_DIR) - 1, gn = sizeof(A64_GPU_NAME) - 1;
+	if (strncmp(path, A64_GPU_DIR A64_GPU_NAME, gd + gn) == 0 && (path[gd + gn] == 0 || path[gd + gn] == '/')) {
+		return ydk_a64_self() && (out == NULL || (size_t)snprintf(out, cap, "%s%s", dir, path + gd) < cap);
+	}
+	const char *name = path;
+	for (const char *p = path; *p != 0; p++) {
+		if (*p == '/') {
+			name = p + 1;
+		}
+	}
+	if (strncmp(name, A64_DSC_NAME, sizeof(A64_DSC_NAME) - 1) != 0 || !ydk_a64_self()) {
+		return false;
+	}
+	return out == NULL || (size_t)snprintf(out, cap, "%s/%s", dir, name) < cap;
+}
+/*
+ * 上で読み替えた Metal の bundle の中のものに、元の名前を付け直す (パッチ 0053 が、カーネルがファイルの場所を答える所から呼ぶ)。Sandbox の決まりは
+ * /Library/GPUBundles を知っていて、共有フォルダは知らない。len は終わりの 0 も数える
+ */
+bool ydk_a64_gpu_name(struct vnode *vp, char *path, int *len, int cap);
+bool
+ydk_a64_gpu_name(struct vnode *vp, char *path, int *len, int cap)
+{
+	extern int ydk_hostfs_vnode(struct vnode *vp);
+	const char *dir;
+	if (vp == NULL || !ydk_a64_on() || (dir = a64_dsc_dir()) == NULL || !ydk_hostfs_vnode(vp)) {
+		return false;
+	}
+	const size_t n = strlen(dir), gd = sizeof(A64_GPU_DIR) - 1, gn = sizeof(A64_GPU_NAME) - 1, l = strnlen(path, (size_t)cap);
+	if (l >= (size_t)cap || l < n + gn || strncmp(path, dir, n) != 0 || strncmp(path + n, A64_GPU_NAME, gn) != 0 ||
+	    (path[n + gn] != 0 && path[n + gn] != '/') || l - n + gd + 1 > (size_t)cap || !ydk_a64_self()) {
+		return false;
+	}
+	memmove(path + gd, path + n, l - n + 1);
+	memcpy(path, A64_GPU_DIR, gd);
+	*len = (int)(l - n + gd + 1);
+	return true;
+}
+/* ydk_a64_dsc のフォルダの中の arm64e の共有キャッシュか、Metal の bundle の実行ファイルか (arm64 のプロセスが使う時だけ) */
+bool ydk_a64_dsc_vnode(struct vnode *vp);
+bool
+ydk_a64_dsc_vnode(struct vnode *vp)
+{
+	extern int vn_getpath(struct vnode *vp, char *pathbuf, int *len);
+	extern int ydk_hostfs_vnode(struct vnode *vp);
+	static const char gpu[] = A64_GPU_DIR A64_GPU_NAME "/Contents/MacOS/";
+	const char *dir;
+	char path[512];
+	int len = sizeof(path);
+	if (vp == NULL || !ydk_a64_on() || (dir = a64_dsc_dir()) == NULL || !ydk_a64_self() || vn_getpath(vp, path, &len) != 0) {
+		return false;
+	}
+	if (strncmp(path, gpu, sizeof(gpu) - 1) == 0) {
+		return ydk_hostfs_vnode(vp) != 0; /* ydk_a64_gpu_name が名前を直したもの。入れてある x86_64 用のものは hostFS に無い */
+	}
+	size_t n = strlen(dir);
+	return strncmp(path, dir, n) == 0 && path[n] == '/' && strncmp(path + n + 1, A64_DSC_NAME, sizeof(A64_DSC_NAME) - 1) == 0;
 }
 
 static int32_t
@@ -996,6 +1135,8 @@ upid_get(pmap_t pmap)
 	bool a64 = ydk_a64_self();
 	if (a64) {
 		use_veh = 0; /* 下の is_veh は「ゲストの rsp の下に例外の記録が積まれる」の意味。インタプリタはホストのスタックで走る */
+		extern int proc_selfpid(void);
+		printf("ydk_a64: pid %d を arm64 で起こす\n", proc_selfpid());
 	}
 	int32_t mine = a64 ? ydk_host->uproc_create_ex(YDK_UCREATE_A64) : (use_veh && ydk_host->version >= 40 && ydk_host->uproc_create_ex != NULL) ?
 	    ydk_host->uproc_create_ex(YDK_UCREATE_VEH) : ydk_host->uproc_create();
@@ -1154,6 +1295,7 @@ struct ydk_uthread {
 	int32_t upid, utid;
 	volatile int pending;
 	struct ydk_uevent ev;
+	uint64_t a64m[7]; /* 起動の引数 ydk_a64_memlog=1: arm64 のメモリの呼び出しの番号 (0 なら見ない) と引数 */
 	uint64_t strace_no; /* 起動の引数 ydk_strace: 戻り値を出す syscall の番号 (0 なら出さない) */
 	uint64_t strace_stat; /* stat64 系の結果の置き場 (戻るときに st_size と st_mode を出す) */
 	uint64_t strace_path; /* ydk_strace_err: パスの番地 (誤りで戻った時だけ出す) */
@@ -3734,7 +3876,7 @@ ut_get(thread_t th, boolean_t create)
 			free->utid = 0;
 			free->pending = 0;
 			free->ev.kind = 0;
-			free->strace_no = free->strace_stat = 0;
+			free->strace_no = free->strace_stat = free->a64m[0] = 0;
 			free->sd_path = free->sd_buf = 0;
 			free->sd_have = 0;
 			free->rs_from = free->rs_to = 0;
@@ -3939,6 +4081,514 @@ lazy_print(void)
 			snprintf(sym, sizeof(sym), "%#llx", (unsigned long long)lazy_caller[i].pc);
 		}
 		kprintf("ydk_lazy:   %llu 回 %s\n", (unsigned long long)lazy_caller[i].n, sym);
+	}
+}
+
+/*
+ * arm64e の共有キャッシュが macOS より古い (26.6.2 と 26.7.3) ので、arm64 のプロセスの組み立てた Sandbox の決まりは操作の数が 198 で、200 個の
+ * Sandbox.kext が EINVAL で断る (Safari の WebKit の子と Chrome の子が自分で止まった)。新しい形に直した写しを作って渡す (元の決まりは変えない)。
+ *
+ * 決まりの形 (u16 の並び): 頭 8 個 {印, 節の数 n, 操作の数, 前の表 5 つの長さ}、前の表、操作ごとの節の番号、8 の倍数まで詰めて、節 (8 バイト) が n 個、
+ * 入れ子の決まりを指す印の一覧 (4 バイトずつ)、文字列。番号は全部、節の始まりからの差なので、表が伸びてもそのまま。
+ * - 操作: 古い方の 60 番は新しい方に無く、新しい方の 150〜152 番は古い方に無い。無いものは、その決まりの既定 (0 番) に従わせる
+ * - 入れ子の決まりを指す印 {0x15, 番号, u16}: 番号は操作の数に続けて振ってある (+1〜+4) ので、2 つずらす。節の中 (終わりの節の 4 バイト目から) と一覧にある
+ * 両方の libsandbox に macOS の決まり 401 個を組み立てさせて比べ、直したものは 375 個で 1 バイトも違わず、26 個は新しい版だけの条件が入る分だけ違った
+ * (tests/a64/sbx)。知らない形はそのまま渡すので、間違えば断られるだけで、別の意味にはならない
+ */
+#define A64_SBX_OLD     198
+#define A64_SBX_NEW     200
+#define A64_SBX_MAX     (1u << 20)
+static bool
+a64_sbx_mark(const uint8_t *m)
+{
+	return m[0] == 0x15 && m[1] > A64_SBX_OLD && m[1] <= A64_SBX_OLD + 4;
+}
+static uint32_t
+a64_sbx_convert(const uint8_t *a, uint32_t len, uint8_t *c)
+{
+	const uint16_t *h = (const uint16_t *)a;
+	uint32_t pre = 0, n = h[1];
+	for (int i = 3; i < 8; i++) {
+		pre += h[i];
+	}
+	uint32_t t = 16 + 2 * pre, b0 = (t + 2 * A64_SBX_OLD + 7) & ~7u, b1 = (t + 2 * A64_SBX_NEW + 7) & ~7u;
+	if (h[2] != A64_SBX_OLD || b0 > len || n > (len - b0) / 8) {
+		return 0;
+	}
+	const uint16_t *o = (const uint16_t *)(a + t);
+	uint16_t *q = (uint16_t *)(c + t);
+	bzero(c, b1);
+	memcpy(c, a, t);
+	((uint16_t *)c)[2] = A64_SBX_NEW;
+	for (int i = 0; i < A64_SBX_NEW; i++) {
+		q[i] = o[i < 60 ? i : i < 150 ? i + 1 : i < 153 ? 0 : i - 2];
+	}
+	memcpy(c + b1, a + b0, len - b0);
+	uint32_t end = b1 + (len - b0), p = b1;
+	for (uint32_t i = 0; i < n; i++, p += 8) {
+		if (c[p] == 1 && (c[p + 3] & 0x80) && a64_sbx_mark(c + p + 4)) {
+			c[p + 5] += A64_SBX_NEW - A64_SBX_OLD;
+		}
+	}
+	for (; p + 4 <= end; p += 4) {
+		if (a64_sbx_mark(c + p)) {
+			c[p + 1] += A64_SBX_NEW - A64_SBX_OLD;
+		} else if (c[p] | c[p + 1] | c[p + 2] | c[p + 3]) {
+			break;
+		}
+	}
+	return end;
+}
+/* x86_64 のプロセスのよく通る道 (ydk_syscall、ydk_user_continue) に埋め込ませない */
+#define A64_COLD __attribute__((noinline, cold))
+static A64_COLD void
+a64_sbx_profile(const x86_saved_state64_t *ss)
+{
+	char pol[8];
+	uint64_t arg[2];
+	uint16_t h[8];
+	if ((int)ss->rsi != 0 || copyin((user_addr_t)ss->rdi, pol, sizeof(pol)) != 0 || memcmp(pol, "Sandbox", 8) != 0 ||
+	    copyin((user_addr_t)ss->rdx, arg, sizeof(arg)) != 0 || arg[1] < sizeof(h) || arg[1] > A64_SBX_MAX ||
+	    copyin((user_addr_t)arg[0], h, sizeof(h)) != 0 || h[2] != A64_SBX_OLD) {
+		return;
+	}
+	uint32_t len = (uint32_t)arg[1], out = 0, cap = len + 16;
+	uint8_t *a = kalloc_data(len, Z_WAITOK), *c = kalloc_data(cap, Z_WAITOK);
+	vm_map_offset_t va = 0;
+	int err = 12; /* ENOMEM */
+	if (a != NULL && c != NULL && (err = copyin((user_addr_t)arg[0], a, len)) == 0) {
+		err = 22; /* EINVAL */
+		if ((out = a64_sbx_convert(a, len, c)) != 0 &&
+		    vm_map_enter(current_map(), &va, round_page_64(out), 0, VM_MAP_KERNEL_FLAGS_ANYWHERE(), VM_OBJECT_NULL, 0,
+		    FALSE, VM_PROT_DEFAULT, VM_PROT_DEFAULT, VM_INHERIT_DEFAULT) == KERN_SUCCESS) {
+			arg[0] = va;
+			arg[1] = out;
+			if ((err = copyout(c, (user_addr_t)va, out)) == 0) {
+				err = copyout(arg, (user_addr_t)ss->rdx, sizeof(arg));
+			}
+		}
+	}
+	kfree_data(a, len);
+	kfree_data(c, cap);
+	static int logged;
+	if (err != 0 || logged < 4) {
+		logged++;
+		char name[32] = "";
+		proc_selfname(name, sizeof(name));
+		kprintf("ydk_a64: %s の Sandbox の決まり (操作 %d 個、%u バイト) を %d 個の形 (%u バイト) に直した (%d)\n", name, A64_SBX_OLD, len,
+		    A64_SBX_NEW, out, err);
+	}
+}
+
+/*
+ * CPU の名乗り: arm64 のプロセスの sysctl に、M1 の仮想マシンと同じ形で答える (commpage の A64_CAPS と同じ範囲。src/a64 に無い命令は 0)。
+ * x86_64 のプロセスの答えは変えない。表に無い名前は XNU に任せる。起動の引数 ydk_a64_cpu=0 で切る。
+ * hw.model、ページの大きさ、CPU の数は、この macOS のもののまま
+ */
+static const struct a64_sysctl_ent {
+	const char *name;
+	int32_t val;
+	const char *str;
+} a64_sysctls[] = {
+	{ "hw.machine", 0, "arm64" }, { "machdep.cpu.brand_string", 0, "Apple M1 (Virtual)" },
+	{ "hw.cputype", CPU_TYPE_ARM64, NULL }, { "hw.cpusubtype", 2 /* arm64e */, NULL }, { "hw.cpufamily", 0x1b588bb3, NULL },
+	{ "hw.cpusubfamily", 2, NULL }, { "sysctl.proc_translated", 0, NULL },
+	{ "hw.optional.arm64", 1, NULL }, { "hw.optional.AdvSIMD", 1, NULL }, { "hw.optional.AdvSIMD_HPFPCvt", 1, NULL }, { "hw.optional.neon", 1, NULL },
+	{ "hw.optional.neon_hpfp", 1, NULL }, { "hw.optional.neon_fp16", 1, NULL }, { "hw.optional.floatingpoint", 1, NULL },
+	{ "hw.optional.ucnormal_mem", 1, NULL }, { "hw.optional.armv8_1_atomics", 1, NULL }, { "hw.optional.armv8_2_fhm", 1, NULL },
+	{ "hw.optional.armv8_2_sha512", 1, NULL }, { "hw.optional.armv8_2_sha3", 1, NULL }, { "hw.optional.armv8_3_compnum", 1, NULL },
+	{ "hw.optional.armv8_crc32", 1, NULL }, { "hw.optional.arm.AdvSIMD", 1, NULL }, { "hw.optional.arm.AdvSIMD_HPFPCvt", 1, NULL },
+	{ "hw.optional.arm.FEAT_FlagM", 1, NULL }, { "hw.optional.arm.FEAT_FlagM2", 1, NULL }, { "hw.optional.arm.FEAT_FHM", 1, NULL },
+	{ "hw.optional.arm.FEAT_DotProd", 1, NULL }, { "hw.optional.arm.FEAT_SHA3", 1, NULL }, { "hw.optional.arm.FEAT_RDM", 1, NULL },
+	{ "hw.optional.arm.FEAT_LSE", 1, NULL }, { "hw.optional.arm.FEAT_SHA256", 1, NULL }, { "hw.optional.arm.FEAT_SHA512", 1, NULL },
+	{ "hw.optional.arm.FEAT_SHA1", 1, NULL }, { "hw.optional.arm.FEAT_AES", 1, NULL }, { "hw.optional.arm.FEAT_PMULL", 1, NULL },
+	{ "hw.optional.arm.FEAT_SB", 1, NULL }, { "hw.optional.arm.FEAT_FRINTTS", 1, NULL }, { "hw.optional.arm.FEAT_LRCPC", 1, NULL },
+	{ "hw.optional.arm.FEAT_LRCPC2", 1, NULL }, { "hw.optional.arm.FEAT_FCMA", 1, NULL }, { "hw.optional.arm.FEAT_JSCVT", 1, NULL },
+	{ "hw.optional.arm.FEAT_PAuth", 1, NULL }, { "hw.optional.arm.FEAT_DPB", 1, NULL }, { "hw.optional.arm.FEAT_DPB2", 1, NULL },
+	{ "hw.optional.arm.FEAT_FP16", 1, NULL }, { "hw.optional.arm.FEAT_LSE2", 1, NULL }, { "hw.optional.arm.FEAT_DIT", 1, NULL },
+	{ "hw.optional.arm.FEAT_CRC32", 1, NULL },
+	{ "hw.optional.arm.FEAT_PAuth2", 0, NULL }, { "hw.optional.arm.FEAT_FPAC", 0, NULL }, { "hw.optional.arm.FEAT_FPACCOMBINE", 0, NULL },
+	{ "hw.optional.arm.FEAT_BF16", 0, NULL }, { "hw.optional.arm.FEAT_EBF16", 0, NULL }, { "hw.optional.arm.FEAT_I8MM", 0, NULL },
+	{ "hw.optional.arm.FEAT_BTI", 0, NULL }, { "hw.optional.arm.FEAT_SSBS", 0, NULL }, { "hw.optional.arm.FEAT_SPECRES", 0, NULL },
+	{ "hw.optional.arm.FEAT_SPECRES2", 0, NULL }, { "hw.optional.arm.FEAT_ECV", 0, NULL }, { "hw.optional.arm.FEAT_WFxT", 0, NULL },
+	{ "hw.optional.arm.FEAT_AFP", 0, NULL }, { "hw.optional.arm.FEAT_RPRES", 0, NULL }, { "hw.optional.arm.FEAT_SME", 0, NULL },
+	{ "hw.optional.arm.FEAT_SME2", 0, NULL }, { "hw.optional.arm.FEAT_SME2p1", 0, NULL }, { "hw.optional.arm.FEAT_HBC", 0, NULL },
+	{ "hw.optional.arm.FEAT_CSSC", 0, NULL }, { "hw.optional.arm.FEAT_MTE", 0, NULL }, { "hw.optional.arm.FEAT_MTE2", 0, NULL },
+	{ "hw.optional.arm.FEAT_MTE3", 0, NULL },
+};
+/*
+ * libSystem の sysctlbyname は、名前を番号にする 0.3 (名前は新しい値の所) と、その番号の sysctl の 2 回に分かれる。表にある名前には自前の番号
+ * {A64_MIB, 何番目} を渡し、それで聞かれたら答える。0.4 (型) と 0.1 (名前) は sysctl のコマンドが聞く。274 は名前のまま来る形
+ */
+#define A64_MIB 0x79646b61
+static const struct a64_sysctl_ent *
+a64_sysctl_find(user_addr_t uname, uint64_t len)
+{
+	char name[64];
+	if (len == 0 || len >= sizeof(name) || copyin(uname, name, (size_t)len) != 0) {
+		return NULL;
+	}
+	name[len] = 0;
+	for (size_t i = 0; i < sizeof(a64_sysctls) / sizeof(a64_sysctls[0]); i++) {
+		if (strcmp(a64_sysctls[i].name, name) == 0) {
+			return &a64_sysctls[i];
+		}
+	}
+	return NULL;
+}
+/* 答えたら true (戻り値と印も入れる) */
+static A64_COLD bool
+a64_sysctl(x86_saved_state64_t *ss)
+{
+	static int on = -1;
+	const struct a64_sysctl_ent *e = NULL;
+	const void *src = NULL;
+	struct {
+		uint32_t kind;
+		char fmt[4];
+	} ty;
+	int mib[4] = { 0, 0, 0, 0 }, num[2];
+	uint64_t need = 0, have = 0;
+	if (on < 0) {
+		int v = 1;
+		(void)PE_parse_boot_argn("ydk_a64_cpu", &v, sizeof(v));
+		on = v != 0;
+	}
+	if (!on) {
+		return false;
+	}
+	if ((ss->rax & 0xffffff) == 274) {
+		e = ss->r8 == 0 ? a64_sysctl_find((user_addr_t)ss->rdi, ss->rsi) : NULL;
+	} else {
+		if (ss->rsi < 2 || ss->rsi > 4 || copyin((user_addr_t)ss->rdi, mib, (size_t)ss->rsi * sizeof(int)) != 0) {
+			return false;
+		}
+		const int n = (int)(sizeof(a64_sysctls) / sizeof(a64_sysctls[0]));
+		if (ss->rsi == 2 && mib[0] == 0 && mib[1] == 3) {
+			if ((e = a64_sysctl_find((user_addr_t)ss->r8, ss->r9)) != NULL) {
+				num[0] = A64_MIB;
+				num[1] = (int)(e - a64_sysctls);
+				src = num;
+				need = sizeof(num);
+			}
+		} else if (ss->rsi == 4 && mib[0] == 0 && (mib[1] == 1 || mib[1] == 4) && mib[2] == A64_MIB && mib[3] >= 0 && mib[3] < n) {
+			e = &a64_sysctls[mib[3]];
+			ty.kind = 0x80000000u /* CTLFLAG_RD */ | (e->str ? 3 : 2) /* CTLTYPE_STRING、CTLTYPE_INT */;
+			memcpy(ty.fmt, e->str ? "A\0\0" : "I\0\0", 4);
+			src = mib[1] == 4 ? (const void *)&ty : (const void *)e->name;
+			need = mib[1] == 4 ? 6 : strlen(e->name) + 1;
+		} else if (ss->rsi == 2 && mib[0] == A64_MIB && mib[1] >= 0 && mib[1] < n && ss->r8 == 0) {
+			e = &a64_sysctls[mib[1]];
+		} else if (ss->rsi == 2 && mib[0] == 6 /* CTL_HW */ && mib[1] == 1 /* HW_MACHINE。uname */ && ss->r8 == 0) {
+			e = &a64_sysctls[0];
+		}
+	}
+	if (e == NULL) {
+		return false;
+	}
+	if (src == NULL) {
+		src = e->str ? (const void *)e->str : (const void *)&e->val;
+		need = e->str ? strlen(e->str) + 1 : sizeof(e->val);
+	}
+	int err = ss->r10 != 0 && copyin((user_addr_t)ss->r10, &have, sizeof(have)) != 0 ? 14 /* EFAULT */ : 0;
+	if (err == 0 && ss->rdx != 0) {
+		uint64_t put = have < need ? have : need;
+		err = copyout(src, (user_addr_t)ss->rdx, (size_t)put);
+		if (err == 0 && put < need) {
+			err = 12; /* ENOMEM */
+		}
+		need = put;
+	}
+	if ((err == 0 || err == 12) && ss->r10 != 0) {
+		int e2 = copyout(&need, (user_addr_t)ss->r10, sizeof(need));
+		err = e2 ? e2 : err;
+	}
+	ss->rax = (uint64_t)err;
+	ss->rdx = 0;
+	ss->isf.rflags = err ? ss->isf.rflags | EFL_CF : ss->isf.rflags & ~(uint64_t)EFL_CF;
+	return true;
+}
+
+/*
+ * 調べ (起動の引数 ydk_a64_memlog=1): arm64 のプロセスの、番地の空間の呼び出し (mmap、munmap、mprotect、madvise と、mach_vm_allocate /
+ * deallocate / protect / map のトラップ) が誤りで戻った時に、引数と誤りを書く
+ */
+static int a64_memlog = -1;
+static A64_COLD void
+a64_mem_enter(struct ydk_uthread *u, const x86_saved_state64_t *ss, uint32_t cls)
+{
+	uint32_t no = (uint32_t)ss->rax & 0xffffff;
+	if (a64_memlog < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("ydk_a64_memlog", &v, sizeof(v));
+		a64_memlog = v != 0;
+	}
+	if (a64_memlog > 0 && u != NULL && ydk_a64_self() &&
+	    (cls == SYSCALL_CLASS_UNIX ? no == 197 || (no >= 73 && no <= 75) : cls == SYSCALL_CLASS_MACH && (no == 10 || no == 12 || no == 14 || no == 15))) {
+		u->a64m[0] = ss->rax;
+		u->a64m[1] = ss->rdi;
+		u->a64m[2] = ss->rsi;
+		u->a64m[3] = ss->rdx;
+		u->a64m[4] = ss->r10;
+		u->a64m[5] = ss->r8;
+		u->a64m[6] = ss->r9;
+	}
+}
+static A64_COLD void
+a64_mem_leave(struct ydk_uthread *u, const x86_saved_state64_t *ss)
+{
+	const uint64_t *a = u->a64m;
+	if ((a[0] >> 24) == 2 ? (ss->isf.rflags & EFL_CF) != 0 : (uint32_t)ss->rax != 0) {
+		char name[32] = "";
+		proc_selfname(name, sizeof(name));
+		kprintf("ydk_a64_mem: pid %d %s %s%u(%#llx, %#llx, %#llx, %#llx, %#llx, %#llx) = 誤り %u\n", strace_pid(), name, (a[0] >> 24) == 2 ? "" : "mach ",
+		    (uint32_t)a[0] & 0xffffff, a[1], a[2], a[3], a[4], a[5], a[6], (uint32_t)ss->rax);
+	}
+	u->a64m[0] = 0;
+}
+
+/*
+ * arm64 の形のスレッドの状態 (thread_get_state / thread_set_state と、例外のポートに渡す状態。パッチ 0051)。JavaScriptCore の GC は、ほかの
+ * スレッドを止めてレジスタを読み、取れなければ自分で止まる (App Store、Podcast、Safari の中身)。
+ * flavor の番号は x86 と重なる (6 は x86 なら例外の状態、7 は x86_THREAD_STATE) ので、聞いた方も聞かれた方も arm64 のプロセスの時だけ arm64 の
+ * 意味に読む。自分のスレッドの状態は、カーネルも聞く: シグナルを積む sendsig は x86 の 6 (大きさ 4) と 17、落ちた時の知らせは x86 の ReportCrash の
+ * 頼んだ 7。自分のものが arm64 の意味になるのは、例外のポートに arm64 のプロセスが頼んだ 6 (下の ydk_a64_state_count が大きさを 68 にする) だけ
+ */
+#define A64_FL_UNIFIED          1       /* ARM_THREAD_STATE: {flavor, count} と、下のどちらか */
+#define A64_FL_THREAD           6       /* ARM_THREAD_STATE64 */
+#define A64_FL_EXCEPTION        7       /* ARM_EXCEPTION_STATE64 */
+#define A64_FL_NEON             17      /* ARM_NEON_STATE64 */
+#define A64_N_THREAD            68      /* x0〜x28、fp、lr、sp、pc (u64)、cpsr、flags */
+#define A64_N_NEON              132     /* v0〜v31、fpsr、fpcr、詰め物 */
+static bool
+a64_flavor(thread_t th, int flavor, mach_msg_type_number_t count)
+{
+	if (!ydk_a64_on() || (flavor != A64_FL_UNIFIED && flavor != A64_FL_THREAD && flavor != A64_FL_NEON && flavor != A64_FL_EXCEPTION) ||
+	    (th == current_thread() && (flavor != A64_FL_THREAD || count < A64_N_THREAD)) || !ydk_a64_self()) {
+		return false;
+	}
+	cpu_type_t t = 0;
+	cpu_subtype_t st = 0;
+	void *p = get_bsdtask_info(get_threadtask(th));
+	if (p == NULL) {
+		return false;
+	}
+	proc_archinfo_kdp(p, &t, &st);
+	return t == CPU_TYPE_ARM64;
+}
+/* 1: ydkproc の中の本物。0: まだ走っていないか、XNU が別の所へ向けた後 (シグナル) なので、PCB にある分だけ */
+static bool
+a64_regs_of(thread_t th, struct ydk_a64_regs *r)
+{
+	struct ydk_uthread *u = ut_get(th, FALSE);
+	x86_saved_state64_t *ss = raw_ss(th);
+	/*
+	 * arm64 のスレッドは頼んでから切れ目で止まるので、XNU のスレッドが止まっていても、まだ走っていることがある (-2)。渡した物を PCB に
+	 * 写すのはそのスレッド自身で、今は止められているので、写す前 (pending) は PCB と比べない。渡してから pending が立つまでの短い間は
+	 * 見分けられないので、食い違いは少し待っても続く時だけ信じる
+	 */
+	int differ = 0;
+	for (int i = 0; i < 4000 && u != NULL && u->upid > 0 && u->utid > 0 && differ < 20; i++) {
+		int32_t k = ydk_host->ua64(u->upid, u->utid, r, 0);
+		if (k == -2) {
+			delay(i < 100 ? 5 : 50);
+			continue;
+		}
+		if (k != 0) {
+			break;
+		}
+		if (__atomic_load_n(&u->pending, __ATOMIC_ACQUIRE) || ss->isf.rip == r->pc) {
+			return true;
+		}
+		if (ss->isf.rip == r->pc - 2) { /* syscall のやり直し (x86 の syscall は 2 バイト) */
+			r->pc -= 4;
+			return true;
+		}
+		differ++;
+		delay(10);
+	}
+	bzero(r, sizeof(*r));
+	r->x[0] = ss->rdi;
+	r->x[1] = ss->rsi;
+	r->x[2] = ss->rdx;
+	r->x[3] = ss->rcx;
+	r->x[4] = ss->r8;
+	r->x[5] = ss->r9;
+	r->sp = ss->isf.rsp;
+	r->pc = ss->isf.rip;
+	return false;
+}
+/* 例外の知らせに付ける状態の大きさ (XNU の表は x86 のもの) */
+void ydk_a64_state_count(thread_t th, int flavor, mach_msg_type_number_t *count);
+void
+ydk_a64_state_count(thread_t th, int flavor, mach_msg_type_number_t *count)
+{
+	if (a64_flavor(th, flavor, A64_N_THREAD)) {
+		*count = A64_N_THREAD;
+	}
+}
+bool ydk_a64_get_state(thread_t th, int flavor, uint32_t *st, mach_msg_type_number_t *count, kern_return_t *kr);
+bool
+ydk_a64_get_state(thread_t th, int flavor, uint32_t *st, mach_msg_type_number_t *count, kern_return_t *kr)
+{
+	if (!a64_flavor(th, flavor, *count)) {
+		return false;
+	}
+	mach_msg_type_number_t need = flavor == A64_FL_THREAD ? A64_N_THREAD : flavor == A64_FL_NEON ? A64_N_NEON :
+	    flavor == A64_FL_EXCEPTION ? 4 : 2 + A64_N_THREAD;
+	if (*count < need) {
+		*kr = KERN_INVALID_ARGUMENT;
+		return true;
+	}
+	struct ydk_a64_regs r;
+	(void)a64_regs_of(th, &r);
+	switch (flavor) {
+	case A64_FL_UNIFIED:
+		st[0] = A64_FL_THREAD;
+		st[1] = A64_N_THREAD;
+		st += 2;
+		OS_FALLTHROUGH;
+	case A64_FL_THREAD:
+		memcpy(st, r.x, sizeof(r.x));
+		memcpy(st + 62, &r.sp, 8);
+		memcpy(st + 64, &r.pc, 8);
+		st[66] = r.nzcv;
+		st[67] = 0;
+		break;
+	case A64_FL_NEON:
+		memcpy(st, r.v, sizeof(r.v));
+		st[128] = r.fpsr;
+		st[129] = r.fpcr;
+		st[130] = st[131] = 0;
+		break;
+	default: { /* far、esr、exception。esr は、書きかどうかだけを合わせたデータの変換フォルト */
+		x86_saved_state64_t *ss = raw_ss(th);
+		uint64_t far = ss->cr2;
+		memcpy(st, &far, 8);
+		st[2] = ss->isf.trapno == T_PAGE_FAULT ? 0x92000007u | ((ss->isf.err & 2) ? 0x40 : 0) : 0;
+		st[3] = 0;
+	}
+	}
+	*count = need;
+	*kr = KERN_SUCCESS;
+	return true;
+}
+bool ydk_a64_set_state(thread_t th, int flavor, const uint32_t *st, mach_msg_type_number_t count, kern_return_t *kr);
+bool
+ydk_a64_set_state(thread_t th, int flavor, const uint32_t *st, mach_msg_type_number_t count, kern_return_t *kr)
+{
+	if (!a64_flavor(th, flavor, count)) {
+		return false;
+	}
+	*kr = KERN_INVALID_ARGUMENT;
+	if (flavor == A64_FL_UNIFIED) {
+		if (count < 2 + A64_N_THREAD || st[0] != A64_FL_THREAD || st[1] != A64_N_THREAD) {
+			return true;
+		}
+		st += 2;
+		count -= 2;
+		flavor = A64_FL_THREAD;
+	}
+	if (flavor == A64_FL_EXCEPTION || count < (flavor == A64_FL_NEON ? A64_N_NEON : A64_N_THREAD)) {
+		return true;
+	}
+	struct ydk_a64_regs r;
+	struct ydk_uthread *u = ut_get(th, FALSE);
+	x86_saved_state64_t *ss = raw_ss(th);
+	bool real = a64_regs_of(th, &r);
+	if (flavor == A64_FL_NEON) {
+		memcpy(r.v, st, sizeof(r.v));
+		r.fpsr = st[128];
+		r.fpcr = st[129];
+	} else {
+		uint64_t sp, pc;
+		memcpy(&sp, st + 62, 8);
+		memcpy(&pc, st + 64, 8);
+		if (!IS_USERADDR64_CANONICAL(pc) || !IS_USERADDR64_CANONICAL(sp)) {
+			return true;
+		}
+		memcpy(r.x, st, sizeof(r.x));
+		r.sp = sp;
+		r.pc = pc;
+		r.nzcv = st[66];
+	}
+	if (real && ydk_host->ua64(u->upid, u->utid, &r, 1) != 0) {
+		*kr = KERN_FAILURE;
+		return true;
+	}
+	ss->isf.rip = r.pc;
+	ss->isf.rsp = r.sp;
+	if (!real) { /* まだ走っていない: 初めの引数として渡る分だけ */
+		ss->rdi = r.x[0];
+		ss->rsi = r.x[1];
+		ss->rdx = r.x[2];
+		ss->rcx = r.x[3];
+		ss->r8 = r.x[4];
+		ss->r9 = r.x[5];
+	}
+	*kr = KERN_SUCCESS;
+	return true;
+}
+/* arm64 のプロセスがシグナルで終わる時: レジスタと呼び出しの鎖を出す (ReportCrash には x86 の形しか渡らず、pc と sp しか残らない) */
+static void
+a64_chain_log(int pid, int n, thread_t th, struct ydk_a64_regs *r)
+{
+	char chain[700];
+	bool real = a64_regs_of(th, r);
+	int cn = snprintf(chain, sizeof(chain), "%#llx %#llx", (unsigned long long)r->pc, (unsigned long long)r->x[30]);
+	uint64_t fp = r->x[29];
+	for (int d = 0; d < 28 && fp != 0 && (fp & 7) == 0 && cn < (int)sizeof(chain) - 24; d++) {
+		uint64_t fr[2];
+		if (copyin((user_addr_t)fp, fr, sizeof(fr)) != 0) {
+			break;
+		}
+		cn += snprintf(chain + cn, sizeof(chain) - (size_t)cn, " %#llx", (unsigned long long)fr[1]);
+		if (fr[0] <= fp) {
+			break;
+		}
+		fp = fr[0];
+	}
+	if (n < 0) {
+		kprintf("ydk_a64_crash: pid %d 鎖 (pc lr fp...)%s: %s\n", pid, real ? "" : " (PCB だけ)", chain);
+	} else {
+		kprintf("ydk_a64_crash: pid %d スレッド %d x0-5 %#llx %#llx %#llx %#llx %#llx %#llx 鎖%s: %s\n", pid, n, (unsigned long long)r->x[0], (unsigned long long)r->x[1],
+		    (unsigned long long)r->x[2], (unsigned long long)r->x[3], (unsigned long long)r->x[4], (unsigned long long)r->x[5], real ? "" : " (PCB だけ)", chain);
+	}
+}
+void ydk_a64_crash_log(int pid);
+void
+ydk_a64_crash_log(int pid)
+{
+	struct ydk_a64_regs r;
+	if (!ydk_a64_self()) {
+		return;
+	}
+	a64_chain_log(pid, -1, current_thread(), &r);
+	for (int i = 0; i < 32; i += 8) {
+		uint64_t *x = r.x + i;
+		kprintf("ydk_a64_crash: pid %d x%d: %#llx %#llx %#llx %#llx %#llx %#llx %#llx %#llx\n", pid, i, (unsigned long long)x[0],
+		    (unsigned long long)x[1], (unsigned long long)x[2], (unsigned long long)x[3], (unsigned long long)x[4],
+		    (unsigned long long)x[5], (unsigned long long)x[6], (unsigned long long)(i == 24 ? r.sp : x[7]));
+	}
+	/* ydk_a64_crash=1: 固まりの調べ。kill -ABRT で止めて、ほかのスレッドが何を待っているかも見る */
+	int all = 0;
+	if (PE_parse_boot_argn("ydk_a64_crash", &all, sizeof(all)) && all != 0) {
+		thread_t list[64], th;
+		int cnt = 0;
+		task_t task = current_task();
+		task_lock(task);
+		queue_iterate(&task->threads, th, thread_t, task_threads) {
+			if (th != current_thread() && cnt < 64) {
+				thread_reference(th);
+				list[cnt++] = th;
+			}
+		}
+		task_unlock(task);
+		for (int i = 0; i < cnt; i++) {
+			struct ydk_a64_regs o;
+			a64_chain_log(pid, i, list[i], &o);
+			thread_deallocate(list[i]);
+		}
 	}
 }
 
@@ -4710,6 +5360,9 @@ ydk_thread_exception_return(void)
 		ydk_pmap_protect_clear();
 	}
 	prot_prefault(u, th, ss);
+	if (__improbable(u->a64m[0] != 0)) {
+		a64_mem_leave(u, ss);
+	}
 	if (u->strace_no && u->strace_err) {
 		if (ss->isf.rflags & EFL_CF) {
 			char buf[248] = "";
@@ -4996,6 +5649,17 @@ ydk_syscall(x86_saved_state_t *state)
 			tl_dump();
 			ut_count_print("launchd の終わり:");
 		}
+	}
+	uint32_t uno = cls == SYSCALL_CLASS_UNIX ? (uint32_t)ss->rax & 0xffffff : 0;
+	if (__improbable(uno == 381 || uno == 274 || uno == 202) && ydk_a64_self()) {
+		if (uno == 381) {
+			a64_sbx_profile(ss);
+		} else if (a64_sysctl(ss)) {
+			thread_exception_return();
+		}
+	}
+	if (__improbable(a64_memlog != 0)) {
+		a64_mem_enter(ut_get(current_thread(), FALSE), ss, cls);
 	}
 	sc_enter(ut_get(current_thread(), FALSE), ss, cls);
 	sd_enter(ut_get(current_thread(), FALSE), ss, cls); /* ydk_simdev */
@@ -5452,6 +6116,29 @@ regs_to_ss(x86_saved_state64_t *ss, const struct ydk_uregs *r)
 	ss->isf.ss = USER_DS;
 }
 
+/* ustop で頼んだ arm64 のスレッドが切れ目で渡すのを、2 ms まで空回りで待って受け取る (ydk_user_spin_take_wait の枠を見る形と同じ) */
+static A64_COLD int
+a64_stop_take(struct ydk_uthread *u)
+{
+	volatile int32_t *st = ydk_host->uslot != NULL ? ydk_host->uslot(u->upid, u->utid) : NULL;
+	if (st == NULL) {
+		return 0;
+	}
+	const int32_t us_user = 1; /* ushared.h の US_USER */
+	uint64_t t0 = ydk_rdtsc();
+	while (__atomic_load_n(st, __ATOMIC_SEQ_CST) == us_user && ydk_rdtsc() - t0 < 2000 * ydk_tsc_per_us) {
+		__builtin_ia32_pause();
+	}
+	if (__atomic_load_n(&u->pending, __ATOMIC_ACQUIRE)) {
+		return 1;
+	}
+	if (!ydk_host->utake(u->upid, u->utid, &u->ev)) {
+		return 0; /* 時間切れか、ほかの CPU の upoll が受け取った (pending が立つ) */
+	}
+	u->pending = 1;
+	return 1;
+}
+
 static void
 ydk_user_continue(void *param, wait_result_t wr)
 {
@@ -5482,6 +6169,9 @@ ydk_user_continue(void *param, wait_result_t wr)
 			regs_to_ss(ss, &r);
 			thread_exception_return();
 		}
+		if (st == 0 && ydk_a64_self() && a64_stop_take(u)) {
+			goto took; /* arm64: 渡されるまで CPU の上で待った (止めた側の thread_wait が、本当に止まるまで待つように) */
+		}
 		if (st == 0) {
 			/*
 			 * 先に待ちに入ってから pending を見る (ほかの CPU の ydk_user_poll が、見た後で pending を立てて起こすと
@@ -5495,6 +6185,7 @@ ydk_user_continue(void *param, wait_result_t wr)
 			clear_wait(current_thread(), THREAD_AWAKENED);
 		}
 	}
+took:
 	if (u == NULL || !u->pending) {
 		/* ホストのスレッドが無い、または止められない: ホストのスレッドを捨て、AST を処理させる */
 		if (u != NULL && u->utid) {
@@ -5827,5 +6518,52 @@ ydk_pmap_destroyed(pmap_t pmap)
 			ydk_host->uproc_destroy(upid);
 			return;
 		}
+	}
+}
+
+/*
+ * カーネルのページフォルトで、vm_fault が KERN_SUCCESS を返すのにページの表が埋まらない時の調べ (trap_ydk.c から。止まる直前に 1 度だけ)。
+ * 地図の項目を入れ子の地図の中まで辿り、object の鎖とページの様子を書く
+ */
+void ydk_kfault_stuck(uint64_t va, uint64_t rip, uint64_t err);
+void
+ydk_kfault_stuck(uint64_t va, uint64_t rip, uint64_t err)
+{
+	pt_entry_t *ptep = pmap_pte(kernel_pmap, va);
+	kern_return_t kr = vm_fault(kernel_map, va, VM_PROT_READ | ((err & T_PF_WRITE) ? VM_PROT_WRITE : 0), FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
+	kprintf("ydk: カーネルのフォルトが解けない: 番地 %#llx rip %#llx err %#llx、PTE %#llx → vm_fault %d → PTE %#llx、preempt %d\n", va, rip, err,
+	    ptep ? (unsigned long long)*ptep : 0, kr, (ptep = pmap_pte(kernel_pmap, va)) ? (unsigned long long)*ptep : 0, get_preemption_level());
+	vm_map_t map = kernel_map;
+	uint64_t a = va;
+	for (int depth = 0; depth < 4; depth++) {
+		vm_map_entry_t e;
+		if (!vm_map_lookup_or_next(map, (vm_map_address_t)a, &e) || e->vme_start > a) {
+			kprintf("ydk:   地図 %p に %#llx の項目が無い\n", map, a);
+			return;
+		}
+		kprintf("ydk:   地図 %p (pmap %s、ページ %d) 項目 %#llx-%#llx prot %d/%d wired %d/%d nc %d sub %d off %#llx\n", map,
+		    vm_map_pmap(map) == kernel_pmap ? "カーネル" : "別", VM_MAP_PAGE_SIZE(map), (uint64_t)e->vme_start, (uint64_t)e->vme_end, e->protection, e->max_protection,
+		    e->wired_count, e->user_wired_count, e->needs_copy, e->is_sub_map, (uint64_t)VME_OFFSET(e));
+		if (e->is_sub_map) {
+			a = a - e->vme_start + VME_OFFSET(e);
+			map = VME_SUBMAP(e);
+			continue;
+		}
+		vm_object_t o = VME_OBJECT(e);
+		uint64_t off = (a & ~(uint64_t)PAGE_MASK) - e->vme_start + VME_OFFSET(e);
+		for (int k = 0; o != VM_OBJECT_NULL && k < 6; k++) {
+			vm_page_t m = vm_page_lookup(o, off);
+			kprintf("ydk:   object %p off %#llx size %#llx internal %d private %d phys_contig %d shadow %p+%#llx pager %d wimg %d cs %d ref %d", o, off,
+			    (uint64_t)o->vo_un1.vou_size, o->internal, o->private, o->phys_contiguous, o->shadow, (uint64_t)o->vo_un2.vou_shadow_offset, o->pager != NULL,
+			    o->wimg_bits, o->code_signed, os_ref_get_count_raw(&o->ref_count));
+			if (m != VM_PAGE_NULL) {
+				kprintf(" ページ %#x busy %d absent %d fict %d priv %d err %d unusual %d pmapped %d wire %d", VM_PAGE_GET_PHYS_PAGE(m), m->vmp_busy, m->vmp_absent,
+				    vm_page_is_fictitious(m), vm_page_is_private(m), VMP_ERROR_GET(m), m->vmp_unusual, m->vmp_pmapped, m->vmp_wire_count);
+			}
+			kprintf("\n");
+			off += o->shadow ? o->vo_un2.vou_shadow_offset : 0;
+			o = o->shadow;
+		}
+		return;
 	}
 }

@@ -106,6 +106,10 @@ ydk_code_page_patch(uint32_t pn, uint64_t fileoff, uint64_t filesize, struct vno
 	if (ydk_host->page_patch == NULL) {
 		return;
 	}
+	extern bool ydk_a64_self(void);
+	if (ydk_a64_self()) {
+		return; /* arm64 のコードに書き換える命令は無い。書き換えると、同じ 16 KB のほかのページの署名が合わなくなる (パッチ 0049) */
+	}
 	if (vp != NULL && ydk_hostfs_vnode(vp)) {
 		return; /* hostFS のファイルは書き換えない (Windows のファイルに書き戻されうる。macf_ydk.c が実行の形の写しを断る) */
 	}

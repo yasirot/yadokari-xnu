@@ -81,6 +81,7 @@ struct share {
 	char name[256];       /* ゲストの /Volumes の下の名前 (UTF-8) */
 	int writable;         /* --share-write、--share-drives-write */
 	int streams;          /* 名前付きストリームがある (拡張属性を持てる) */
+	int hidden;           /* --a64: ローカルのボリュームとして付け、Finder に出さない */
 };
 static struct share shares[YDK_SHARE_MAX];
 static const char *share_names[YDK_SHARE_MAX + 1];
@@ -531,7 +532,8 @@ static int do_statfs(struct ydk_share_req *r)
 		return map_err(GetLastError());
 	r->total = total.QuadPart;
 	r->avail = avail.QuadPart;
-	r->flags = (cur->writable ? YDK_SHARE_F_WRITABLE : 0) | (share_local ? YDK_SHARE_F_LOCAL : 0);
+	r->flags = (cur->writable ? YDK_SHARE_F_WRITABLE : 0) | (share_local || cur->hidden ? YDK_SHARE_F_LOCAL : 0) |
+	    (cur->hidden ? YDK_SHARE_F_HIDDEN : 0);
 	return 0;
 }
 
@@ -1354,6 +1356,14 @@ int hostshare_add(const char *dir, const char *name, int write, char *err, size_
 	int r = add_share(wd, dir, name, write, 0, err, errlen);
 	free(wd);
 	return r < 0 ? -1 : 0;
+}
+
+int hostshare_add_a64(const char *dir, char *err, size_t errlen)
+{
+	if (hostshare_add(dir, YDK_A64_SHARE, 0, err, errlen) < 0)
+		return -1;
+	shares[nshares - 1].hidden = 1;
+	return 0;
 }
 
 static int letter_in(const char *list, char c)
