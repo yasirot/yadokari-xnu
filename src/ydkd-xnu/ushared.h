@@ -25,7 +25,7 @@
 #include "../xnu-arch/include/ydk_xnu/host.h"
 
 #define YDK_USHARED_MAGIC 0x55444b59u /* "YDKU" */
-#define YDK_USHARED_VERSION 12
+#define YDK_USHARED_VERSION 14
 
 /*
  * CreateRemoteThread に渡す引数 (枠の番号) に足す印 (版 6): デバッガーの口でも入口で止まらず (ydk_park を踏まず)、
@@ -104,6 +104,9 @@ struct ydk_uslot {
 	volatile int32_t ulock_wait;  /* 1: ydkproc が WaitOnAddress で待機中 */
 	volatile int32_t ulock_abort; /* 1: uproc_stop が待機の中断を要求 */
 	uint64_t n_local_ulock;       /* ローカル完結した ulock 回数 */
+	/* 版 14: arm64 のプロセス。uproc_stop が 1 にし、インタプリタが命令の切れ目で見て、自分から渡す (YDK_UEV_STOP) */
+	volatile int32_t a64_stop;
+	int32_t pad_a64;
 };
 
 struct ydk_ushared {
@@ -124,7 +127,8 @@ struct ydk_ushared {
 	 * 版 11: YDK_ULOCK_LOCAL (1/2: COMPARE_AND_WAIT、3: UNFAIR_LOCK も。12-14) と、ulock アドレス
 	 * 読み取り失敗時の安全復帰範囲
 	 */
-	uint32_t ulock_local, pad_ulock;
+	uint32_t ulock_local;
+	uint32_t a64; /* 版 13: 1 なら arm64 のプロセス (ydkproc のインタプリタで走らせる。a64run.c) */
 	uint64_t ulock_probe_lo, ulock_probe_hi, ulock_probe_fail;
 	/* 版 5: syscall の速い経路の入口から戻りの jmp までの番地の範囲 (ydkproc が書く。uproc_stop が見る) */
 	uint64_t sys_entry, sys_entry_end;

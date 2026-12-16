@@ -1569,7 +1569,8 @@ out:
 /* 1 つの 64 ビットの Mach-O (buf は slice の先頭、base はそのファイルの中の位置) */
 static int sweep_macho(struct hfile *f, const uint8_t *buf, size_t len, uint64_t base, struct scan_stats *st)
 {
-	if (len < 32 || *(const uint32_t *)buf != MH_MAGIC_64)
+	/* x86_64 だけ (arm64 のファイルに 0F 05 の並びがあっても、syscall ではない) */
+	if (len < 32 || *(const uint32_t *)buf != MH_MAGIC_64 || *(const uint32_t *)(buf + 4) != CPU_TYPE_X86_64)
 		return 0;
 	uint32_t ncmds = *(const uint32_t *)(buf + 16), sizeofcmds = *(const uint32_t *)(buf + 20);
 	/*
@@ -3765,6 +3766,12 @@ int hostfs_finish(char *err, size_t errlen)
 	return r;
 }
 
+/* 共有キャッシュのファイルの頭か。arm64 のもの ("dyld_v1  arm64e") は書き換える命令が無いので数えない */
+static int dsc_x86(const uint8_t *h)
+{
+	return !memcmp(h, "dyld_v1", 7) && memcmp(h + 7, "  arm64", 7);
+}
+
 static int hostfs_finish_scan(char *err, size_t errlen)
 {
 	for (uint32_t i = 0; i < nfiles; i++) {
@@ -3773,7 +3780,7 @@ static int hostfs_finish_scan(char *err, size_t errlen)
 		uint64_t got = 0;
 		if (read_at(f->h, 0, h, sizeof h, &got) < 0)
 			continue;
-		if (got >= 0x1c8 && !memcmp(h, "dyld_v1", 7)) {
+		if (got >= 0x1c8 && dsc_x86(h)) {
 			/* 本体だけ (subcache は本体の欄に並ぶ。名前の終わりが .01 などの数) */
 			const char *dot = strrchr(f->win, '.');
 			int sub = dot && dot[1] && strspn(dot + 1, "0123456789") == strlen(dot + 1);
@@ -4327,7 +4334,7 @@ static int64_t rt_begin(const uint8_t *hd, uint64_t size, const char *guest)
 		return 0;
 	struct rtkey k = {page_hash(hd), size};
 	uint32_t magic = *(const uint32_t *)hd;
-	int dsc = !memcmp(hd, "dyld_v1", 7);
+	int dsc = dsc_x86(hd);
 	if (!dsc && magic != MH_MAGIC_64 && magic != FAT_MAGIC_BE)
 		return 0;
 	if (!dsc && size > ((uint64_t)512 << 20)) {

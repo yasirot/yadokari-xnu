@@ -21,6 +21,7 @@ import sys
 
 MH_MAGIC_64 = 0xFEEDFACF
 CPU_TYPE_X86_64 = 0x01000007
+CPU_TYPE_ARM64 = 0x0100000C
 MH_DYLDLINK = 0x4
 MH_PIE = 0x200000
 LC_SEGMENT_64 = 0x19
@@ -40,6 +41,9 @@ DROP = {LC_LOAD_DYLINKER, LC_DYLD_INFO_ONLY, LC_DYLD_INFO, LC_DYLD_CHAINED_FIXUP
 x86_THREAD_STATE64 = 4
 x86_THREAD_STATE64_COUNT = 42
 TS_RIP = 16
+ARM_THREAD_STATE64 = 6
+ARM_THREAD_STATE64_COUNT = 68
+ARM_TS_PC = 32
 
 
 def die(msg):
@@ -54,8 +58,8 @@ def main():
     if len(d) < 32:
         die("短すぎる")
     magic, cpu, _sub, ftype, ncmds, sizeofcmds, flags, _r = struct.unpack_from("<IIIIIIII", d, 0)
-    if magic != MH_MAGIC_64 or cpu != CPU_TYPE_X86_64 or ftype != 2:
-        die("x86_64 の MH_EXECUTE ではない")
+    if magic != MH_MAGIC_64 or cpu not in (CPU_TYPE_X86_64, CPU_TYPE_ARM64) or ftype != 2:
+        die("x86_64 か arm64 の MH_EXECUTE ではない")
 
     cmds = []
     off = 32
@@ -96,10 +100,16 @@ def main():
         die("__TEXT が無い")
     if entryoff is None:
         die("LC_MAIN が無い")
-    regs = [0] * 21
-    regs[TS_RIP] = text[0] + (entryoff - text[1])
-    thread = struct.pack("<IIII", LC_UNIXTHREAD, 16 + 168, x86_THREAD_STATE64, x86_THREAD_STATE64_COUNT)
-    thread += struct.pack("<21Q", *regs)
+    if cpu == CPU_TYPE_ARM64:
+        regs = [0] * 34  # x0〜x28、fp、lr、sp、pc、cpsr と詰め物
+        regs[ARM_TS_PC] = text[0] + (entryoff - text[1])
+        thread = struct.pack("<IIII", LC_UNIXTHREAD, 16 + 272, ARM_THREAD_STATE64, ARM_THREAD_STATE64_COUNT)
+        thread += struct.pack("<34Q", *regs)
+    else:
+        regs = [0] * 21
+        regs[TS_RIP] = text[0] + (entryoff - text[1])
+        thread = struct.pack("<IIII", LC_UNIXTHREAD, 16 + 168, x86_THREAD_STATE64, x86_THREAD_STATE64_COUNT)
+        thread += struct.pack("<21Q", *regs)
     cmds.append(thread)
 
     blob = b"".join(cmds)

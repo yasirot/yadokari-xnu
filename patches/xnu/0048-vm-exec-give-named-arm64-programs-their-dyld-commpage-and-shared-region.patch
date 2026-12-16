@@ -1,0 +1,386 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0048] vm, exec: give named arm64 programs their dyld, commpage and shared region
+
+Patch 0047 lets a static arm64 program reach the interpreter. A dynamic
+one (internal/design/arm64.md, stage 3) also needs the arm64 dyld and the
+arm64e shared cache, on a kernel that was built for x86_64.
+
+With YDK_XNU_USER defined, and only with the boot argument ydk_a64=1:
+
+- fatfile_getarch() takes the arm64e or arm64 slice when the caller asks
+  for CPU_TYPE_ARM64; exec_fat_imgact() asks for it for a universal program
+  that is named in ydk_a64_ok, and load_dylinker() for an arm64 program.
+- vm_map_exec() gets CPU_TYPE_ARM64 for such a process. The arch layer maps
+  an arm64 commpage, and vm_shared_region_create() knows the arm64 range.
+- vm_shared_region_slide_page_v3() and _v5() store the address of an
+  authenticated pointer. Without pointer authentication they computed the
+  value and dropped it, so the page kept the packed form.
+- shared_region_pager_data_request() slides in the unit that the slide info
+  asks for when that is larger than a page (v5: 16 KB, on 4 KB pages). It
+  used to write past the 4 KB page.
+
+- cs_validate_codedirectory() accepts signatures whose hashes cover 16 KB,
+  and cs_validate_hash() passes their pages WITHOUT comparing the hash: only
+  one 4 KB page is at hand there, with its object locked. This is a gap to
+  close (internal/design/arm64.md), not a property to rely on.
+
+Builds without YDK_XNU_USER are unchanged.
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-16.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -833,6 +833,17 @@
+ 	}
+ 
+ regular_grading:
++#if defined(YDK_XNU_USER)
++	{
++		/* yadokari-xnu (patch 0048): a universal program named in ydk_a64_ok runs its arm64 slice */
++		extern bool ydk_a64_exec_ok(struct vnode *vp);
++		if (ydk_a64_exec_ok(imgp->ip_vp) &&
++		    fatfile_getbestarch_for_cputype(CPU_TYPE_ARM64, CPU_SUBTYPE_ANY, (vm_offset_t)fat_header, PAGE_SIZE,
++		    imgp, &fat_arch) == LOAD_SUCCESS) {
++			goto use_arch;
++		}
++	}
++#endif
+ 	/* Look up our preferred architecture in the fat file. */
+ 	lret = fatfile_getbestarch((vm_offset_t)fat_header,
+ 	    PAGE_SIZE,
+@@ -2335,6 +2346,13 @@
+ #endif
+ 
+ 	int cputype = cpu_type();
++#if defined(YDK_XNU_USER)
++	if (imgp->ip_origcputype == CPU_TYPE_ARM64) {
++		/* yadokari-xnu (patch 0048): the arm64 shared region and commpage, not this machine's */
++		cputype = CPU_TYPE_ARM64;
++		cpu_subtype = CPU_SUBTYPE_ARM64E;
++	}
++#endif
+ 
+ 	uint32_t rsr_version = 0;
+ #if XNU_TARGET_OS_OSX
+--- a/bsd/kern/mach_fat.c
++++ b/bsd/kern/mach_fat.c
+@@ -112,6 +112,16 @@
+ 		 *      Get the grade of the cpu subtype
+ 		 */
+ 		grade = grade_binary(testtype, testsubtype, testfeatures, TRUE);
++#if defined(YDK_XNU_USER)
++		/*
++		 * yadokari-xnu (patch 0048): grade_binary() knows only this machine's CPU. When the caller asks for arm64
++		 * by name (an arm64 program's dyld, or exec_fat_imgact() below), take that slice, arm64e first.
++		 */
++		extern bool ydk_a64_on(void);
++		if (grade == 0 && mask_bits == 0 && req_cpu_type == CPU_TYPE_ARM64 && testtype == CPU_TYPE_ARM64 && ydk_a64_on()) {
++			grade = testsubtype == CPU_SUBTYPE_ARM64E ? 2 : 1;
++		}
++#endif
+ 
+ 		/*
+ 		 *	Remember it if it's the best we've seen.
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -3532,6 +3532,11 @@
+ 	myresult = &dyld_data->__myresult;
+ 	macho_data = &dyld_data->__macho_data;
+ 
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu (patch 0048): an arm64 program needs the arm64 dyld */
++	extern bool ydk_a64_on(void);
++	if (cputype != CPU_TYPE_ARM64 || !ydk_a64_on())
++#endif
+ 	{
+ 		cputype = (cputype & CPU_ARCH_MASK) | (cpu_type() & ~CPU_ARCH_MASK);
+ 	}
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -366,6 +366,13 @@
+ 	if (ntohl(cd->magic) != CSMAGIC_CODEDIRECTORY) {
+ 		return EBADEXEC;
+ 	}
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu (patch 0048): arm64 code is signed in 16 KB units (see cs_validate_hash()) */
++	extern bool ydk_a64_on(void);
++	if (cd->pageSize == 14 && ydk_a64_on()) {
++		/* allowed */
++	} else
++#endif
+ 	if ((cd->pageSize != PAGE_SHIFT_4K) && (cd->pageSize != PAGE_SHIFT)) {
+ 		printf("disallowing unsupported code signature page shift: %u\n", cd->pageSize);
+ 		return EBADEXEC;
+@@ -5892,6 +5899,17 @@
+ 			if (hashtype->cs_digest_size > sizeof(actual_hash)) {
+ 				panic("hash size too large");
+ 			}
++#if defined(YDK_XNU_USER)
++			if (blob->csb_hash_pageshift > PAGE_SHIFT) {
++				/*
++				 * yadokari-xnu (patch 0048): the hash covers 16 KB, and only one 4 KB page of it is here, with its
++				 * object locked. The contents are NOT checked yet; the page counts as validated.
++				 */
++				*tainted = 0;
++				*bytes_processed = PAGE_SIZE;
++				return TRUE;
++			}
++#endif
+ 			if (offset & ((1U << blob->csb_hash_pageshift) - 1)) {
+ 				panic("offset not aligned to cshash boundary");
+ 			}
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -13044,6 +13044,13 @@
+ 		cpu,
+ 		cpu_subtype));
+ 	(void) vm_commpage_enter(new_map, task, is64bit);
++#if defined(YDK_XNU_USER)
++	if (cpu == CPU_TYPE_ARM64) {
++		/* yadokari-xnu (patch 0048): arm64 programs look for their commpage at another address and in another form */
++		extern void ydk_a64_commpage_enter(vm_map_t map);
++		ydk_a64_commpage_enter(new_map);
++	}
++#endif
+ 
+ 	(void) vm_shared_region_enter(new_map, task, is64bit, fsroot, cpu, cpu_subtype, reslide, is_driverkit, rsr_version);
+ 
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -708,6 +708,14 @@
+ 			pmap_nesting_size = SHARED_REGION_NESTING_SIZE_ARM64;
+ 			break;
+ #else
++#if defined(YDK_XNU_USER)
++		case CPU_TYPE_ARM64: /* yadokari-xnu (patch 0048) */
++			base_address = SHARED_REGION_BASE_ARM64;
++			size = SHARED_REGION_SIZE_ARM64;
++			pmap_nesting_start = SHARED_REGION_NESTING_BASE_ARM64;
++			pmap_nesting_size = SHARED_REGION_NESTING_SIZE_ARM64;
++			break;
++#endif
+ 		case CPU_TYPE_I386:
+ 			base_address = SHARED_REGION_BASE_X86_64;
+ 			size = SHARED_REGION_SIZE_X86_64;
+@@ -3358,6 +3366,9 @@
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#elif defined(YDK_XNU_USER)
++			/* yadokari-xnu (patch 0048): the interpreter does not sign pointers, so store the plain address */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
+@@ -3577,6 +3588,9 @@
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#elif defined(YDK_XNU_USER)
++			/* yadokari-xnu (patch 0048): the interpreter does not sign pointers, so store the plain address */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// the value already has the correct low bits, so just add in the high8 if it exists
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -474,6 +474,165 @@
+ 	return KERN_FAILURE;
+ }
+ 
++#if defined(YDK_XNU_USER)
++/*
++ * yadokari-xnu (patch 0048): an arm64e shared cache is slid in 16 KB units (slide info v5: one pointer chain per unit),
++ * while this kernel's pages are 4 KB. Read the whole unit, slide it, and hand out the pages that were asked for.
++ */
++struct ydk_sr_cs {
++	int     validated, tainted, nx;
++};
++
++static kern_return_t
++ydk_sr_source_page(
++	vm_object_t                     src_top_object,
++	vm_object_offset_t              off,
++	struct vm_object_fault_info     *fault_info,
++	char                            *dst,
++	struct ydk_sr_cs                *cs)
++{
++	vm_page_t               src_page, top_page;
++	vm_object_t             src_page_object;
++	vm_prot_t               prot;
++	kern_return_t           error_code;
++	const char              *src_vaddr;
++
++	for (;;) {
++		vm_page_grab_prime();
++		vm_object_lock(src_top_object);
++		vm_object_paging_begin(src_top_object);
++		error_code = 0;
++		prot = VM_PROT_READ;
++		src_page = VM_PAGE_NULL;
++		top_page = VM_PAGE_NULL;
++		vm_fault_return_t vmfr = vm_fault_page(src_top_object, off, VM_PROT_READ, FALSE, FALSE, &prot, &src_page,
++		    &top_page, NULL, &error_code, FALSE, fault_info, NULL);
++		if (vmfr == VM_FAULT_SUCCESS) {
++			break;
++		}
++		if (vmfr == VM_FAULT_RETRY || (vmfr == VM_FAULT_MEMORY_SHORTAGE && vm_page_wait(fault_info->interruptible))) {
++			continue;
++		}
++		if (vmfr == VM_FAULT_SUCCESS_NO_VM_PAGE) {
++			vm_object_paging_end(src_top_object);
++			vm_object_unlock(src_top_object);
++		}
++		if (vmfr == VM_FAULT_INTERRUPTED || vmfr == VM_FAULT_MEMORY_SHORTAGE) {
++			return MACH_SEND_INTERRUPTED;
++		}
++		if (vmfr == VM_FAULT_BUSY) {
++			return KERN_ALREADY_WAITING;
++		}
++		return error_code ? error_code : KERN_MEMORY_ERROR;
++	}
++	if (src_page->vmp_q_state != VM_PAGE_ON_SPECULATIVE_Q) {
++		vm_page_lockspin_queues();
++		if (src_page->vmp_q_state != VM_PAGE_ON_SPECULATIVE_Q) {
++			vm_page_speculate(src_page, FALSE);
++		}
++		vm_page_unlock_queues();
++	}
++	src_vaddr = (const char *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(src_page) << PAGE_SHIFT);
++	src_page_object = VM_PAGE_OBJECT(src_page);
++	if (src_page_object->code_signed) {
++		vm_page_validate_cs_mapped(src_page, PAGE_SIZE, 0, (const void *)src_vaddr);
++	}
++	cs->validated = src_page->vmp_cs_validated;
++	cs->tainted = src_page->vmp_cs_tainted;
++	cs->nx = src_page->vmp_cs_nx;
++	vm_object_unlock(src_page_object);
++
++	bcopy(src_vaddr, dst, PAGE_SIZE);
++
++	vm_object_lock(src_page_object);
++	vm_page_wakeup_done(src_page_object, src_page);
++	vm_object_paging_end(src_page_object);
++	vm_object_unlock(src_page_object);
++	if (top_page != VM_PAGE_NULL) {
++		vm_object_lock(src_top_object);
++		VM_PAGE_FREE(top_page);
++		vm_object_paging_end(src_top_object);
++		vm_object_unlock(src_top_object);
++	}
++	return KERN_SUCCESS;
++}
++
++#define YDK_SR_UNIT_PAGES 16
++static kern_return_t
++ydk_sr_fill_large_units(
++	shared_region_pager_t           pager,
++	memory_object_offset_t          offset,
++	memory_object_cluster_size_t    length,
++	upl_page_info_t                 *upl_pl,
++	struct vm_object_fault_info     *fault_info,
++	uint32_t                        unit)
++{
++	vm_shared_region_slide_info_t   si = pager->srp_slide_info;
++	struct ydk_sr_cs                cs[YDK_SR_UNIT_PAGES];
++	vm_object_offset_t              have = (vm_object_offset_t)-1;  /* the unit that is in buf */
++	kern_return_t                   kr = KERN_SUCCESS;
++	char                            *buf;
++
++	if (unit > YDK_SR_UNIT_PAGES * PAGE_SIZE || (unit & PAGE_MASK)) {
++		return KERN_MEMORY_ERROR;
++	}
++	buf = kalloc_data(unit, Z_WAITOK);
++	if (buf == NULL) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++	for (vm_offset_t cur = 0; kr == KERN_SUCCESS && cur < length; cur += PAGE_SIZE) {
++		int idx = (int)(cur / PAGE_SIZE);
++		if (!upl_page_present(upl_pl, idx)) {
++			continue;
++		}
++		ppnum_t dst_pnum = (ppnum_t)upl_phys_page(upl_pl, idx);
++		char *dst = (char *)phystokv((pmap_paddr_t)dst_pnum << PAGE_SHIFT);
++		vm_object_offset_t off = pager->srp_backing_offset + offset + cur;
++		struct ydk_sr_cs *c;
++		if (off < si->si_start || off >= si->si_end) {
++			/* outside of the sliding range: the file's contents */
++			have = (vm_object_offset_t)-1;
++			c = &cs[0];
++			kr = ydk_sr_source_page(pager->srp_backing_object, off, fault_info, dst, c);
++			shared_region_pager_copied++;
++		} else {
++			vm_object_offset_t base = si->si_start + (off - si->si_start) / unit * unit;
++			if (base != have) {
++				have = (vm_object_offset_t)-1;
++				for (uint32_t q = 0; q < unit / PAGE_SIZE && kr == KERN_SUCCESS; q++) {
++					if (base + q * PAGE_SIZE < si->si_end) {
++						kr = ydk_sr_source_page(pager->srp_backing_object, base + q * PAGE_SIZE, fault_info,
++						    buf + q * PAGE_SIZE, &cs[q]);
++					} else {
++						bzero(buf + q * PAGE_SIZE, PAGE_SIZE);
++					}
++				}
++				if (kr == KERN_SUCCESS &&
++				    vm_shared_region_slide_page(si, (vm_offset_t)buf, base - si->si_start + si->si_slid_address,
++				    (uint32_t)((base - si->si_start) / unit), 0) != KERN_SUCCESS) {
++					shared_region_pager_slid_error++;
++					kr = KERN_MEMORY_ERROR;
++				}
++				if (kr != KERN_SUCCESS) {
++					break;
++				}
++				have = base;
++			}
++			c = &cs[(off - base) / PAGE_SIZE];
++			bcopy(buf + (off - base), dst, PAGE_SIZE);
++			shared_region_pager_slid++;
++		}
++		if (kr == KERN_SUCCESS) {
++			UPL_SET_CS_VALIDATED(upl_pl, idx, c->validated);
++			UPL_SET_CS_TAINTED(upl_pl, idx, c->tainted);
++			UPL_SET_CS_NX(upl_pl, idx, c->nx);
++		}
++	}
++	kfree_data(buf, unit);
++	return kr;
++}
++#endif
++
+ /*
+  * shared_region_pager_data_request()
+  *
+@@ -581,6 +740,12 @@
+ 	 */
+ 	upl_pl = UPL_GET_INTERNAL_PAGE_LIST(upl);
+ 	pl_count = length / PAGE_SIZE;
++#if defined(YDK_XNU_USER)
++	if (slide_info_page_size > PAGE_SIZE) {
++		retval = ydk_sr_fill_large_units(pager, offset, length, upl_pl, &fault_info, slide_info_page_size);
++		goto done;
++	}
++#endif
+ 	for (cur_offset = 0;
+ 	    retval == KERN_SUCCESS && cur_offset < length;
+ 	    cur_offset += PAGE_SIZE) {

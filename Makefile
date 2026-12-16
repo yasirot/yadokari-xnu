@@ -58,10 +58,18 @@ $(NET_DLLS): build/%: $(SLIRP_PREFIX)/bin/%
 
 # ユーザーのプロセス (ydkd-xnu が起動する)。Windows のヒープとスタックを 4GB より下 (Mach-O の __PAGEZERO の中) に
 # 置かせるため high-entropy-va を外し、image も高い所に固定する
-build/ydkproc.exe: src/ydkproc/main.c src/ydkd-xnu/ushared.h src/ydkd-xnu/rzcount.h src/xnu-arch/include/ydk_xnu/host.h \
+build/ydkproc.exe: src/ydkproc/main.c src/ydkproc/a64run.c src/ydkproc/a64run.h src/a64/a64.h src/a64/fp.h src/a64/interp.c src/a64/simd.c src/a64/jit.c src/a64/jit.h src/a64/jit_int.h src/a64/jit_asm.h src/a64/jit_simd.h src/a64/aot.c src/ydkd-xnu/ushared.h src/ydkd-xnu/rzcount.h src/xnu-arch/include/ydk_xnu/host.h \
 		src/ydkd-xnu/gstramp.c src/ydkd-xnu/gstramp.h src/core/x86dec.c src/core/x86dec.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) -o $@ src/ydkproc/main.c src/ydkd-xnu/gstramp.c src/core/x86dec.c -Wl,--disable-dynamicbase,--disable-high-entropy-va,--image-base=0x7f0000000000
+	$(CC) $(CFLAGS) -mcx16 -c src/a64/interp.c -o build/a64-interp.o
+	$(CC) $(CFLAGS) -mfma -msse4.1 -frounding-math -Wno-unused-function -c src/a64/simd.c -o build/a64-simd.o
+	$(CC) $(CFLAGS) -c src/a64/jit.c -o build/a64-jit.o
+	$(CC) $(CFLAGS) -Wno-unused-function -c src/a64/aot.c -o build/a64-aot.o
+	$(CC) $(CFLAGS) -o $@ src/ydkproc/main.c src/ydkproc/a64run.c build/a64-interp.o build/a64-simd.o build/a64-jit.o build/a64-aot.o src/ydkd-xnu/gstramp.c src/core/x86dec.c -Wl,--disable-dynamicbase,--disable-high-entropy-va,--image-base=0x7f0000000000
+
+# arm64 のプログラムを前もって変換する道具 (src/a64/aottool.c)。build/ydkproc.exe と同じ jit.o を使う (違えば AOT のファイルが空に戻る)
+build/a64aot.exe: build/ydkproc.exe src/a64/aottool.c
+	$(CC) $(CFLAGS) -Wno-unused-function -o $@ src/a64/aottool.c build/a64-interp.o build/a64-simd.o build/a64-jit.o build/a64-aot.o
 
 # ランチャー (src/launcher)。引数なしは GUI、引数ありはコマンド (--print-args、start、stop、status)。ydkd-xnu.exe を直に
 # 起こす (start-macos.ps1 と play.ps1 の -InstallStage3 の道を C に移した。APFS の読みは apfs.c、exp/stage3/apfsr.py と同じ)
@@ -99,3 +107,9 @@ test-gstramp:
 	bash tests/gstramp/run.sh
 
 .PHONY: test-gstramp
+
+# arm64 のインタプリタの答え合わせ (internal/design/arm64.md の段 0)
+test-a64:
+	bash tests/a64/run.sh
+
+.PHONY: test-a64

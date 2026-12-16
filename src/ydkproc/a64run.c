@@ -1,0 +1,531 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * ydkproc: arm64 のプロセスのスレッドを、JIT とインタプリタ (src/a64) で走らせる (internal/design/arm64.md の段 1、段 2、段 5)。
+ * 環境変数: YDK_A64_JIT=0 でインタプリタだけ、YDK_A64_AOT=<ファイル> で変換したものを取っておく、YDK_A64_STAT=1 で終わりに数を出す。
+ *
+ * XNU からは、このスレッドも x86_64 のスレッドに見える。rip と rsp には、いつも arm64 の pc と sp を入れて渡す:
+ * - svc: x16 と x0〜x5 を x86_64 の syscall の形 (rax、rdi、rsi、rdx、r10、r8、r9) に写して枠に書き、いつもの往復をする。
+ *   答えは rax、rdx、CF から x0、x1、NZCV の C に戻す (Mach のトラップは x0 だけで、フラグは変えない)
+ * - メモリのフォルト: インタプリタが触って起きた例外を VEH が渡す。rip が変わらずに戻れば、ホストの例外の所から続ける (main.c の
+ *   host_wait)。インタプリタは、命令がメモリを触り終えるまでレジスタを変えないので、その時の cpu がフォルトの時の正しい状態
+ *   JIT のコードの中なら、a64_jit_fault が例外の CONTEXT と命令の表から cpu を揃える
+ * - 止める頼み (uproc_stop): 走っている途中ではレジスタが揃わないので、インタプリタは A64_CHUNK 命令ごとに、JIT のコードは後ろ向きの
+ *   分岐などで枠の a64_stop を見て、自分から渡す (YDK_UEV_STOP。XNU は AST だけを処理する)
+ *
+ * シグナル: XNU の x86_64 の sendsig が、ゲストのスタックに x86_64 の ucontext / mcontext を積み、rip を _sigtramp に、引数を rdi〜r9 に
+ * 入れて戻す。引数の並びは arm64 と同じなので x0〜x5 に写し、mcontext だけを arm64 の形で作って ucontext から指させる。sigreturn の時に
+ * x86_64 の mcontext へ指し直して渡し (シグナルのマスクと印の確かめは XNU がする)、レジスタは arm64 の mcontext から戻す。
+ *
+ * fork: 子に写るのはゲストのメモリと x86_64 のレジスタだけなので、渡す前に全部の状態を自分のスタックの下に書き、その番地を rbx で渡す。
+ *
+ * まだ無いもの: thread_get_state / thread_set_state の arm64 の形、例外のポートに渡す状態。
+ */
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <io.h>
+#include <string.h>
+#include <stddef.h>
+#include <intrin.h>
+#include "../ydkd-xnu/ushared.h"
+#include "../a64/jit.h"
+#include "a64run.h"
+
+#define CF 1u
+#define COMM_X86 0x7FFFFFE00000ull /* x86_64 の commpage (osfmk/i386/cpu_capabilities.h) */
+#define A64_CHUNK 4096             /* 止める頼みを見る間隔 (命令) */
+#define FORK_M1 0x59444b4136344631ull
+#define FORK_M2 0x9e3779b97f4a7c15ull
+
+enum { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13 };
+
+/* ゲストの構造 */
+struct g_uctx { /* struct __darwin_ucontext64 (どちらの CPU でも同じ) */
+	int32_t onstack;
+	uint32_t sigmask;
+	uint64_t ss_sp, ss_size;
+	int32_t ss_flags, pad;
+	uint64_t link, mcsize, mcontext;
+};
+struct g_x86_mc { /* struct __darwin_mcontext64 (x86_64) の頭 */
+	uint16_t trapno, cpu;
+	uint32_t err;
+	uint64_t faultvaddr;
+	uint64_t rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp, r8, r9, r10, r11, r12, r13, r14, r15, rip, rflags, cs, fs, gs;
+};
+struct g_arm_mc { /* struct __darwin_mcontext64 (arm64): es、ss、ns */
+	uint64_t far_;
+	uint32_t esr, exception;
+	uint64_t x[29], fp, lr, sp, pc;
+	uint32_t cpsr, flags;
+	union a64_v v[32];
+	uint32_t fpsr, fpcr, pad[2];
+};
+_Static_assert(sizeof(struct g_uctx) == 56 && offsetof(struct g_uctx, mcontext) == 48, "ucontext");
+_Static_assert(offsetof(struct g_x86_mc, rip) == 16 + 128, "x86 mcontext");
+_Static_assert(sizeof(struct g_arm_mc) == 816 && offsetof(struct g_arm_mc, v) == 288, "arm64 mcontext");
+
+#define PEND_N 8
+#define SIGREC_N 64
+struct a64_thr {
+	struct a64_jthr j;  /* j.cpu: いつも「今戻るならここから」の状態 (JIT のコードの中では、例外の時に揃える) */
+	volatile int busy;  /* 1: a64_run の外 (この中のフォルトでシグナルが来たら、途中で捨てずに pend に積む) */
+	int npend;
+	struct ydk_uregs pend[PEND_N];
+	/* 積んだシグナルの ucontext と、XNU の作った mcontext の組 (sigreturn で指し直す)。longjmp で抜けた分は古い順に上書きする */
+	struct {
+		uint64_t uctx, mc, mcsize;
+	} rec[SIGREC_N];
+	unsigned nrec;
+};
+static struct a64_thr *thr[YDK_USLOTS];
+static int jit_on = -1, stat_on; /* jit_on: -1 はまだ決めていない */
+#define JIT_AT 0x7e0000000000ull   /* 置き場。ydkproc の image (0x7f0000000000) の下で、ゲストは使わない */
+#define JIT_SIZE ((size_t)1 << 30)
+
+/* XNU の mach_absolute_time (x86_64 の libsyscall と同じく commpage の rtc_nanotime から)。プロセスをまたぐ時刻なので同じ値にする */
+static uint64_t abs_time(void)
+{
+	const volatile uint8_t *p = (const volatile uint8_t *)COMM_X86;
+	for (;;) {
+		uint32_t gen = *(const volatile uint32_t *)(p + 0x68);
+		uint64_t base = *(const volatile uint64_t *)(p + 0x50), ns = *(const volatile uint64_t *)(p + 0x60);
+		uint32_t scale = *(const volatile uint32_t *)(p + 0x58), shift = *(const volatile uint32_t *)(p + 0x5c);
+		_mm_lfence();
+		uint64_t t = __rdtsc();
+		_mm_lfence();
+		if (gen && *(const volatile uint32_t *)(p + 0x68) == gen)
+			return ns + (uint64_t)(((unsigned __int128)((t - base) << (shift & 63)) * scale) >> 32);
+		_mm_pause();
+	}
+}
+
+static void __attribute__((noreturn)) give_up(int idx, const char *why)
+{
+	const struct a64_cpu *c = &thr[idx]->j.cpu;
+	fprintf(stderr, "ydkproc: arm64: %s (pc %#llx、命令 %08x、x16 %#llx、戻された rip %#llx)\n", why, (unsigned long long)c->pc, c->insn,
+		(unsigned long long)c->x[16], (unsigned long long)ydk_slot(idx)->regs.rip);
+	fflush(stderr);
+	TerminateProcess(GetCurrentProcess(), 3);
+	for (;;)
+		Sleep(INFINITE);
+}
+
+/* main.c の VEH から: インタプリタの中で起きたフォルトを渡す前に、レジスタを arm64 の pc と sp にする */
+void ydk_a64_fill(int idx, struct ydk_uregs *r, const void *context)
+{
+	struct a64_thr *t = thr[idx];
+	if (!t->busy)
+		a64_jit_fault(&t->j, context);
+	if (t->npend) { /* シグナルを受けた後の片付けの途中: XNU から見た今の場所は、最後に向けられた所 */
+		*r = t->pend[t->npend - 1];
+		return;
+	}
+	uint64_t gs = r->gsbase;
+	memset(r, 0, sizeof *r);
+	r->rip = t->j.cpu.pc;
+	r->gpr[RSP] = t->j.cpu.sp;
+	r->rflags = 0x202;
+	r->gsbase = gs;
+}
+
+/* main.c の host_wait から: フォルトの答えを見る。1: ホストの例外の所から続ける、0: シグナルを始める (ydk_a64_enter) */
+int ydk_a64_resume(int idx)
+{
+	struct a64_thr *t = thr[idx];
+	const struct ydk_uregs *r = &ydk_slot(idx)->regs;
+	uint64_t pc = t->npend ? t->pend[t->npend - 1].rip : t->j.cpu.pc, sp = t->npend ? t->pend[t->npend - 1].gpr[RSP] : t->j.cpu.sp;
+	if (r->rip == pc && r->gpr[RSP] == sp)
+		return 1;
+	if (t->npend == PEND_N)
+		give_up(idx, "片付けの途中に来たシグナルが多すぎる");
+	t->pend[t->npend++] = *r;
+	return t->busy; /* busy なら片付けを終えてから (drain) */
+}
+
+/* 枠に書いてあるものを XNU に渡し、答えを待つ。レジスタは、ほかの項目を書いた *r を使う */
+static struct ydk_uregs trip(int idx, const struct ydk_uregs *r, uint32_t kind, uint32_t code)
+{
+	struct ydk_uslot *s = ydk_slot(idx);
+	uint64_t gs = s->regs.gsbase;
+	s->regs = *r;
+	s->regs.gsbase = gs;
+	s->regs.rflags = 0x202;
+	s->kind = kind;
+	s->code = code;
+	s->addr = s->err = 0;
+	ydk_slot_post(idx);
+	ydk_slot_wait(idx);
+	if (s->fresh_fp) { /* このスレッドは終わり (bsdthread_terminate など)、器を新しいスレッドが使う */
+		s->fresh_fp = 0;
+		ydk_a64_enter(idx, ydk_hstack(idx), 1);
+	}
+	return s->regs;
+}
+
+static void sys_result(struct a64_cpu *c, int mach, uint64_t rax, uint64_t rdx, uint64_t rflags)
+{
+	c->x[0] = rax;
+	if (!mach) {
+		c->x[1] = rdx;
+		c->nzcv = rflags & CF ? A64_C : 0;
+	}
+}
+
+/* r: XNU がシグナルのハンドラーへ向けたレジスタ。止められた所の状態は t->j.cpu */
+static void signal_frame(int idx, const struct ydk_uregs *r)
+{
+	struct a64_thr *t = thr[idx];
+	struct a64_cpu *c = &t->j.cpu;
+	struct g_uctx *u = (struct g_uctx *)(uintptr_t)r->gpr[R8];
+	struct g_arm_mc mc;
+	const struct a64_cpu was = *c;
+	uint64_t sp = (r->gpr[RSP] - sizeof mc) & ~15ull;
+	/* ここから先の「今の場所」はハンドラーの入口。下の書き込みのフォルトで次のシグナルが来ても、その上に積まれる */
+	c->pc = r->rip;
+	c->sp = sp;
+	c->x[0] = r->gpr[RDI];
+	c->x[1] = r->gpr[RSI];
+	c->x[2] = r->gpr[RDX];
+	c->x[3] = r->gpr[RCX];
+	c->x[4] = r->gpr[R8];
+	c->x[5] = r->gpr[R9];
+	c->ex_size = 0;
+	const struct g_x86_mc *xm = (const struct g_x86_mc *)(uintptr_t)u->mcontext;
+	memset(&mc, 0, sizeof mc);
+	mc.far_ = xm->faultvaddr;
+	switch (xm->trapno) {
+	case 14: mc.esr = 0x92000007u | (xm->err & 2 ? 0x40 : 0); break; /* データの変換フォルト (EL0)、書きなら WnR */
+	case 3: mc.esr = 0xf2000000u | (was.insn >> 5 & 0xffff); break;  /* brk */
+	case 6: mc.esr = 0x02000000u; break;
+	}
+	memcpy(mc.x, was.x, sizeof mc.x);
+	mc.fp = was.x[29];
+	mc.lr = was.x[30];
+	mc.sp = was.sp;
+	mc.pc = was.pc;
+	mc.cpsr = was.nzcv;
+	memcpy(mc.v, was.v, sizeof mc.v);
+	mc.fpsr = was.fpsr;
+	mc.fpcr = was.fpcr;
+	unsigned k = t->nrec++ % SIGREC_N;
+	t->rec[k].uctx = r->gpr[R8];
+	t->rec[k].mc = u->mcontext;
+	t->rec[k].mcsize = u->mcsize;
+	memcpy((void *)(uintptr_t)sp, &mc, sizeof mc);
+	u->mcontext = sp;
+	u->mcsize = sizeof mc;
+}
+/* 片付けの途中に来たシグナルを、来た順に積む */
+static void drain(int idx)
+{
+	struct a64_thr *t = thr[idx];
+	while (t->npend) {
+		struct ydk_uregs r = t->pend[0];
+		/* 積んでいる間のフォルトも pend の最後の場所を XNU に見せるので、終わってから詰める */
+		struct a64_cpu *c = &t->j.cpu;
+		if (t->npend == 1) {
+			t->npend = 0;
+			signal_frame(idx, &r);
+		} else {
+			signal_frame(idx, &r);
+			for (int i = 1; i < t->npend; i++)
+				t->pend[i - 1] = t->pend[i];
+			t->npend--;
+		}
+		(void)c;
+	}
+}
+
+/*
+ * 戻り先が変わっていた時: シグナルか、XNU がスレッドの状態をまるごと入れ替えたか (pthread.kext が作業スレッドを使い回す時。
+ * workq_kernreturn から戻らずに、_start_wqthread から次の仕事を始める)。sendsig は ucontext (r8) をスタックの頭のすぐ上に積む。
+ * 作業スレッドの r8 は印のビットなので、スタックの中を指さない
+ */
+static int is_signal(const struct ydk_uregs *r)
+{
+	return r->gpr[R8] - r->gpr[RSP] < 0x2000;
+}
+
+/* 枠のレジスタから始める (最初のスレッド、pthread の作ったスレッド、作業スレッド)。引数の並びは x86_64 と arm64 で同じ */
+static void start_state(struct a64_cpu *c, const struct ydk_uregs *r)
+{
+	c->pc = r->rip;
+	/* sp は揃えない: 最初のスレッドでは引数の並びの頭で、8 の倍数のことがある (本物と同じく dyld の入口が揃える) */
+	c->sp = r->gpr[RSP];
+	c->x[0] = r->gpr[RDI];
+	c->x[1] = r->gpr[RSI];
+	c->x[2] = r->gpr[RDX];
+	c->x[3] = r->gpr[RCX];
+	c->x[4] = r->gpr[R8];
+	c->x[5] = r->gpr[R9];
+	c->tpidrro_el0 = r->gsbase;
+	c->ex_size = 0;
+}
+
+/* 往復の後。r0 は渡した rip (変わっていなければ、ふつうに戻った)。1: ふつうに戻った、0: シグナルを積んだか、別の状態で始めた */
+static int after(int idx, const struct ydk_uregs *r, uint64_t r0)
+{
+	if (r->rip == r0 && r->gpr[RSP] == thr[idx]->j.cpu.sp)
+		return 1;
+	if (is_signal(r))
+		signal_frame(idx, r);
+	else
+		start_state(&thr[idx]->j.cpu, r);
+	return 0;
+}
+
+static void do_sigreturn(int idx, struct a64_cpu *c, uint64_t next)
+{
+	struct a64_thr *t = thr[idx];
+	struct g_uctx *u = (struct g_uctx *)(uintptr_t)c->x[0];
+	int k = -1;
+	for (unsigned i = 1; i <= SIGREC_N && i <= t->nrec && k < 0; i++)
+		if (t->rec[(t->nrec - i) % SIGREC_N].uctx == c->x[0])
+			k = (int)((t->nrec - i) % SIGREC_N);
+	struct ydk_uregs q = {.gpr = {[RAX] = 0x2000000 | 184, [RDI] = c->x[0], [RSI] = c->x[1], [RDX] = c->x[2], [RSP] = c->sp}, .rip = next};
+	if (k < 0) { /* 知らない ucontext: XNU に断らせる */
+		struct ydk_uregs r = trip(idx, &q, YDK_UEV_SYSCALL, 0);
+		if (after(idx, &r, next))
+			sys_result(c, 0, r.gpr[RAX], r.gpr[RDX], r.rflags);
+		return;
+	}
+	struct g_arm_mc mc;
+	memcpy(&mc, (const void *)(uintptr_t)u->mcontext, sizeof mc);
+	struct g_x86_mc *xm = (struct g_x86_mc *)(uintptr_t)t->rec[k].mc;
+	uint64_t armmc = u->mcontext;
+	u->mcontext = t->rec[k].mc;
+	u->mcsize = t->rec[k].mcsize;
+	xm->rip = mc.pc;
+	xm->rsp = mc.sp;
+	struct ydk_uregs r = trip(idx, &q, YDK_UEV_SYSCALL, 0);
+	if (r.rip == next && r.gpr[RSP] == c->sp && (r.rflags & CF)) { /* 断られた */
+		u->mcontext = armmc;
+		u->mcsize = sizeof mc;
+		sys_result(c, 0, r.gpr[RAX], r.gpr[RDX], r.rflags);
+		return;
+	}
+	memcpy(c->x, mc.x, sizeof mc.x);
+	c->x[29] = mc.fp;
+	c->x[30] = mc.lr;
+	c->sp = mc.sp;
+	c->pc = mc.pc;
+	c->nzcv = mc.cpsr & 0xf0000000u;
+	memcpy(c->v, mc.v, sizeof mc.v);
+	c->fpsr = mc.fpsr;
+	c->fpcr = mc.fpcr;
+	c->ex_size = 0;
+	(void)after(idx, &r, mc.pc); /* 戻る途中で次のシグナルが来ていれば、その上に積む */
+}
+
+/* 終わる前 (exit、exec): 変換したものを取っておき、数を出す */
+static void leaving(void)
+{
+	if (!jit_on)
+		return;
+	a64_aot_save();
+	if (stat_on)
+		a64_jit_print(stderr);
+}
+/* 番地の中身が入れ替わりうる呼び出しの後: そこのコードの変換を捨てる (IC IVAU は出ない) */
+static void remapped(int64_t n, const uint64_t *x, const struct a64_cpu *c)
+{
+	uint64_t va = 0, len = 0;
+	switch (n) {
+	case 73: case 489: va = x[0]; len = x[1]; break;                  /* munmap、mremap_encrypted */
+	case 197: va = c->x[0]; len = c->nzcv & A64_C ? 0 : x[1]; break;  /* mmap */
+	case -12: va = x[1]; len = x[2]; break;                           /* mach_vm_deallocate */
+	case -10: case -15:                                               /* mach_vm_allocate、mach_vm_map */
+		if (c->x[0] == 0) {
+			va = *(const uint64_t *)(uintptr_t)x[1];
+			len = x[2];
+		}
+		break;
+	}
+	if (len)
+		a64_jit_inval(va, len);
+}
+
+static void svc(int idx, struct a64_cpu *c)
+{
+	uint64_t next = c->pc; /* もう svc の次 */
+	int64_t n = (int32_t)c->x[16]; /* XNU は w16 を見る */
+	uint64_t nr;
+	int mach = 0;
+	if ((uint32_t)n == 0x80000000u && c->x[3] == 2) { /* cthread self を決める。XNU にも知らせる (thread_fast_set_cthread_self64) */
+		nr = 0x3000003;
+		c->tpidrro_el0 = c->x[0];
+		mach = 1;
+	} else if ((uint32_t)n == 0x80000000u && c->x[3] == 3) {
+		c->x[0] = c->tpidrro_el0;
+		return;
+	} else if ((uint32_t)n == 0x80000000u) {
+		c->pc = next - 4;
+		struct ydk_uregs q = {.gpr = {[RSP] = c->sp}, .rip = c->pc}, r = trip(idx, &q, YDK_UEV_EXCEPTION, 6);
+		(void)after(idx, &r, c->pc);
+		return;
+	} else if (n == -3) {
+		c->x[0] = abs_time();
+		return;
+	} else if (n == -4) {
+		c->x[0] = abs_time() + *(const volatile uint64_t *)(COMM_X86 + 0xc0);
+		return;
+	} else if (n == 184 && (uint32_t)c->x[1] != 0x40000000u && (uint32_t)c->x[1] != 0x80000000u) {
+		do_sigreturn(idx, c, next);
+		return;
+	} else if (n < 0) {
+		nr = 0x1000000u | (uint32_t)-n;
+		mach = 1;
+	} else {
+		nr = 0x2000000u | (uint32_t)n;
+	}
+	uint64_t sp = c->sp;
+	if (n != 2 && n != 66) {
+		/* x86_64 の syscall は 7 個目からの引数を rsp + 8 から読む (arm64 は x6〜x8)。red zone の下に置き、rsp をそこに見せる */
+		sp = (sp - 128 - 32) & ~15ull;
+		uint64_t more[4] = {0, c->x[6], c->x[7], c->x[8]};
+		memcpy((void *)(uintptr_t)sp, more, sizeof more);
+	}
+	struct ydk_uregs q = {.gpr = {[RAX] = nr, [RDI] = c->x[0], [RSI] = c->x[1], [RDX] = c->x[2], [R10] = c->x[3], [R8] = c->x[4], [R9] = c->x[5], [RSP] = sp, [RCX] = next, [R11] = 0x202}, .rip = next};
+	if (n == 2 || n == 66) { /* fork、vfork */
+		uint64_t at = (c->sp - 128 - sizeof *c) & ~63ull;
+		memcpy((void *)(uintptr_t)at, c, sizeof *c);
+		q.gpr[RBX] = at;
+		q.gpr[R12] = FORK_M1;
+		q.gpr[R13] = FORK_M2;
+	}
+	if (n == 1 || n == 59 || n == 244)
+		leaving();
+	const uint64_t x[4] = {c->x[0], c->x[1], c->x[2], c->x[3]};
+	struct ydk_uregs r = trip(idx, &q, YDK_UEV_SYSCALL, 0);
+	if (r.gpr[RSP] == sp && r.rip == next) {
+		sys_result(c, mach, r.gpr[RAX], r.gpr[RDX], r.rflags);
+		if (jit_on)
+			remapped(n, x, c);
+	} else if (r.gpr[RSP] == sp && r.rip == next - 2) { /* やり直し (x86 の syscall は 2 バイト): svc からもう一度 */
+		c->pc = next - 4;
+	} else if (!is_signal(&r)) {
+		start_state(c, &r);
+	} else { /* シグナル。syscall の答えは、XNU が積んだ「止められた所」のレジスタの中 */
+		const struct g_x86_mc *xm = (const struct g_x86_mc *)(uintptr_t)((const struct g_uctx *)(uintptr_t)r.gpr[R8])->mcontext;
+		if (xm->rip == next - 2)
+			c->pc = next - 4;
+		else
+			sys_result(c, mach, xm->rax, xm->rdx, xm->rflags);
+		signal_frame(idx, &r);
+	}
+}
+
+static void __attribute__((noreturn)) a64_loop(int idx)
+{
+	struct a64_thr *t = thr[idx];
+	struct a64_cpu *c = &t->j.cpu;
+	struct ydk_uslot *s = ydk_slot(idx);
+	for (;;) {
+		drain(idx);
+		t->busy = 0;
+		__atomic_signal_fence(__ATOMIC_SEQ_CST);
+		enum a64_stop st = jit_on ? a64_jit_run(&t->j) : a64_run(c, A64_CHUNK);
+		__atomic_signal_fence(__ATOMIC_SEQ_CST);
+		t->busy = 1;
+		uint32_t code;
+		switch (st) {
+		case A64_SVC:
+			svc(idx, c);
+			break;
+		case A64_LIMIT:
+			break;
+		case A64_BRK: code = 3; goto exc;    /* T_INT3 */
+		case A64_ALIGN:
+			fprintf(stderr, "ydkproc: arm64: 揃っていない番地 (命令 %08x、pc %#llx、sp %#llx、x0 %#llx、x1 %#llx、x8 %#llx)\n", c->insn, (unsigned long long)c->pc,
+				(unsigned long long)c->sp, (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[8]);
+			code = 13; goto exc; /* T_GENERAL_PROTECTION */
+		default:
+			fprintf(stderr, "ydkproc: arm64: 知らない命令 %08x (pc %#llx)\n", c->insn, (unsigned long long)c->pc);
+			code = 6; /* T_INVALID_OPCODE → SIGILL */
+		exc: {
+			struct ydk_uregs q = {.gpr = {[RSP] = c->sp}, .rip = c->pc}, r = trip(idx, &q, YDK_UEV_EXCEPTION, code);
+			(void)after(idx, &r, c->pc); /* 向きが変わらなければ、同じ命令をもう一度 (本物と同じ) */
+			break;
+		}
+		}
+		if (s->a64_stop && InterlockedExchange((volatile LONG *)&s->a64_stop, 0)) {
+			struct ydk_uregs q = {.gpr = {[RSP] = c->sp}, .rip = c->pc}, r = trip(idx, &q, YDK_UEV_STOP, 0);
+			(void)after(idx, &r, c->pc);
+		}
+	}
+}
+
+/* インタプリタのスタックの上で: 初めてなら枠のレジスタからスレッドを作り、フォルトの後のシグナルなら (drain が) フレームを積んで走る */
+static void __attribute__((noreturn, used)) a64_entry(int idx, int first)
+{
+	struct a64_thr *t = thr[idx];
+	struct a64_cpu *c = &t->j.cpu;
+	t->busy = 1;
+	a64_jit_abandon(&t->j);
+	if (first) {
+		const struct ydk_uregs r = ydk_slot(idx)->regs; /* 下のフォルトで枠は書き換わる */
+		t->npend = 0;
+		t->nrec = 0;
+		a64_init(c);
+		c->pc = r.rip;
+		c->sp = r.gpr[RSP];
+		if (r.gpr[R12] == FORK_M1 && r.gpr[R13] == FORK_M2) { /* fork の子: 親が置いた状態から */
+			struct a64_cpu p;
+			memcpy(&p, (const void *)(uintptr_t)r.gpr[RBX], sizeof p);
+			*c = p;
+			c->pc = r.rip;
+			c->ex_size = 0;
+			sys_result(c, 0, r.gpr[RAX], r.gpr[RDX], r.rflags);
+		} else { /* 最初のスレッドと、pthread の作ったスレッド (引数の並びは x86_64 と同じ) */
+			start_state(c, &r);
+		}
+		c->counter = abs_time;
+		c->icache_inval = NULL;
+		if (jit_on)
+			a64_jit_thread(&t->j, &ydk_slot(idx)->a64_stop);
+	}
+	a64_loop(idx);
+}
+
+/*
+ * ホストのスタックの上端 hstack の下は host_wait が使う (フォルトのたびに頭から) ので、インタプリタは YDK_A64_STACK_GAP だけ下で走る。
+ * first が 0 (シグナル) の時は、前のインタプリタの枠を捨てて頭から (状態は cpu に揃っている)
+ */
+void __attribute__((noreturn)) ydk_a64_enter(int idx, uint64_t hstack, int first)
+{
+	if (!thr[idx])
+		thr[idx] = VirtualAlloc(NULL, sizeof(struct a64_thr), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	if (!thr[idx]) {
+		fprintf(stderr, "ydkproc: arm64: 状態の置き場を取れない\n");
+		TerminateProcess(GetCurrentProcess(), 3);
+	}
+	if (jit_on < 0) { /* 最初のスレッド */
+		/* コンソール無しで起こされると stderr の FILE がどこにもつながっていない (fd 2 は main.c が ydkd-xnu の stderr の写しにしてある) */
+		if (_fileno(stderr) < 0 && freopen("NUL", "w", stderr))
+			_dup2(2, _fileno(stderr)), setvbuf(stderr, NULL, _IONBF, 0);
+		const char *e = getenv("YDK_A64_JIT");
+		int on = e && *e == '0' ? 0 : a64_jit_init(JIT_AT, JIT_SIZE);
+		if (!on && !(e && *e == '0')) {
+			fprintf(stderr, "ydkproc: arm64: JIT を始められない (%lu)。インタプリタで走る\n", GetLastError());
+			fflush(stderr);
+		}
+		e = getenv("YDK_A64_STAT");
+		stat_on = e && *e && *e != '0';
+		a64_jit_count = stat_on && *e == '2';
+		e = getenv("YDK_A64_BISECT");
+		if (e && strchr(e, '-')) {
+			a64_jit_lo = (uint32_t)strtoul(e, NULL, 0);
+			a64_jit_hi = (uint32_t)strtoul(strchr(e, '-') + 1, NULL, 0);
+		}
+		e = getenv("YDK_A64_AOT");
+		if (on && e && *e)
+			a64_aot_open(e, 0);
+		jit_on = on;
+	}
+	uint64_t sp = ((hstack - YDK_A64_STACK_GAP) & ~(uint64_t)15) - 40;
+	__asm__ volatile("movq %0, %%rsp\n\tjmp a64_entry" : : "r"(sp), "c"(idx), "d"(first) : "memory");
+	__builtin_unreachable();
+}

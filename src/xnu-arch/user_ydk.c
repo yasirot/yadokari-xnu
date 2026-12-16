@@ -919,6 +919,66 @@ upmap_slot_of(pmap_t pmap)
 
 static bool ydk_veh_for_self(void);
 
+/*
+ * arm64 のプロセス (internal/design/arm64.md)。起動の引数 ydk_a64=1 の時だけ。許すのは ydk_a64_ok=名前,名前 に挙げたファイル名だけ
+ * (全部に許すと、今は EBADARCH ですぐ失敗している arm64e だけのプログラムまで動き出す)。パッチ 0047 が exec の時に聞く
+ */
+extern void proc_archinfo_kdp(void *p, cpu_type_t *cputype, cpu_subtype_t *cpusubtype);
+extern const char *vnode_getname(struct vnode *vp);
+extern void vnode_putname(const char *name);
+bool ydk_a64_on(void);
+bool
+ydk_a64_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("ydk_a64", &v, sizeof(v));
+		on = v != 0 && ydk_host->version >= 45 && ydk_host->uproc_create_ex != NULL;
+	}
+	return on > 0;
+}
+bool ydk_a64_exec_ok(struct vnode *vp);
+bool
+ydk_a64_exec_ok(struct vnode *vp)
+{
+	char list[256];
+	if (!ydk_a64_on() || vp == NULL || !PE_parse_boot_arg_str("ydk_a64_ok", list, sizeof(list))) {
+		return false;
+	}
+	list[sizeof(list) - 1] = 0;
+	const char *name = vnode_getname(vp);
+	if (name == NULL) {
+		return false;
+	}
+	size_t n = strlen(name);
+	bool ok = false;
+	for (const char *p = list; n != 0 && *p != 0 && !ok;) {
+		const char *e = p;
+		while (*e != 0 && *e != ',') {
+			e++;
+		}
+		ok = (size_t)(e - p) == n && strncmp(p, name, n) == 0;
+		p = *e != 0 ? e + 1 : e;
+	}
+	vnode_putname(name);
+	return ok;
+}
+/* 今のプロセスが arm64 か */
+bool ydk_a64_self(void);
+bool
+ydk_a64_self(void)
+{
+	cpu_type_t t = 0;
+	cpu_subtype_t st = 0;
+	void *p = get_bsdtask_info(current_task());
+	if (!ydk_a64_on() || p == NULL) {
+		return false;
+	}
+	proc_archinfo_kdp(p, &t, &st);
+	return t == CPU_TYPE_ARM64;
+}
+
 static int32_t
 upid_get(pmap_t pmap)
 {
@@ -933,7 +993,11 @@ upid_get(pmap_t pmap)
 	/* ホストのプロセスを作るのは時間がかかる (数十 ms) ので、錠の外で。ほかが先に作っていたら、こちらのは捨てる */
 	tl_note('T', 0, 0);
 	int use_veh = (ydk_host->trap_debug == 0) || (ydk_host->trap_debug == 2 && ydk_veh_for_self());
-	int32_t mine = (use_veh && ydk_host->version >= 40 && ydk_host->uproc_create_ex != NULL) ?
+	bool a64 = ydk_a64_self();
+	if (a64) {
+		use_veh = 0; /* 下の is_veh は「ゲストの rsp の下に例外の記録が積まれる」の意味。インタプリタはホストのスタックで走る */
+	}
+	int32_t mine = a64 ? ydk_host->uproc_create_ex(YDK_UCREATE_A64) : (use_veh && ydk_host->version >= 40 && ydk_host->uproc_create_ex != NULL) ?
 	    ydk_host->uproc_create_ex(YDK_UCREATE_VEH) : ydk_host->uproc_create();
 	tl_note('a', (uint64_t)mine, 0);
 	if (mine <= 0) {
@@ -1003,8 +1067,8 @@ static uint32_t fc_nsr;
 static void
 fc_note_sr_maps(const struct shared_file_mapping_slide_np *maps, uint32_t count, uint32_t slide)
 {
-	if (fc_nsr != 0) {
-		return; /* 最初の共有領域だけ (ほかのキャッシュは数えない) */
+	if (fc_nsr != 0 || (count != 0 && maps[0].sms_address < SHARED_REGION_BASE_X86_64)) {
+		return; /* 最初の x86_64 の共有領域だけ (ほかのキャッシュは数えない) */
 	}
 	for (uint32_t i = 0; i < count && i < FC_SRMAPS; i++) {
 		uint8_t k = (maps[i].sms_init_prot & VM_PROT_EXECUTE) ? 0 :
@@ -1686,6 +1750,9 @@ fa_anonymous(uint64_t va)
 {
 	if (va >= 0x7FF800000000ull) {
 		return false; /* 共有領域と commpage */
+	}
+	if (va - SHARED_REGION_BASE_ARM64 < SHARED_REGION_SIZE_ARM64 && ydk_a64_self()) {
+		return false; /* arm64 のプロセスの共有領域 */
 	}
 	uintptr_t vp = 0;
 	uint32_t vid = 0;
@@ -5460,6 +5527,8 @@ ydk_user_continue(void *param, wait_result_t wr)
 		kt_step(0);
 		pp_snapshot(u, th); /* ydk_protfault=1: VM_PROT_COPY の mach_vm_protect の前の PTE を控える */
 		ydk_syscall(state);
+	case YDK_UEV_STOP:
+		break; /* arm64 のプロセス: 下の thread_exception_return が AST を処理する */
 	case YDK_UEV_FAULT:
 		if (ev->code == 0x80000001u) {
 			/* VEH PAGE_GUARD スタッククッション tripwire: XNU の例外は起こさず戻りループで次の 64KB を先置きする */
@@ -5514,6 +5583,14 @@ ydk_user_continue(void *param, wait_result_t wr)
 			 * (12-09。iPad の SpringBoard の dispatch_assert_queue。todo の sbassert)。文字なら出す
 			 */
 			uexc_ascii("rbx の先", ev->regs.gpr[3], 160);
+		}
+		if (ev->code == T_INT3 && ydk_a64_self()) {
+			/*
+			 * arm64 の brk。user_trap は、rip の 1 つ前が int3 でなければ「もう消えた probe」とみてやり直させる (dtrace_user_probe)
+			 * ので通さない。下の %gs の真似も x86 の命令だけのもの
+			 */
+			i386_exception(EXC_BREAKPOINT, EXC_I386_BPT, 0);
+			break;
 		}
 		if (ev->code == T_INT3 && !ydk_dbg_site(ev->upid, ev->regs.rip - 1) &&
 		    (ydk_sidt_int3_emulate(ss) || ydk_gs_int3_emulate(current_thread(), ss))) {

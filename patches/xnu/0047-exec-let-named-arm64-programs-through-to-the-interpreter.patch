@@ -1,0 +1,138 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0047] exec: let named arm64 programs through to a user-mode XNU's interpreter
+
+A user-mode XNU on Windows can run an arm64 program in the interpreter of
+its host process (internal/design/arm64.md). To the kernel such a process
+is an x86_64 process: its rip and rsp hold the arm64 pc and sp, and its
+system calls arrive in the x86_64 form. What XNU refuses is the file.
+
+With YDK_XNU_USER defined:
+
+- exec_mach_imgact() asks the arch layer about a CPU_TYPE_ARM64 file.
+  Without the boot argument ydk_a64=1, or when the file name is not in
+  ydk_a64_ok, it fails with EBADARCH, as it did before. macOS 26 carries
+  arm64e-only programs (init_data_protection, init-exclavekit) that launchd
+  expects to fail that way on an Intel Mac.
+- parse_machfile() accepts the machine type after that, and a static
+  arm64 executable, as it accepts a static x86_64 one.
+- load_unixthread() turns an ARM_THREAD_STATE64 into the x86_64 state.
+
+This cannot live in the arch layer: the checks return before anything
+outside these files is called. Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-16.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2014,6 +2014,19 @@
+ 		goto bad;
+ 	}
+ grade:
++#if defined(YDK_XNU_USER)
++	if (imgp->ip_origcputype == CPU_TYPE_ARM64) {
++		/*
++		 * yadokari-xnu (patch 0047): arm64 programs run in an interpreter in the host process. Only the
++		 * programs named in the boot arguments, and only with ydk_a64=1; the rest fail here as before.
++		 */
++		extern bool ydk_a64_exec_ok(struct vnode *vp);
++		if (!ydk_a64_exec_ok(imgp->ip_vp)) {
++			error = EBADARCH;
++			goto bad;
++		}
++	} else
++#endif
+ 	if (!grade_binary(imgp->ip_origcputype, imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK,
+ 	    imgp->ip_origcpusubtype & CPU_SUBTYPE_MASK, TRUE)) {
+ 		error = EBADARCH;
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -1306,15 +1306,22 @@
+ 		result->csflags |= CS_NO_UNTRUSTED_HELPERS;
+ 	}
+ 
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu (patch 0047): exec_mach_imgact() has already decided whether this arm64 program may run */
++	extern bool ydk_a64_on(void);
++	bool ydk_a64 = header->cputype == CPU_TYPE_ARM64 && ydk_a64_on();
++#else
++	const bool ydk_a64 = false;
++#endif
+ 	/*
+ 	 *	Check to see if right machine type.
+ 	 */
+ 	if (((cpu_type_t)(header->cputype & ~CPU_ARCH_MASK) != (cpu_type() & ~CPU_ARCH_MASK))
+-	    ) {
++	    && !ydk_a64) {
+ 		return LOAD_BADARCH;
+ 	}
+ 
+-	if (!grade_binary(header->cputype,
++	if (!ydk_a64 && !grade_binary(header->cputype,
+ 	    header->cpusubtype & ~CPU_SUBTYPE_MASK,
+ 	    header->cpusubtype & CPU_SUBTYPE_MASK, TRUE)) {
+ 		return LOAD_BADARCH;
+@@ -1333,7 +1340,7 @@
+ 				return LOAD_FAILURE;
+ 			}
+ 			result->needs_dynlinker = TRUE;
+-		} else if (header->cputype == CPU_TYPE_X86_64) {
++		} else if (header->cputype == CPU_TYPE_X86_64 || ydk_a64) {
+ 			/* x86_64 static binaries allowed */
+ #if CONFIG_ROSETTA
+ 		} else if (imgp->ip_flags & IMGPF_ROSETTA) {
+@@ -3147,6 +3154,33 @@
+ 	if (tcp->cmdsize < sizeof(*tcp)) {
+ 		return LOAD_BADMACHO;
+ 	}
++#if defined(YDK_XNU_USER)
++	{
++		/*
++		 * yadokari-xnu (patch 0047): to this kernel an arm64 thread is an x86_64 thread whose rip and rsp hold the
++		 * arm64 pc and sp. ARM_THREAD_STATE64 is flavor 6 with 68 words: x0-x28, fp, lr, sp, pc, cpsr. No x86_64
++		 * program can start with flavor 6 (x86_EXCEPTION_STATE64), so this cannot take over a valid one.
++		 */
++		extern bool ydk_a64_on(void);
++		const uint32_t *w = (const uint32_t *)(tcp + 1);
++		uint64_t arm[34];
++		if (tcp->cmdsize == sizeof(*tcp) + 2 * sizeof(uint32_t) + sizeof(arm) && w[0] == 6 && w[1] == 68 && ydk_a64_on()) {
++			struct {
++				struct thread_command   tc;
++				uint32_t                flavor, count;
++				x86_thread_state64_t    ss;
++			} t = { 0 };
++			memcpy(arm, w + 2, sizeof(arm));
++			t.tc.cmd = tcp->cmd;
++			t.tc.cmdsize = sizeof(t);
++			t.flavor = x86_THREAD_STATE64;
++			t.count = x86_THREAD_STATE64_COUNT;
++			t.ss.rsp = arm[31];
++			t.ss.rip = arm[32];
++			return load_unixthread(&t.tc, thread, slide, is_x86_64_compat_binary, result);
++		}
++	}
++#endif
+ 	if (result->thread_count != 0) {
+ 		return LOAD_FAILURE;
+ 	}

@@ -163,6 +163,7 @@ struct uproc {
 	volatile LONG use_debug; /* プロセス単位のデバッガー接続状態 (YDK_TRAP=hybrid で切り離し後 0) */
 	volatile LONG want_veh;  /* YDK_TRAP=hybrid: 非 GUI / 非デバッグ対象プロセスなので VEH へ切り離す */
 	uint8_t hybrid_checked;
+	uint8_t a64; /* arm64 のプロセス (YDK_UCREATE_A64) */
 	/* 使い回しで持ち越した影のビューが、まだ今のプロセスのものと確かめ終わっていない (uproc_map がぶつかれば剥がす) */
 	volatile uint8_t warm_unconfirmed;
 	/*
@@ -2288,6 +2289,15 @@ int32_t uproc_create(void)
 /* 版 40: YDK_UCREATE_VEH なら YDK_TRAP=hybrid の VEH 専用作り置きプール (UP_SPARE_VEH) から返す */
 int32_t uproc_create_ex(uint32_t flags)
 {
+	if (flags & YDK_UCREATE_A64) {
+		/* 版 45: arm64 のプロセス。デバッガーなしで (例外はインタプリタの中で起き、VEH で受ける)、作り置きと使い回しはしない */
+		int32_t id = create_one(UP_READY, 0);
+		if (id > 0) {
+			up[id].a64 = 1;
+			up[id].sh->a64 = 1;
+		}
+		return id;
+	}
 	if (!(flags & YDK_UCREATE_VEH) || !trap_hybrid)
 		return uproc_create();
 	if (veh_spare_target > 0) {
@@ -4627,7 +4637,7 @@ static int uproc_reuse_can(struct uproc *u, int *from_kern_out, int *to_veh_out)
 	 * プロセス内の待ちに居ない (下の s->ulock_wait) なら待ちの数は 0 に戻っていて、残るのは「XNU へ通す」印だけ (遅い方へ
 	 * 倒れるだけで正しい)
 	 */
-	if (!u->proc || !u->sh || !u->busy_ok || u->rzc || u->dbgs_n || u->ndr ||
+	if (!u->proc || !u->sh || !u->busy_ok || u->rzc || u->dbgs_n || u->ndr || u->a64 ||
 	    u->dbg_req || u->want_veh || u->sh->mk_head != 0 ||
 	    (!to_veh && u->use_debug != (trap_debug ? 1 : 0))) {
 		InterlockedIncrement64(&perf_reuse_fail_misc);
@@ -6225,6 +6235,11 @@ static int32_t stop_locked(struct uproc *u, int32_t utid, struct ydk_uregs *regs
 		return 0;
 	if (s->ulock_wait)
 		InterlockedExchange((volatile LONG *)&s->ulock_abort, 1); /* YDK_ULOCK_LOCAL: WaitOnAddress から抜けて XNU へ戻させる */
+	if (u->a64) {
+		/* arm64: 走っている途中ではレジスタが揃わない。印を立て、インタプリタが自分から渡すのを待ってもらう */
+		InterlockedExchange((volatile LONG *)&s->a64_stop, 1);
+		return 0;
+	}
 	if (u->use_debug) {
 		/* デバッグのスレッドに頼む (届いている知らせを先に処理してから止める) */
 		u->dbg_req_utid = utid;

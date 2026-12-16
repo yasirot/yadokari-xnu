@@ -18,7 +18,7 @@
 
 #define YDK_SYSV __attribute__((sysv_abi))
 
-#define YDK_HOST_OPS_VERSION 44
+#define YDK_HOST_OPS_VERSION 46
 
 /* CPU の数の上限 (XNU の x86 の MAX_CPUS と同じ) */
 #define YDK_MAX_CPUS 64
@@ -59,6 +59,7 @@ struct ydk_uregs {
 /* ユーザーのスレッドから届いたトラップ (ydk_uevent の kind) */
 #define YDK_UEV_SYSCALL 1   /* syscall 命令 (書き換えた int3)。rip は syscall の次、rcx = rip、r11 = rflags にしてある */
 #define YDK_UEV_FAULT 2     /* ページフォルト。addr が番地、err が x86 の誤りの印 (T_PF_WRITE 2、T_PF_USER 4、T_PF_EXECUTE 0x10) */
+#define YDK_UEV_STOP 4      /* 版 46: arm64 のプロセスが、止める頼み (ustop が 0 を返した後) に応えて渡した。AST だけを処理する */
 #define YDK_UEV_EXCEPTION 3 /* そのほかの例外。code が x86 のトラップの番号 (T_INVALID_OPCODE など) */
 
 struct ydk_uevent {
@@ -392,6 +393,8 @@ struct ydk_host_ops {
 	 * デバッガーなし (VEH 専用) の作り置きプール (UP_SPARE_VEH) から ydkproc を返す
 	 */
 #define YDK_UCREATE_VEH 1u
+	/* 版 45: YDK_UCREATE_A64 は、arm64 のプロセスを走らせる ydkproc (internal/design/arm64.md) */
+#define YDK_UCREATE_A64 2u
 	int32_t (YDK_SYSV *uproc_create_ex)(uint32_t flags);
 	/*
 	 * 版 41 (12-14):

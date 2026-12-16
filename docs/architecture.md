@@ -169,6 +169,7 @@ XNU に渡す。
 | src/xnu-arch | XNU の arch 層 (ファイルシステム ydkhost、KDK の kext をロードしない時の MAC の方針 macf_ydk.c なども) |
 | src/kexts | 自前の kext |
 | src/core、src/darwin | 共通の部品 (x86 の命令のデコーダー、syscall の書き換え) と、初期の実験 (偽のカーネルで静的な Mach-O を動かす ydkxrun.exe) |
+| src/a64 | arm64 の命令のインタプリタ (作りかけ。ydkproc.exe に入っていて、起動の引数 `ydk_a64=1` で名指しした静的な実行ファイルだけを動かす) |
 | patches/xnu | XNU へのパッチ (APSL 2.0) |
 | patches/reims-vgpu | reims-vgpu へのパッチ (LGPL-3.0-or-later) |
 | tools/wsl | WSL2 の中のビルドのスクリプト (XNU、arch 層、kext、ユーザーランド、LLVM のパス) |

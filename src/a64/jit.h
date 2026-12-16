@@ -1,0 +1,69 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * arm64 のコードを x86_64 に変換して走らせる (JIT) と、変換したものをファイルに取っておく (AOT)。internal/design/arm64.md の段 5。
+ * 動作の基準はインタプリタ (a64.h)。変換しない命令は、1 つずつインタプリタに渡す。
+ */
+#pragma once
+#include "a64.h"
+
+#define A64_JC_N 4096 /* 間接分岐の表の大きさ (スレッドごと。2 の冪) */
+
+/* 変換したコードで走るスレッドの状態。rbp がいつもここを指す */
+struct a64_jthr {
+	struct a64_cpu cpu; /* 先頭。変換したコードの外では、いつもこれが正しい状態 */
+	uint32_t jf;        /* 変換したコードの中の NZCV: lahf の AH << 8 | seto の AL。CF は C の逆 (x86 の引き算の形) */
+	uint32_t status;    /* 変換したコードを抜ける訳 (enum a64_stop) */
+	int in_jit;         /* 1: 変換したコードか、そこから呼んだ関数の中 */
+	uint32_t mxcsr, host_mxcsr, pad;
+	const volatile int32_t *stop; /* 0 でなければ、切れ目で A64_LIMIT を返す */
+	uint64_t host_rsp, ras_base, ras_lim;
+	uint64_t save[2];
+	struct a64_jthr *next; /* 全部のスレッドの一覧 */
+	int listed;
+	uint8_t page[4096 + 64]; /* 変換する前に、ゲストのページをここに写す (錠を持ってゲストのメモリを触らない) */
+	struct {
+		uint64_t pc, host;
+	} jc[A64_JC_N];
+};
+
+/* 変換したコードの置き場を取る。hint は置きたい番地 (0 なら任せる)。取れなければ 0 (インタプリタだけで動く) */
+int a64_jit_init(uint64_t hint, size_t size);
+/* スレッドの始まり。j は 0 で埋まっていること (cpu だけは先に書いてよい) */
+void a64_jit_thread(struct a64_jthr *j, const volatile int32_t *stop);
+/* 止まるまで走る。a64_run と同じ約束 (A64_LIMIT は止める頼みか、ときどきの切れ目) */
+enum a64_stop a64_jit_run(struct a64_jthr *j);
+/*
+ * 例外の CONTEXT から j->cpu をそろえる (フォルトを起こした命令の前の状態)。変換したコードの外の例外でもよい。CONTEXT は変えないので、
+ * 同じ所から続けられる。1: 変換したコードの中だった
+ */
+int a64_jit_fault(struct a64_jthr *j, const void *context);
+/* 変換したコードを途中で捨てた後 (シグナル) に、a64_jit_run の前に呼ぶ */
+void a64_jit_abandon(struct a64_jthr *j);
+/* [va, va + len) のコードが変わった */
+void a64_jit_inval(uint64_t va, uint64_t len);
+/* 置き場の頭 (調べる時に使う) */
+uint64_t a64_jit_base(void);
+/* 全部捨てる (試験用。ほかのスレッドが走っていないこと) */
+void a64_jit_reset(void);
+
+/* --- AOT (aot.c) --- */
+/* 置き場のファイルを開く (無ければ作る)。ページの中身が同じなら、どのプロセスの、どの番地でも使い回す。1: 使える */
+int a64_aot_open(const char *path, uint64_t limit);
+/* 新しく変換したものを書き足す。書いたページの数 */
+int a64_aot_save(void);
+
+/* 数えたもの。wall は rdtsc の数 */
+struct a64_jstat {
+	uint64_t blocks, insns, code, trans_tsc, resolves, links, steps, invals, full;
+	uint64_t aot_pages, aot_blocks, aot_miss, aot_saved, aot_tsc;
+};
+extern struct a64_jstat a64_jstat;
+/* 1 なら、インタプリタに渡した命令を種類ごとに数える (a64_jit_print で出す) */
+extern int a64_jit_count;
+void a64_jit_print(void *file);
+/*
+ * 不具合の場所を絞る時: ページの中の位置を混ぜた番号 (0〜65535) がこの範囲の外の命令は、分岐のほかは全部インタプリタに渡す
+ * (環境変数 YDK_A64_BISECT=<から>-<まで>、a64run.c)
+ */
+extern uint32_t a64_jit_lo, a64_jit_hi;

@@ -32,6 +32,7 @@
 #include "../ydkd-xnu/rzcount.h"
 #include "../ydkd-xnu/gstramp.h"
 #include "../core/x86dec.h"
+#include "a64run.h"
 #include <string.h>
 #include <io.h>
 #include <intrin.h>
@@ -89,6 +90,8 @@ static PCONTEXT hctx_ex[YDK_USLOTS]; /* CONTEXT_XSTATE 付き (YMM0..YMM15 を�
 static uint8_t hctx_has_ex[YDK_USLOTS];
 static uint64_t hstack[YDK_USLOTS];
 static int htrap[YDK_USLOTS]; /* 1: VEH がトラップを枠に書いた (host_wait がカーネルに渡す) */
+static void stack_touch_a64(void);
+static int ha64[YDK_USLOTS];  /* arm64 のプロセス: 1 ならこの枠でインタプリタが走っている (a64run.c) */
 
 static void hctx_init_slot(int idx)
 {
@@ -105,23 +108,34 @@ static void hctx_init_slot(int idx)
 		VirtualFree(mem, 0, MEM_RELEASE);
 }
 
-/* カーネルに渡して待ち、書き戻されたレジスタでゲストへ戻る (ホストのスタックで動く) */
-static void __attribute__((noreturn)) host_wait(int idx)
+struct ydk_uslot *ydk_slot(int idx)
+{
+	return &sh->slot[idx];
+}
+
+uint64_t ydk_hstack(int idx)
+{
+	return hstack[idx];
+}
+
+/* 枠に書いたトラップをカーネルに渡す */
+void ydk_slot_post(int idx)
 {
 	struct ydk_uslot *s = &sh->slot[idx];
-	if (htrap[idx]) {
-		/* VEH が戻ってから渡す (渡すとカーネルはゲストのスタックに書きうる) */
-		htrap[idx] = 0;
-		s->t_post = tsc_now();
-		InterlockedExchange((volatile LONG *)&s->state, US_PENDING);
-		/* 見張っている CPU がいれば共通の mailbox に触らない (sys_post と同じ。ydk_kslot=1) */
-		if (!InterlockedCompareExchange((volatile LONG *)&s->kernel_watching, 0, 0)) {
-			YDK_PEND_SET(mb, sh->upid);
-			InterlockedIncrement((volatile LONG *)&mb->count);
-			if (!mb->kernel_spinning)
-				SetEvent((HANDLE)(uintptr_t)sh->wake_child);
-		}
+	s->t_post = tsc_now();
+	InterlockedExchange((volatile LONG *)&s->state, US_PENDING);
+	/* 見張っている CPU がいれば共通の mailbox に触らない (sys_post と同じ。ydk_kslot=1) */
+	if (!InterlockedCompareExchange((volatile LONG *)&s->kernel_watching, 0, 0)) {
+		YDK_PEND_SET(mb, sh->upid);
+		InterlockedIncrement((volatile LONG *)&mb->count);
+		if (!mb->kernel_spinning)
+			SetEvent((HANDLE)(uintptr_t)sh->wake_child);
 	}
+}
+
+void ydk_slot_wait(int idx)
+{
+	struct ydk_uslot *s = &sh->slot[idx];
 	/* 答え (state が US_USER) を少しの間、空回りで待ち、来なければイベントで眠る (ushared.h の YDK_SPIN_US) */
 	if (s->state != US_USER && sys_spin_ticks) {
 		InterlockedExchange((volatile LONG *)&s->child_spinning, 1);
@@ -140,9 +154,34 @@ static void __attribute__((noreturn)) host_wait(int idx)
 		s->sum_resume += tsc_now() - s->t_run;
 		s->t_post = 0;
 	}
+}
+
+/* カーネルに渡して待ち、書き戻されたレジスタでゲストへ戻る (ホストのスタックで動く) */
+static void __attribute__((noreturn)) host_wait(int idx)
+{
+	struct ydk_uslot *s = &sh->slot[idx];
+	if (htrap[idx]) {
+		/* VEH が戻ってから渡す (渡すとカーネルはゲストのスタックに書きうる) */
+		htrap[idx] = 0;
+		ydk_slot_post(idx);
+	}
+	ydk_slot_wait(idx);
 	if (s->fresh_fp) {
 		s->fresh_fp = 0;
 		hctx_has_ex[idx] = 0;
+		ha64[idx] = 0;
+	}
+	if (sh->a64) {
+		/* arm64 のプロセス (a64run.c): 初めてならインタプリタを始める。インタプリタの中のフォルトの後なら、例外の所から続けるか、シグナルへ */
+		if (!ha64[idx]) {
+			ha64[idx] = 1;
+			stack_touch_a64();
+			ydk_a64_enter(idx, hstack[idx], 1);
+		}
+		if (!ydk_a64_resume(idx))
+			ydk_a64_enter(idx, hstack[idx], 0);
+		RtlRestoreContext(hctx_has_ex[idx] && hctx_ex[idx] ? hctx_ex[idx] : &hctx[idx], NULL);
+		abort();
 	}
 	CONTEXT *c = (hctx_has_ex[idx] && hctx_ex[idx]) ? hctx_ex[idx] : &hctx[idx];
 	regs_to_ctx(&s->regs, c);
@@ -163,6 +202,8 @@ static void trap_to_kernel(int idx, CONTEXT *c, uint32_t kind, uint32_t code, ui
 		s->regs.gpr[1] = s->regs.rip;
 		s->regs.gpr[11] = c->EFlags;
 	}
+	if (sh->a64 && ha64[idx])
+		ydk_a64_fill(idx, &s->regs, c); /* XNU には、ホストの rip でなく arm64 の pc と sp を見せる */
 	s->kind = kind;
 	s->code = code;
 	s->addr = addr;
@@ -1018,6 +1059,14 @@ static __attribute__((noinline)) void stack_touch(void)
 	for (size_t i = 0; i < sizeof buf; i += 4096)
 		buf[i] = 0;
 	buf[sizeof buf - 1] = 0;
+}
+/* arm64 のプロセスのスレッド (a64run.h) */
+static __attribute__((noinline)) void stack_touch_a64(void)
+{
+	volatile uint8_t buf[YDK_A64_STACK_TOUCH];
+	for (size_t i = sizeof buf; i > 0; i -= 4096) /* ガードページを上から 1 枚ずつ下げる */
+		buf[i - 1] = 0;
+	buf[0] = 0;
 }
 
 /* デバッガーの口: 新しいスレッドが止まる所 (ydkd-xnu のデバッグのスレッドが止め、ゲストのレジスタで再開する) */

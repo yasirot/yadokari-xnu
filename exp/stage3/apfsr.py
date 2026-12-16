@@ -141,8 +141,10 @@ class Vol:
                         break
                     if nxt is not None and nxt < (oid, typ):
                         continue
-                    walk(self.vnode(u64(v, 0)), False)
+                    walk(self.vnode(u64(v, 0) + rel), False)
+        # 封印した木を omap で引く形 (Cryptex のイメージ) では、ハッシュ付きの節 (0x8) の子の番号が根の番号からの差で入っている
         root = self.vnode(self.v['root'])
+        rel = self.v['root'] if u16(root, 0x20) & 8 and not u32(self.v['sb'], 0x74) & 0x40000000 else 0
         walk(root, False)
         return out
     def children(self, ino):
@@ -275,8 +277,10 @@ if cmd == 'scan':
                     if pat in nm.lower():
                         print('drec parent', u64(k, 0) & 0x0fffffffffffffff, nm.rstrip(b'\0').decode('utf-8', 'replace'), 'child', u64(v, 0))
             else:
-                walk(V.vnode(u64(v, 0)))
-    walk(V.vnode(V.v['root']))
+                walk(V.vnode(u64(v, 0) + rel))
+    root = V.vnode(V.v['root'])
+    rel = V.v['root'] if u16(root, 0x20) & 8 and not u32(V.v['sb'], 0x74) & 0x40000000 else 0
+    walk(root)
     print('records', seen)
     raise SystemExit
 if cmd == 'dbg':
@@ -462,6 +466,21 @@ elif cmd == 'getdir':
                 nbyte += info['size'] or 0
     cp(ino, sys.argv[5])
     print('wrote', nfile, 'files', nbyte, 'bytes under', sys.argv[5])
+elif cmd == 'fork':
+    # 圧縮したファイル (decmpfs) のリソースフォークをそのまま写し、型と元の大きさを出す (型 14 は tools/aea/zbmdec.c で展開する)
+    V = getvol(sys.argv[3])
+    ino = V.lookup(sys.argv[4])
+    if ino is None:
+        raise SystemExit('not found')
+    xa = V.xattrs(ino)
+    if 'com.apple.decmpfs' not in xa or xa.get('com.apple.ResourceFork', ('',))[0] != 'stream':
+        raise SystemExit('リソースフォークで圧縮したファイルではない')
+    _, ty, sz = struct.unpack_from('<4sIQ', xa['com.apple.decmpfs'][1])
+    _, priv, ln = xa['com.apple.ResourceFork']
+    with open(sys.argv[5], 'wb') as o:
+        V.read_stream(priv, ln, out=o)
+        o.truncate(ln)
+    print('type', ty, 'size', sz, 'fork', ln)
 elif cmd in ('get', 'head'):
     V = getvol(sys.argv[3])
     ino = V.lookup(sys.argv[4])
