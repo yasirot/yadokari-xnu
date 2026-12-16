@@ -960,13 +960,13 @@ enum { HC_WRITE, HC_TLS_SET, HC_HALT, HC_ADDR2SYM, HC_KMAP, HC_KUNMAP, HC_KPROTE
        HC_UTC_TIME, HC_USTOP, HC_HFILE_READ, HC_UFREE, HC_UBUSY, HC_DISK_IO, HC_PAGE_PATCH, HC_CPU_START, HC_CPU_WAKE,
        HC_CODE_INGEST, HC_NET_SEND, HC_NVRAM_IO, HC_DISK_UNMAP, HC_SHADOW_OPEN, HC_SHADOW_SAME, HC_USHADOW_SYNC, HC_SMC_IO,
        HC_UGETREGS, HC_GPU_CFG, HC_SHARE_CALL, HC_CLIP_CALL, HC_UDBG_SITE, HC_BLOB_GET, HC_BLOB_PUT, HC_SHADOW_BAND,
-       HC_UMAP_BATCH, HC_USHADOW_SYNC_UNITS, HC_COUNT };
+       HC_UMAP_BATCH, HC_USHADOW_SYNC_UNITS, HC_PAGE_ORIG, HC_COUNT };
 static const char *const hc_names[HC_COUNT] = {"write", "tls_set", "halt", "addr2sym", "kmap", "kunmap", "kprotect",
 	"idle_wait", "uproc_create", "uproc_destroy", "umap", "uunmap", "uprotect", "urun", "upoll", "utake", "uthread_exit",
 	"cons_getc", "utc_time", "ustop", "hfile_read", "ufree", "ubusy", "disk_io", "page_patch", "cpu_start", "cpu_wake",
 	"code_ingest", "net_send", "nvram_io", "disk_unmap", "shadow_open", "shadow_same", "ushadow_sync", "smc_io", "ugetregs", "gpu_cfg",
 	"share_call", "clip_call", "udbg_site", "blob_get", "blob_put", "shadow_band",
-	"umap_batch", "ushadow_sync_units"};
+	"umap_batch", "ushadow_sync_units", "page_orig"};
 
 /* --nvram=ファイル: 再起動しても消えない NVRAM の像 (版 22) */
 static const char *nvram_path;
@@ -1470,6 +1470,9 @@ static void host_dispatch_body(struct host_call *h)
 	case HC_PAGE_PATCH:
 		h->ret = hostfs_page_patch(h->a, h->b, h->c);
 		break;
+	case HC_PAGE_ORIG:
+		h->ret = hostfs_page_orig(h->a, h->b, (uint32_t)h->c, (uint32_t)h->d);
+		break;
 	case HC_CODE_INGEST:
 		h->ret = hostfs_code_ingest((uint32_t)h->a, h->b, h->c, h->d, h->e);
 		break;
@@ -1938,6 +1941,12 @@ static int32_t YDK_SYSV host_cons_getc(void)
 static int32_t YDK_SYSV host_page_patch(uint64_t page, uint64_t fileoff, uint64_t filesize)
 {
 	return (int32_t)host_call(HC_PAGE_PATCH, page, fileoff, filesize, 0);
+}
+
+/* 書き換えたページの元の中身 (版 44。hostfs.c) */
+static int32_t YDK_SYSV host_page_orig(uint64_t pa, uint64_t buf, uint32_t lo, uint32_t hi)
+{
+	return (int32_t)host_call(HC_PAGE_ORIG, pa, buf, lo, hi);
 }
 
 /* 書き換えの表に無いコードのファイルの取り込み (版 20。hostfs.c の --rtpatch) */
@@ -3104,6 +3113,8 @@ int main(int argc, char **argv)
 		.ndisks = ndisks_v,
 		.disk_io = host_disk_io,
 		.page_patch = host_page_patch,
+		.rw_map = hostfs_rw_map(),
+		.page_orig = host_page_orig,
 		.code_ingest = host_code_ingest,
 		.nvram_io = nvram_path ? host_nvram_io : NULL,
 		.disk_unmap = host_disk_unmap,

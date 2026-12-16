@@ -18,7 +18,7 @@
 
 #define YDK_SYSV __attribute__((sysv_abi))
 
-#define YDK_HOST_OPS_VERSION 43
+#define YDK_HOST_OPS_VERSION 44
 
 /* CPU の数の上限 (XNU の x86 の MAX_CPUS と同じ) */
 #define YDK_MAX_CPUS 64
@@ -402,6 +402,14 @@ struct ydk_host_ops {
 #define YDK_UMAP_F_PREFETCH 1u
 	int32_t (YDK_SYSV *umap_batch)(int32_t upid, const struct ydk_umap_ent *ents, uint32_t n, uint32_t flags);
 	int32_t (YDK_SYSV *ushadow_sync_units)(const struct ydk_sh_units_req *req);
+	/*
+	 * 版 44 (12-16、todo の codesign): 書き換えたコードのページの元の中身。rw_map は物理ページごとの 1 ビット (page_patch が
+	 * 書き換えた時にホストが立て、ページが解放される時に XNU が下ろす。パッチ 0046)。page_orig は、物理番地 pa のページの
+	 * [lo, hi) を、書き換えを元に戻した形で buf (ページの頭に当たるホストの番地) の同じ位置に写す。buf が 0 なら、その範囲に
+	 * 掛かる書き換えをページの上で元に戻して忘れる (これから書き込むため)。戻した所の数を返す
+	 */
+	volatile uint8_t *rw_map;
+	int32_t (YDK_SYSV *page_orig)(uint64_t pa, uint64_t buf, uint32_t lo, uint32_t hi);
 };
 
 /* 版 41: umap_batch の 1 項目 */

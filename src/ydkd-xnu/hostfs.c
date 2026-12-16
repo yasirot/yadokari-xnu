@@ -30,6 +30,7 @@
 #include "../core/core.h"
 #include "../core/x86dec.h"
 #include "hostfs.h"
+#include "physmem.h"
 #include "gstramp.h"
 #include "gsabs.h"
 #include "perf.h"
@@ -3543,6 +3544,123 @@ static void dsctab_check(const uint8_t *p, uint64_t fileoff, uint64_t filesize, 
 	else if (hb)
 		InterlockedIncrement64(&dsck_onlytab);
 }
+/*
+ * 書き換えたページの控え (host ops 版 44。todo の codesign)。書き換えはページキャッシュの上でするので、そのままだと read やコピー、
+ * ディスクへの書き出しに書き換えた後の中身が出る。書き換えた所ごとに元と後のバイトを物理ページの番号で覚え、読む側と書き出す側が
+ * 写しの上で元に戻す (hostfs_page_orig)。戻すのは、今の中身が書き換えた後のバイトと同じ所だけ。ページが別の用に回った後に古い控えを
+ * 使わないように、XNU がページを解放する時に rw_map の印を下ろす (パッチ 0046)。印の無いページの控えは使わない
+ */
+struct undo {
+	uint32_t len; /* 下の並びのバイト数 */
+	uint8_t b[];  /* 位置 u16、長さ u16、元のバイト、後のバイト の並び。位置 0xffff は忘れた所 */
+};
+static struct undo **undo_tab; /* 物理ページの番号ごと */
+static volatile uint8_t *rw_map;
+static uint64_t undo_npages;
+static SRWLOCK undo_lock = SRWLOCK_INIT;
+
+volatile uint8_t *hostfs_rw_map(void)
+{
+	if (!rw_map) {
+		undo_npages = physmem_size() >> 12;
+		undo_tab = calloc(undo_npages, sizeof *undo_tab);
+		uint8_t *m = calloc(undo_npages / 8 + 8, 1);
+		if (!undo_tab || !m) {
+			eprintf("ydkd-xnu: 書き換えの控えの表を取れない。ファイルを読むと書き換えた後の中身が見える\n");
+			free(undo_tab);
+			free(m);
+			undo_tab = NULL;
+			return NULL;
+		}
+		rw_map = m;
+	}
+	return rw_map;
+}
+
+/* ページ p (physmap の番地。まだ元の中身) を now (4KB) に書き換える直前に、違う所を控える */
+static void undo_note(const uint8_t *p, const uint8_t *now)
+{
+	uint64_t pg = ((uint64_t)(uintptr_t)p - YDK_PHYSMAP_BASE) >> 12;
+	if (!rw_map || (uint64_t)(uintptr_t)p < YDK_PHYSMAP_BASE || pg >= undo_npages)
+		return; /* 物理メモリでない写し (shadow.c、dscfill.c) */
+	uint8_t tmp[4096 * 4];
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < 4096;) {
+		if (!(i & 7) && !memcmp(p + i, now + i, 8)) {
+			i += 8;
+			continue;
+		}
+		if (p[i] == now[i]) {
+			i++;
+			continue;
+		}
+		/* 違いの終わり: 同じバイトが 4 つ続くまでを 1 つの所にする */
+		uint32_t e = i + 1, same = 0;
+		for (uint32_t k = e; k < 4096 && same < 4; k++) {
+			if (p[k] == now[k]) {
+				same++;
+			} else {
+				same = 0;
+				e = k + 1;
+			}
+		}
+		uint16_t o = (uint16_t)i, l = (uint16_t)(e - i);
+		if (n + 4 + 2u * l > sizeof tmp)
+			break; /* 起きない (1 つの所の後に同じバイトが 4 つ以上あるので、並びは 4096 * 2 + 4096 に収まる) */
+		memcpy(tmp + n, &o, 2);
+		memcpy(tmp + n + 2, &l, 2);
+		memcpy(tmp + n + 4, p + i, l);
+		memcpy(tmp + n + 4 + l, now + i, l);
+		n += 4 + 2u * l;
+		i = e;
+	}
+	struct undo *u = malloc(sizeof *u + n);
+	if (u) {
+		u->len = n;
+		memcpy(u->b, tmp, n);
+	}
+	AcquireSRWLockExclusive(&undo_lock);
+	struct undo *old = undo_tab[pg];
+	undo_tab[pg] = u;
+	if (u)
+		__atomic_fetch_or(&rw_map[pg >> 3], (uint8_t)(1u << (pg & 7)), __ATOMIC_RELEASE);
+	else
+		__atomic_fetch_and(&rw_map[pg >> 3], (uint8_t)~(1u << (pg & 7)), __ATOMIC_RELEASE);
+	ReleaseSRWLockExclusive(&undo_lock);
+	free(old);
+}
+
+int32_t hostfs_page_orig(uint64_t pa, uint64_t buf, uint32_t lo, uint32_t hi)
+{
+	uint64_t pg = pa >> 12;
+	if (pg >= physmem_size() >> 12 || lo >= hi || hi > 4096)
+		return 0;
+	uint8_t *p = (uint8_t *)(uintptr_t)(YDK_PHYSMAP_BASE + (pg << 12)), *d = (uint8_t *)(uintptr_t)buf;
+	int32_t n = 0;
+	AcquireSRWLockExclusive(&undo_lock);
+	if (d)
+		memcpy(d + lo, p + lo, hi - lo);
+	struct undo *u = undo_tab && (rw_map[pg >> 3] >> (pg & 7) & 1) ? undo_tab[pg] : NULL;
+	for (uint32_t i = 0; u && i + 4 <= u->len;) {
+		uint16_t o, l;
+		memcpy(&o, u->b + i, 2);
+		memcpy(&l, u->b + i + 2, 2);
+		const uint8_t *was = u->b + i + 4, *now = was + l;
+		if (o != 0xffff && o < hi && (uint32_t)o + l > lo) {
+			if (!memcmp(p + o, now, l)) {
+				uint32_t a = d && o < lo ? lo : o, z = d && (uint32_t)o + l > hi ? hi : (uint32_t)o + l;
+				memcpy((d ? d : p) + a, was + (a - o), z - a);
+				n++;
+			}
+			if (!d)
+				memset(u->b + i, 0xff, 2); /* これから書かれる所: もう戻さない */
+		}
+		i += 4 + 2u * l;
+	}
+	ReleaseSRWLockExclusive(&undo_lock);
+	return n;
+}
+
 static int32_t page_patch_locked(uint8_t *p, uint64_t fileoff, uint64_t filesize, uint64_t h)
 {
 	size_t lo = 0, hi = npidx;
@@ -3581,6 +3699,7 @@ static int32_t page_patch_locked(uint8_t *p, uint64_t fileoff, uint64_t filesize
 			}
 			memcpy(orig, p, sizeof orig);
 			tab_apply(tblob + t->runs, t->nruns, orig);
+			undo_note(p, orig);
 			memcpy(p, orig, sizeof orig);
 			if (t->abs)
 				gsabs_note((uint64_t)(uintptr_t)p - YDK_PHYSMAP_BASE, pidx[i].file & ~PIDX_TAB);
@@ -3596,6 +3715,7 @@ static int32_t page_patch_locked(uint8_t *p, uint64_t fileoff, uint64_t filesize
 		if (read_at(f->h, pidx[i].off, orig, sizeof orig, &got) < 0 || memcmp(orig, p, sizeof orig))
 			continue;
 		apply_patches(f, pidx[i].off, orig, sizeof orig);
+		undo_note(p, orig);
 		memcpy(p, orig, sizeof orig);
 		InterlockedIncrement64(&npatched_pages);
 		return 1;

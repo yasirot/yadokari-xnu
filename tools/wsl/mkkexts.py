@@ -54,7 +54,7 @@ def main():
     with open(ydkexp, "w") as f:
         f.write("_ydk_win_leak\n")
         # ディスク (--disk。src/xnu-arch/disk_ydk.c) の口: yadokari-xnu のディスクの kext が呼ぶ
-        f.write("_ydk_disk_count\n_ydk_disk_size\n_ydk_disk_readonly\n_ydk_disk_io\n_ydk_disk_can_unmap\n_ydk_disk_unmap\n")
+        f.write("_ydk_disk_count\n_ydk_disk_size\n_ydk_disk_readonly\n_ydk_disk_io\n_ydk_disk_can_unmap\n_ydk_disk_unmap\n_ydk_disk_orig\n")
         # 入力 (--fb のウィンドウのキーボードとマウス。src/xnu-arch/input_ydk.c) の口: yadokari-xnu の入力の kext が呼ぶ
         f.write("_ydk_input_present\n_ydk_input_next\n_ydk_input_wait\n")
         # ネットワーク (--net。src/xnu-arch/net_ydk.c) の口: yadokari-xnu の Ethernet の kext が呼ぶ

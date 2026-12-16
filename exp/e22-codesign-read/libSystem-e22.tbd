@@ -1,0 +1,11 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1351
+exports:
+  - targets:         [ x86_64-macos ]
+    symbols:         [ _snprintf, _strlen, _open, _close, _read, _pread, _write, _pwrite, _lseek, _fsync, _sync, _fcntl,
+                       _mmap, _munmap, _fork, _waitpid, _execve, __exit, _getpid, _usleep, _mkdir, _unlink, _mount, _unmount,
+                       _strcmp, _atoi, ___error, _malloc ]
+...

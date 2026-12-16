@@ -26,6 +26,7 @@ int ydk_disk_readonly(uint32_t idx);
 int ydk_disk_io(uint32_t idx, int write, uint64_t off, void *buf, uint64_t len);
 int ydk_disk_can_unmap(uint32_t idx);
 int ydk_disk_unmap(uint32_t idx, uint64_t off, uint64_t len);
+int ydk_disk_orig(uint64_t pa, uint64_t n, void *buf);
 }
 
 #define YDK_BLOCK 512ULL
@@ -211,7 +212,22 @@ YdkBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt6
 	while (done < total) {
 		uint64_t n = total - done < YDK_CHUNK ? total - done : YDK_CHUNK;
 		if (write) {
-			if (buffer->readBytes(done, buf, n) != n || ydk_disk_io(_idx, 1, block * YDK_BLOCK + done, buf, n) < 0) {
+			if (buffer->readBytes(done, buf, n) != n) {
+				rc = kIOReturnIOError;
+				break;
+			}
+			/* 実行のために書き換えたコードのページ (arch 層の patch_ydk.c) は、元の中身で書き出す */
+			for (uint64_t o = 0; o < n;) {
+				IOByteCount seg = 0;
+				addr64_t pa = buffer->getPhysicalSegment(done + o, &seg, kIOMemoryMapperNone);
+				if (pa == 0 || seg == 0) {
+					break;
+				}
+				uint64_t m = seg < n - o ? seg : n - o;
+				(void)ydk_disk_orig(pa, m, (uint8_t *)buf + o);
+				o += m;
+			}
+			if (ydk_disk_io(_idx, 1, block * YDK_BLOCK + done, buf, n) < 0) {
 				rc = kIOReturnIOError;
 				break;
 			}

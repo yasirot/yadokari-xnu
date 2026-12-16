@@ -20,6 +20,9 @@ int hostfs_add_patchdir(const char *windir, char *err, size_t errlen);
 int hostfs_finish(char *err, size_t errlen);
 /* コードのページ (4KB、ホストの番地) を表で引いて書き換える。書き換えたら 1、表に無いのに syscall の形があれば -2 */
 int32_t hostfs_page_patch(uint64_t addr, uint64_t fileoff, uint64_t filesize);
+/* 版 44: 書き換えた物理ページの印と、元の中身 (host.h の rw_map / page_orig) */
+volatile uint8_t *hostfs_rw_map(void);
+int32_t hostfs_page_orig(uint64_t pa, uint64_t buf, uint32_t lo, uint32_t hi);
 /* 表のページの数 */
 size_t hostfs_patch_pages(void);
 /*
