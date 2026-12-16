@@ -96,6 +96,7 @@ static struct {
 	volatile uint8_t mat_busy;    /* ydk_win_anon=1: evict→drain 復元中 (別スレッドの fault を直列化) */
 	volatile uint8_t is_veh;      /* YDK_TRAP=hybrid: この pmap が VEH 専用 ydkproc を使っているか */
 	struct ydk_wa_tab *wa;        /* 委譲中チャンク一覧 (ydk_pmap_sync_lock(pm) で保護) */
+	uint64_t mmap_hint;           /* ydk_align64k=1: 直近の 64KB 整列ヒント */
 } upmap[MAX_UPMAP];
 static int upmap_hi; /* upmap[upmap_hi] から先は一度も使っていない。増えるだけ (錠 ydk_upmap_mtx の中で) */
 
@@ -104,6 +105,32 @@ static int ydk_win_anon_overlaps(pmap_t pm, uint64_t lo, uint64_t hi);
 static int ydk_lazy_sync = -1;
 static int ydk_upid_unlock = -1;
 static int ydk_win_anon = -1;
+static int ydk_execstack = -1;
+static int ydk_align64k = -1;
+static int ydk_subview = -1;
+static int ydk_faramp = -1;
+
+static inline int
+subview_mode(void)
+{
+	if (ydk_subview < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("ydk_subview", &v, sizeof(v));
+		ydk_subview = v > 0 ? 1 : 0;
+	}
+	return ydk_subview;
+}
+
+static inline int
+faramp_mode(void)
+{
+	if (ydk_faramp < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("ydk_faramp", &v, sizeof(v));
+		ydk_faramp = v > 0 ? 1 : 0;
+	}
+	return ydk_faramp;
+}
 static uint64_t lazy_sync_skips, lazy_sync_hits, lazy_sync_pages, lazy_sync_pre2;
 /* 吸い上げの理由別の回数とページ (12-12、調べ): 0 fork など全部、1 MIG、2 OOL、3 io_connect、4 mprotect、5 MADV_ZERO、6 直の I/O、7 ioctl / mlock など */
 static uint64_t wanon_mat_n[8], wanon_mat_pg[8];
@@ -219,6 +246,7 @@ extern int ydk_shadow_slide_align(void);
 /* exec の直後の共有領域のフォルトの記録と再生 (replay_ydk.c) */
 extern void ydk_replay_note(pmap_t pmap, uint64_t va, uint64_t err);
 extern void ydk_replay_exec(task_t task);
+extern int ydk_proc_did_exec(void *p);
 extern int ydk_pfkind_self(void);
 extern void ydk_pfkind_seq(uint32_t seq, int prev, int next);
 extern void ydk_replay_dump(void);
@@ -567,6 +595,43 @@ user_sync_range_buf(pmap_t pmap, int32_t upid, uint64_t start, uint64_t end, int
 				continue;
 			}
 			/* ホストの写しでは CPU が印を付けない。書き込めるページは書き換えたとみなす (読むだけのものは付けない) */
+			extern bool ydk_shadow_in_chunk(const struct ydk_shadow_pm *s, uint64_t va);
+			if (subview_mode() > 0 && va >= YDK_USER_HOST_MIN && va < 0x7FF800000000ull && !ydk_shadow_in_chunk(sh, va)) {
+				uint32_t prot0 = pte_prot(*pte);
+				if (prot0 == (YDK_PROT_READ | YDK_PROT_WRITE)) {
+					uint64_t pa0 = pte_to_pa(*pte);
+					uint64_t bits0 = *pte & (INTEL_PTE_WRITE | INTEL_PTE_NX);
+					uint64_t cend = ((va | 0xffffull) + 1);
+					if (cend > e2) {
+						cend = e2;
+					}
+					uint64_t run = 1;
+					while (va + run * PAGE_SIZE < cend) {
+						pt_entry_t *q = &pt0[pi + (uint32_t)run];
+						if (!(*q & INTEL_PTE_VALID) || (*q & (INTEL_PTE_WRITE | INTEL_PTE_NX)) != bits0 ||
+						    pte_to_pa(*q) != pa0 + run * PAGE_SIZE) {
+							break;
+						}
+						run++;
+					}
+					if (run >= 2) {
+						for (uint64_t k = 0; k < run; k++) {
+							pt_entry_t *p2 = &pt0[pi + (uint32_t)k];
+							__atomic_fetch_or(p2, INTEL_PTE_REF | ((*p2 & INTEL_PTE_WRITE) ? INTEL_PTE_MOD : 0),
+							    __ATOMIC_RELAXED);
+						}
+						umap_buf_push(upid, ub, va, pa0, run * PAGE_SIZE, prot0);
+						if (__improbable(ydk_band_active != 0)) {
+							for (uint64_t k = 0; k < run; k++) {
+								ydk_band_note(pa0 + k * PAGE_SIZE);
+							}
+						}
+						nput += run;
+						va += run * PAGE_SIZE - PAGE_SIZE;
+						continue;
+					}
+				}
+			}
 			__atomic_fetch_or(pte, INTEL_PTE_REF | ((*pte & INTEL_PTE_WRITE) ? INTEL_PTE_MOD : 0), __ATOMIC_RELAXED);
 			umap_buf_push(upid, ub, va, pte_to_pa(*pte), PAGE_SIZE, pte_prot(*pte));
 			nput++;
@@ -1032,6 +1097,41 @@ upid_wait_slot(int slot)
 
 static bool ydk_veh_for_self(void);
 
+/*
+ * 起動の引数 ydk_keepro=1 (既定 0。12-16): fork の子の ydkproc に、前の同じ親の子が使ったものを頼む。そこに残してある読むだけの
+ * ビューは、同じ物理ページを置こうとした時だけ使われ、残りは走る前に外される (ydkd-xnu の uproc.c の keep_touch)
+ */
+extern int ydk_proc_did_exec(void *p);
+extern int ydk_proc_ppid(void *p);
+static int ydk_keepro = -1;
+
+static uint32_t
+keepro_hint(pmap_t pmap)
+{
+	if (ydk_keepro < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("ydk_keepro", &v, sizeof(v));
+		ydk_keepro = v > 0 && ydk_host->version >= 41 && ydk_host->uproc_create_ex != NULL && ydk_host->umap_batch != NULL;
+	}
+	if (ydk_keepro <= 0 || current_map()->pmap != pmap) {
+		return 0;
+	}
+	void *p = get_bsdtask_info(current_task());
+	int ppid = (p != NULL && !ydk_proc_did_exec(p)) ? ydk_proc_ppid(p) : 0;
+	return ppid > 0 && ppid < (1 << (32 - YDK_UCREATE_FORK_SHIFT)) ? (uint32_t)ppid : 0;
+}
+
+/* 置き終えた: まだ確かめていないビューを全部外させる (ほかの CPU の同期と重ならないように同期の錠の中で) */
+static void
+keepro_done(pmap_t pmap, int32_t upid)
+{
+	if (ydk_keepro > 0 && upid > 0) {
+		ydk_pmap_sync_lock(pmap);
+		(void)ydk_host->umap_batch(upid, NULL, 0, YDK_UMAP_F_KEEP_DONE);
+		ydk_pmap_sync_unlock(pmap);
+	}
+}
+
 static int32_t
 upid_get(pmap_t pmap)
 {
@@ -1046,8 +1146,10 @@ upid_get(pmap_t pmap)
 	/* ホストのプロセスを作るのは時間がかかる (数十 ms) ので、錠の外で。ほかが先に作っていたら、こちらのは捨てる */
 	tl_note('T', 0, 0);
 	int use_veh = (ydk_host->trap_debug == 0) || (ydk_host->trap_debug == 2 && ydk_veh_for_self());
+	uint32_t khint = use_veh ? 0 : keepro_hint(pmap);
 	int32_t mine = (use_veh && ydk_host->version >= 40 && ydk_host->uproc_create_ex != NULL) ?
-	    ydk_host->uproc_create_ex(YDK_UCREATE_VEH) : ydk_host->uproc_create();
+	    ydk_host->uproc_create_ex(YDK_UCREATE_VEH) :
+	    khint ? ydk_host->uproc_create_ex(khint << YDK_UCREATE_FORK_SHIFT) : ydk_host->uproc_create();
 	tl_note('a', (uint64_t)mine, 0);
 	if (mine <= 0) {
 		panic("ydk: cannot create the host process for a user address space");
@@ -1083,6 +1185,7 @@ upid_get(pmap_t pmap)
 	upmap[slot].mat_busy = 0;
 	upmap[slot].is_veh = (uint8_t)use_veh;
 	upmap[slot].wa = NULL;
+	upmap[slot].mmap_hint = 0;
 	upmap[slot].init_done = unlock_on ? 0 : 1;
 	if (unlock_on) {
 		__atomic_store_n(&upmap[slot].pmap, pmap, __ATOMIC_RELEASE);
@@ -1559,6 +1662,8 @@ static struct {
 static uint32_t tl_n;
 /* 起動の引数 ydk_tl_name=<名前> (12-13): pid でなく名前で絞る (macOS 全体では pid が回ごとに変わる)。電源を切る前にも出す */
 static char tl_name[32];
+/* 起動の引数 ydk_tl_from=<syscall の番号 (rax のまま)> (12-16): その syscall が初めて来てから記録を始める (表が起動の分で埋まらないように) */
+static uint64_t tl_from;
 extern void proc_selfname(char *buf, int size);
 
 static void
@@ -1571,6 +1676,7 @@ tl_note(char kind, uint64_t a, uint64_t b)
 		if (PE_parse_boot_argn("ydk_tl_name", tl_name, sizeof(tl_name)) && tl_name[0] && v <= 0) {
 			v = 1;
 		}
+		(void)PE_parse_boot_argn("ydk_tl_from", &tl_from, sizeof(tl_from));
 		ydk_tl_parent = pp;
 		ydk_tl = v;
 	}
@@ -1588,6 +1694,12 @@ tl_note(char kind, uint64_t a, uint64_t b)
 		tl_started = 1;
 	} else if (!tl_started || pid != ydk_tl_parent) {
 		return;
+	}
+	if (tl_from != 0) {
+		if (kind != 'S' || a != tl_from) {
+			return;
+		}
+		tl_from = 0;
 	}
 	uint32_t i = __atomic_fetch_add(&tl_n, 1, __ATOMIC_RELAXED);
 	if (i < TL_N) {
@@ -1891,6 +2003,10 @@ file_read_around(struct ydk_uthread *u, vm_map_t map, uint64_t pg)
 		win = ydk_famax;
 	}
 	uint64_t last = pg;
+	int batch = faramp_mode() > 0 && win >= 2;
+	int dslot = batch ? ydk_replay_sync_begin(pmap) : -1;
+	uint64_t done[64];
+	uint32_t ndone = 0;
 	for (int i = 1; i <= win; i++) {
 		uint64_t va = pg + (uint64_t)i * PAGE_SIZE;
 		if (va >= end) {
@@ -1905,6 +2021,17 @@ file_read_around(struct ydk_uthread *u, vm_map_t map, uint64_t pg)
 		}
 		last = va;
 		__atomic_fetch_add(&fr_pages, 1, __ATOMIC_RELAXED);
+		if (dslot >= 0) {
+			done[ndone++] = va;
+			if (ndone == 64) {
+				ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 1);
+				ndone = 0;
+				dslot = (i < win) ? ydk_replay_sync_begin(pmap) : -1;
+			}
+		}
+	}
+	if (dslot >= 0) {
+		ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 1);
 	}
 	__atomic_fetch_add(&fr_trips, 1, __ATOMIC_RELAXED);
 	u->fr_last = last;
@@ -2078,6 +2205,114 @@ ct_grab16(void)
 }
 
 /* 16 枚続きを取り、このスレッドの席に置く。席の番号 (取れなければ -1) */
+static LCK_SPIN_DECLARE(ydk_ct_small_lck, &ydk_user_lck_grp);
+static vm_page_t ct_small_head;
+static int ct_small_cnt;
+
+/* ydk_subview=1: 2〜15 枚の連続物理ページを 16 枚プールから切り出して席に置く (pthread_t 8KB、execstack 32KB 用) */
+static int
+ct_begin_small(int want)
+{
+	if (want < 2 || want > 15) {
+		return -1;
+	}
+	vm_page_t mine = VM_PAGE_NULL, rem = VM_PAGE_NULL;
+	lck_spin_lock(&ydk_ct_small_lck);
+	if (ct_small_cnt >= want) {
+		mine = ct_small_head;
+		vm_page_t tail = mine;
+		for (int i = 1; i < want; i++) {
+			tail = NEXT_PAGE(tail);
+		}
+		ct_small_head = NEXT_PAGE(tail);
+		NEXT_PAGE(tail) = VM_PAGE_NULL;
+		ct_small_cnt -= want;
+	} else {
+		rem = ct_small_head;
+		ct_small_head = VM_PAGE_NULL;
+		ct_small_cnt = 0;
+	}
+	lck_spin_unlock(&ydk_ct_small_lck);
+	while (rem != VM_PAGE_NULL) {
+		vm_page_t nx = NEXT_PAGE(rem);
+		NEXT_PAGE(rem) = VM_PAGE_NULL;
+		VM_PAGE_FREE(rem);
+		rem = nx;
+	}
+	if (mine == VM_PAGE_NULL) {
+		vm_page_t list = ct_grab16();
+		if (list == VM_PAGE_NULL) {
+			return -1;
+		}
+		mine = list;
+		vm_page_t tail = mine;
+		for (int i = 1; i < want; i++) {
+			tail = NEXT_PAGE(tail);
+		}
+		vm_page_t rest = NEXT_PAGE(tail);
+		NEXT_PAGE(tail) = VM_PAGE_NULL;
+		lck_spin_lock(&ydk_ct_small_lck);
+		if (ct_small_cnt == 0 && rest != VM_PAGE_NULL) {
+			ct_small_head = rest;
+			ct_small_cnt = 16 - want;
+			rest = VM_PAGE_NULL;
+		}
+		lck_spin_unlock(&ydk_ct_small_lck);
+		while (rest != VM_PAGE_NULL) {
+			vm_page_t nx = NEXT_PAGE(rest);
+			NEXT_PAGE(rest) = VM_PAGE_NULL;
+			VM_PAGE_FREE(rest);
+			rest = nx;
+		}
+	}
+	int slot = -1;
+	thread_t none = THREAD_NULL;
+	for (int i = 0; i < CT_SLOTS && slot < 0; i++) {
+		if (ct_slot[i].th == THREAD_NULL &&
+		    __atomic_compare_exchange_n(&ct_slot[i].th, &none, current_thread(), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			slot = i;
+		}
+		none = THREAD_NULL;
+	}
+	if (slot < 0) {
+		while (mine != VM_PAGE_NULL) {
+			vm_page_t nx = NEXT_PAGE(mine);
+			NEXT_PAGE(mine) = VM_PAGE_NULL;
+			VM_PAGE_FREE(mine);
+			mine = nx;
+		}
+		return -1;
+	}
+	ct_slot[slot].head = mine;
+	ct_slot[slot].dpmap = PMAP_NULL;
+	ct_slot[slot].lo = 0;
+	ct_slot[slot].hi = 0;
+	__atomic_fetch_add(&ydk_page_grab_active, 1, __ATOMIC_ACQ_REL);
+	return slot;
+}
+
+/* replay_ydk.c から: 連続物理ページの確保・解放 (ydk_subview=1 かつ ydk_contig=1 の時だけ) */
+int ydk_ct_begin_small(int want);
+int
+ydk_ct_begin_small(int want)
+{
+	if (subview_mode() <= 0 || ydk_contig <= 0) {
+		return -1;
+	}
+	return ct_begin_small(want);
+}
+
+static void ct_end(int slot);
+
+void ydk_ct_end_small(int slot);
+void
+ydk_ct_end_small(int slot)
+{
+	if (slot >= 0) {
+		ct_end(slot);
+	}
+}
+
 static int
 ct_begin(void)
 {
@@ -2742,6 +2977,19 @@ ap_note(struct ydk_uthread *u, pmap_t pmap, uint64_t va, int fcls)
 	}
 }
 
+/* 起動の引数 ydk_apblk (下の stack_prefault の中と、mach_vm_map の整列) */
+static int
+apblk_mode(void)
+{
+	static int m = -1;
+	if (m < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("ydk_apblk", &v, sizeof(v));
+		m = v > 0 ? v : 0;
+	}
+	return m;
+}
+
 static void
 stack_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 {
@@ -2821,8 +3069,20 @@ stack_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 		int dslot = npg > 1 ? ydk_replay_sync_begin(pmap) : -1;
 		uint64_t done[8];
 		uint32_t ndone = 0;
+		/*
+		 * ydk_subview=1: 末尾 2 ページ (pthread_t 8KB) が同一 64KB 塊内なら連続物理ページで 1 つの 8KB ビューにする。
+		 * 先頭のスタック側ページ (npg >= 3 の i < npg - 2) は先に通常確保し、bsdthread_terminate の unmap が 8KB ビューを
+		 * 割らないように分離する (かつ pmap_expand を先に済ませて連続ページを奪われないようにする)
+		 */
+		uint64_t pair_start = (subview_mode() > 0 && ydk_contig > 0 && npg >= 2 &&
+		    (((lo + (npg - 2) * PAGE_SIZE) & ~0xffffull) == ((lo + (npg - 1) * PAGE_SIZE) & ~0xffffull)))
+		    ? (npg - 2) : npg;
+		int cslot = -1;
 		for (uint64_t i = 0; i < npg; i++) {
 			uint64_t va = lo + i * PAGE_SIZE;
+			if (i == pair_start && cslot < 0 && pmap_pte(pmap, va) != NULL) {
+				cslot = ct_begin_small(2);
+			}
 			if (vm_fault(map, va, VM_PROT_READ | VM_PROT_WRITE, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) ==
 			    KERN_SUCCESS) {
 				__atomic_fetch_add(&sf_pages, 1, __ATOMIC_RELAXED);
@@ -2830,6 +3090,9 @@ stack_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 					done[ndone++] = va;
 				}
 			}
+		}
+		if (cslot >= 0) {
+			ct_end(cslot);
 		}
 		ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 0);
 		return;
@@ -2914,11 +3177,56 @@ stack_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 	if (noffs == 0) {
 		return;
 	}
+	/* オフセットを昇順に並べ、同一 64KB 塊内の連続オフセットは連続物理ページで subview にまとめる */
+	for (uint32_t i = 1; i < noffs; i++) {
+		uint32_t o = offs[i];
+		uint32_t j = i;
+		while (j > 0 && offs[j - 1] > o) {
+			offs[j] = offs[j - 1];
+			j--;
+		}
+		offs[j] = o;
+	}
 	/* 範囲全体の RW 確認を 1 回で済ませ、個別 vm_map ロック往復を省く */
 	bool whole_rw = (sc == 0x20000c5ull) ||
 	    vm_map_check_protection(map, base_pg, base_pg + (avail << PAGE_SHIFT), VM_PROT_READ | VM_PROT_WRITE,
 	        VM_SANITIZE_CALLER_USERACC);
 	__atomic_fetch_add(&sf_calls, 1, __ATOMIC_RELAXED);
+	/*
+	 * ydk_apblk=N (既定 0 で切る。12-16): 64KB の境から始まる確保で、頭の塊の 16 枚のうち N 枚以上を先に置くなら、続きの物理ページで
+	 * 塊をまるごと置き、ビュー 1 つにする。dyld は exec のたびに 128KB の作業領域を 7 回取っては返し、毎回 4KB のビューを
+	 * 8 枚置いて 8 枚外していた (posix_spawn 1 回で vm_map と deallocate に約 440 µs)
+	 */
+	int apblk = apblk_mode();
+	if (ydk_tl_active()) {
+		tl_note('g', base_pg, (avail << 32) | ((uint64_t)tag << 16) | noffs); /* 調べの時系列: 取った番地、枚数、tag、先に置く枚数 */
+	}
+	if (apblk > 0 && ydk_contig > 0 && whole_rw && (base_pg & 0xffffull) == 0 && avail >= 16 && pmap_pte(pmap, base_pg) != NULL) {
+		uint32_t c0 = 0;
+		while (c0 < noffs && offs[c0] < 16) {
+			c0++;
+		}
+		int fresh = c0 >= (uint32_t)apblk;
+		for (uint64_t va = base_pg; fresh && va < base_pg + 0x10000ull; va += PAGE_SIZE) {
+			pt_entry_t *pte = pmap_pte(pmap, va);
+			fresh = pte != NULL && !(*pte & INTEL_PTE_VALID);
+		}
+		int cs = fresh ? ct_begin() : -1;
+		if (cs >= 0) {
+			ct_slot[cs].lo = base_pg;
+			ct_slot[cs].hi = base_pg + 0x10000ull;
+			ct_slot[cs].dpmap = pmap;
+			for (uint64_t va = base_pg; va < base_pg + 0x10000ull; va += PAGE_SIZE) {
+				if (vm_fault(map, va, VM_PROT_READ | VM_PROT_WRITE, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) !=
+				    KERN_SUCCESS) {
+					break;
+				}
+				__atomic_fetch_add(&sf_pages, 1, __ATOMIC_RELAXED);
+			}
+			ct_end(cs);
+			__atomic_fetch_add(&sf_blocks, 1, __ATOMIC_RELAXED);
+		}
+	}
 	int dslot = noffs > 1 ? ydk_replay_sync_begin(pmap) : -1;
 	uint64_t done[AP_OFFS];
 	uint32_t ndone = 0;
@@ -3012,6 +3320,28 @@ prot_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 			}
 		}
 		return;
+	}
+	if (u != NULL && u->ev.kind == YDK_UEV_SYSCALL && ydk_align64k > 0) {
+		const uint64_t *ag = u->ev.regs.gpr;
+		if (ag[0] == 0x2000049ull && !(ss->isf.rflags & EFL_CF) && ag[6] >= 0x10000ull &&
+		    (ag[7] & 0xffffull) == 0 && ag[7] >= 0x100000000ull && ag[7] < 0x7FF800000000ull) {
+			/* munmap(addr, len) で 64KB 整列領域が空いた: 次回の mmap ヒントに記憶して走査を省く */
+			int sl = upmap_slot_fast(vm_map_pmap(th->map));
+			if (sl >= 0) {
+				upmap[sl].mmap_hint = ag[7];
+			}
+		} else if (ag[0] == 0x20000c5ull && !(ss->isf.rflags & EFL_CF) && ag[7] == 0 && (ag[10] & 0x1000u) &&
+		    !(ag[10] & 0x10u) && ag[6] >= 0x10000ull) {
+			int sl = upmap_slot_fast(vm_map_pmap(th->map));
+			if (sl >= 0) {
+				if ((ss->rax & 0xffffull) == 0 && ss->rax >= 0x100000000ull) {
+					uint64_t nxt = ss->rax + ((ag[6] + 0xffffull) & ~0xffffull);
+					upmap[sl].mmap_hint = (nxt > ss->rax && nxt < 0x7FF800000000ull) ? nxt : 0;
+				} else {
+					upmap[sl].mmap_hint = 0; /* ヒントが外れたので次回探索し直す */
+				}
+			}
+		}
 	}
 	if (u != NULL && u->ev.kind == YDK_UEV_SYSCALL && ydk_forkcow != 0) {
 		forkcow_return(u, th, ss);
@@ -3271,6 +3601,9 @@ shared_read_around(vm_map_t map, uint64_t pg)
 	uint64_t span = (uint64_t)ydk_faround_shr * PAGE_SIZE;
 	uint64_t lo = pg & ~(span - 1);
 	pmap_t pmap = vm_map_pmap(map);
+	int dslot = faramp_mode() > 0 ? ydk_replay_sync_begin(pmap) : -1;
+	uint64_t done[64];
+	uint32_t ndone = 0;
 	for (uint64_t va = lo; va < lo + span; va += PAGE_SIZE) {
 		if (va == pg) {
 			continue;
@@ -3283,6 +3616,17 @@ shared_read_around(vm_map_t map, uint64_t pg)
 			break;
 		}
 		__atomic_fetch_add(&fs_pages, 1, __ATOMIC_RELAXED);
+		if (dslot >= 0) {
+			done[ndone++] = va;
+			if (ndone == 64) {
+				ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 1);
+				ndone = 0;
+				dslot = ydk_replay_sync_begin(pmap);
+			}
+		}
+	}
+	if (dslot >= 0) {
+		ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 1);
 	}
 	__atomic_fetch_add(&fs_trips, 1, __ATOMIC_RELAXED);
 }
@@ -3371,7 +3715,7 @@ fault_around(struct ydk_uthread *u, vm_map_t map, uint64_t addr, uint64_t err, i
 		int m = 64;
 		(void)PE_parse_boot_argn("ydk_famax", &m, sizeof(m));
 		v = v < 0 ? 0 : (v > 64 ? 64 : v);
-		ydk_famax = m < v ? v : (m > 256 ? 256 : m);
+		ydk_famax = m < v ? v : (m > 512 ? 512 : m);
 		int fp = 0;
 		(void)PE_parse_boot_argn("ydk_faprev", &fp, sizeof(fp));
 		ydk_faprev = fp > 0;
@@ -3512,12 +3856,32 @@ fault_around(struct ydk_uthread *u, vm_map_t map, uint64_t addr, uint64_t err, i
 		}
 	}
 	if (ydk_contig > 0) {
-		/*
-		 * 窓の終わりを塊 (64KB) の終わりまで伸ばす: 次のトラップのページが塊の頭に来て、トラップの前に席を取れる
-		 * (ct_pre_trap)。窓が塊の途中で終わると、次のトラップのページを含む塊が 4KB のビューで残る
-		 */
-		uint64_t end = ((pg + (uint64_t)win * PAGE_SIZE) | 0xffffull) & ~(uint64_t)PAGE_MASK;
-		win = (int)((end - pg) / PAGE_SIZE);
+		if (faramp_mode() > 0 && u->fa_seq >= 2) {
+			/*
+			 * ydk_faramp=1: 連続書きの窓の終端を 256KB → 1MB → 2MB 境界に揃えて大きく伸ばす。
+			 * 4MB 無名領域を 11 ビュー → 5 ビューに集約し、UnmapViewOfFile2 回数とフォルト回数を半減する
+			 */
+			uint64_t bnd = u->fa_seq == 2 ? 0x40000ull : u->fa_seq == 3 ? 0x100000ull : 0x200000ull;
+			uint64_t max_bytes = (uint64_t)ydk_famax * PAGE_SIZE;
+			uint64_t aligned_end = (pg + bnd) & ~(bnd - 1);
+			if (aligned_end <= pg) {
+				aligned_end = pg + 0x10000ull;
+			}
+			if (aligned_end - pg > max_bytes) {
+				aligned_end = pg + max_bytes;
+			}
+			uint64_t end = ((aligned_end - PAGE_SIZE) | 0xffffull) & ~(uint64_t)PAGE_MASK;
+			if (end > pg) {
+				win = (int)((end - pg) / PAGE_SIZE);
+			}
+		} else {
+			/*
+			 * 窓の終わりを塊 (64KB) の終わりまで伸ばす: 次のトラップのページが塊の頭に来て、トラップの前に席を取れる
+			 * (ct_pre_trap)。窓が塊の途中で終わると、次のトラップのページを含む塊が 4KB のビューで残る
+			 */
+			uint64_t end = ((pg + (uint64_t)win * PAGE_SIZE) | 0xffffull) & ~(uint64_t)PAGE_MASK;
+			win = (int)((end - pg) / PAGE_SIZE);
+		}
 	}
 	uint64_t wend = pg + (uint64_t)win * PAGE_SIZE; /* 窓の最後のページ */
 	uint64_t fstop = 0;                              /* ydk_contig: 窓の中の最初のファイルの領域の頭 (0 は無い) */
@@ -4012,7 +4376,9 @@ ut_drop_host(struct ydk_uthread *u)
 	fs_leave(u);
 	__atomic_store_n(&u->utid, 0, __ATOMIC_SEQ_CST);
 	if (upid && utid) {
+		tl_note('D', (uint64_t)upid, (uint64_t)utid); /* 調べの時系列: ホストのスレッドを捨てる前と後 */
 		ydk_host->uthread_exit(upid, utid);
+		tl_note('d', (uint64_t)upid, (uint64_t)utid);
 	}
 }
 
@@ -5051,8 +5417,44 @@ urun_retry:;
 					}
 				}
 				tl_note('X', 0, 0);
+				if (ydk_execstack < 0) {
+					int es = 0;
+					(void)PE_parse_boot_argn("ydk_execstack", &es, sizeof(es));
+					ydk_execstack = (es > 0) ? (es > 16 ? 16 : es) : 0;
+				}
+				if (ydk_execstack > 0 && ydk_proc_did_exec(get_bsdtask_info(current_task()))) {
+					uint64_t top = trunc_page(ss->isf.rsp);
+					uint64_t npg = (uint64_t)ydk_execstack;
+					uint64_t lo = top >= npg * PAGE_SIZE ? top - npg * PAGE_SIZE : 0;
+					if (lo >= YDK_USER_HOST_MIN && top <= 0x7FF800000000ull && top > lo &&
+					    vm_map_check_protection(th->map, lo, top, VM_PROT_READ | VM_PROT_WRITE,
+					        VM_SANITIZE_CALLER_USERACC)) {
+						int dslot = ydk_replay_sync_begin(pm);
+						int cslot = -1;
+						if (subview_mode() > 0 && ydk_contig > 0 && npg >= 2 && npg <= 15 && pmap_pte(pm, lo) != NULL) {
+							cslot = ct_begin_small((int)npg);
+						}
+						uint64_t done[16];
+						uint32_t ndone = 0;
+						for (uint64_t va = lo; va < top; va += PAGE_SIZE) {
+							pt_entry_t *pte = pmap_pte(pm, va);
+							if (pte != NULL && (*pte & INTEL_PTE_VALID) && (*pte & INTEL_PTE_WRITE)) {
+								continue;
+							}
+							if (vm_fault(th->map, va, VM_PROT_READ | VM_PROT_WRITE, FALSE, VM_KERN_MEMORY_NONE,
+							        THREAD_UNINT, NULL, 0) == KERN_SUCCESS && ndone < 16) {
+								done[ndone++] = va;
+							}
+						}
+						if (cslot >= 0) {
+							ct_end(cslot);
+						}
+						ydk_replay_sync_flush_ex(dslot, pm, done, ndone, 0);
+					}
+				}
 				/* exec の後の初めての走りなら、前の同じプログラムのファイルのページを先に解く (replay_ydk.c。ydk_srreplay_file=1) */
 				ydk_replay_exec(current_task());
+				keepro_done(vm_map_pmap(th->map), upid_of(vm_map_pmap(th->map)));
 				tl_note('x', 0, 0);
 			}
 			continue;
@@ -5073,6 +5475,7 @@ urun_retry:;
 	/* タスクの pmap の ydkproc (exec の後は新しい pmap なので、前のホストのスレッドは捨てる) */
 	if (upid <= 0) {
 		upid = upid_get(vm_map_pmap(th->map));
+		keepro_done(vm_map_pmap(th->map), upid);
 	}
 	if (u->upid != upid) {
 		ut_drop_host(u);
@@ -6372,13 +6775,69 @@ ydk_syscall(x86_saved_state_t *state)
 			}
 		}
 	}
+	if (ydk_align64k < 0) {
+		int a64 = 0;
+		(void)PE_parse_boot_argn("ydk_align64k", &a64, sizeof(a64));
+		ydk_align64k = a64 > 0 ? 1 : 0;
+	}
 	switch (cls) {
 	case SYSCALL_CLASS_UNIX:
+		if (ydk_align64k > 0 && (ss->rax & 0xffffffu) == 197u && ss->rdi == 0 && (ss->r10 & 0x1000u) &&
+		    !(ss->r10 & 0x10u) && ss->rsi >= 0x10000ull && ss->rsi <= 0x100000000ull) {
+			vm_map_t map = current_map();
+			if (map != VM_MAP_NULL) {
+				int sl = upmap_slot_fast(vm_map_pmap(map));
+				uint64_t cached = (sl >= 0 && upmap[sl].mmap_hint >= 0x100000000ull &&
+				    (upmap[sl].mmap_hint & 0xffffull) == 0) ? upmap[sl].mmap_hint : 0;
+				if (cached != 0) {
+					/* 既知の 64KB 整列ヒントを vm_map ロック無しで直渡し (空きなら XNU が即採用、埋まっていれば通常探索へ) */
+					ss->rdi = cached;
+				} else {
+					uint64_t rlen = (ss->rsi + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+					uint64_t a = 0, hint = 0;
+					vm_map_ilk_lock_shared(map);
+					/* ASLR 下限より下にヒントを置くと XNU に無視されるため、4GB 以上の先頭領域の後ろから探す */
+					vm_map_entry_t first = VM_MAP_ENTRY_NULL;
+					(void)vm_map_lookup_or_next(map, (vm_map_address_t)0x100000000ull, &first);
+					a = (first != VM_MAP_ENTRY_NULL && first != vm_map_to_entry(map)) ? first->vme_end : 0x100000000ull;
+					for (int step = 0; step < 64 && a < 0x7FF800000000ull; step++) {
+						uint64_t cand = (a + 0xffffull) & ~0xffffull;
+						if (cand + rlen <= cand || cand + rlen > 0x7FF800000000ull) {
+							break;
+						}
+						vm_map_entry_t nxt = VM_MAP_ENTRY_NULL;
+						bool in = vm_map_lookup_or_next(map, (vm_map_address_t)cand, &nxt);
+						if (!in && (nxt == vm_map_to_entry(map) || nxt->vme_start >= cand + rlen)) {
+							hint = cand;
+							break;
+						}
+						if (nxt == vm_map_to_entry(map) || nxt->vme_end <= a) {
+							break;
+						}
+						a = nxt->vme_end;
+					}
+					vm_map_ilk_unlock_shared(map);
+					if (hint != 0) {
+						ss->rdi = hint;
+						if (sl >= 0) {
+							upmap[sl].mmap_hint = hint;
+						}
+					}
+				}
+			}
+		}
 		if (ydk_win_anon > 0) {
 			ydk_win_anon_pre_unix(ss);
 		}
 		unix_syscall64(state);
 	case SYSCALL_CLASS_MACH:
+		if (ydk_align64k > 0 && (ss->rax & 0xffffffu) == 15u && ss->r10 == 0 && (ss->r8 & 1u) &&
+		    ss->rdx >= 0x10000ull && (((ss->r8 >> 24) & 0xffu) != VM_MEMORY_STACK)) {
+			ss->r10 = 0xffffull;
+		} else if ((ss->rax & 0xffffffu) == 15u && (ss->r8 & 1u) && ((ss->r8 >> 24) & 0xffu) == 60u && ss->rdx >= 0x10000ull &&
+		    ss->r10 < 0xffffull && (ss->r10 & (ss->r10 + 1)) == 0 && apblk_mode() > 0) {
+			ss->r10 = 0xffffull; /* ydk_apblk: dyld の作業領域 (tag 60) は mask がページの大きさ - 1。64KB の境にそろえる */
+		}
 		if (ydk_win_anon > 0) {
 			ydk_win_anon_pre_mach(ss);
 		}

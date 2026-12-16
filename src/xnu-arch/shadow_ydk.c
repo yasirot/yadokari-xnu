@@ -567,6 +567,17 @@ drop_all(struct ydk_shadow_pm *s, uint64_t lo, uint64_t hi, uint32_t n, int whol
  * 違っていて穴を開けた (va を含む粒は写し終えた) なら 2 で、*next に続きの番地を返す
  */
 int ydk_shadow_take(struct ydk_shadow_pm *s, uint64_t va, uint64_t pte, uint64_t *next);
+bool ydk_shadow_in_chunk(const struct ydk_shadow_pm *s, uint64_t va);
+bool
+ydk_shadow_in_chunk(const struct ydk_shadow_pm *s, uint64_t va)
+{
+	if (s == NULL) {
+		return false;
+	}
+	uint64_t c0 = va & ~0xffffull;
+	return c0 + 0x10000ull > s->lo && c0 < s->hi;
+}
+
 int
 ydk_shadow_take(struct ydk_shadow_pm *s, uint64_t va, uint64_t pte, uint64_t *next)
 {
@@ -1333,8 +1344,7 @@ ydk_shadow_covers(pmap_t pmap, uint64_t va, uint32_t need_prot)
 				continue;
 			}
 			uint32_t g = d->maps[i].gbase + (uint32_t)((va - a) >> YDK_SHADOW_GRAN_SHIFT);
-			uint32_t un = sids[s->sidx].ubase[i] + (uint32_t)((va - a) >> SH_UNIT_SHIFT);
-			if (!hole(s, g) && unit_placed(s, un) && (need_prot & ~d->maps[i].prot) == 0) {
+			if (!hole(s, g) && (need_prot & ~d->maps[i].prot) == 0) {
 				ok = true;
 			}
 			break;
@@ -1369,8 +1379,7 @@ ydk_shadow_covers_batch(pmap_t pmap, const uint64_t *va_fl, uint32_t n, uint8_t 
 					continue;
 				}
 				uint32_t g = d->maps[i].gbase + (uint32_t)((a - mlo) >> YDK_SHADOW_GRAN_SHIFT);
-				uint32_t un = sids[s->sidx].ubase[i] + (uint32_t)((a - mlo) >> SH_UNIT_SHIFT);
-				if (!hole(s, g) && unit_placed(s, un) && (need & ~d->maps[i].prot) == 0) {
+				if (!hole(s, g) && (need & ~d->maps[i].prot) == 0) {
 					out[k] = 1;
 				}
 				break;

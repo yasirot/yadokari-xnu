@@ -316,12 +316,20 @@ ydk_boot(void)
 	if (ydk_smbios_pa && ydk_smbios_pa < mem_top) {
 		mem_top = ydk_smbios_pa;
 	}
+	/*
+	 * 物理メモリの上端を 2MB (512 ページ) 境界にそろえる (12-15):
+	 * i386_vm_init は avail_end = (NumberOfPages - 1) * PAGE_SIZE にし、x86_64/pmap.c は pv_lock_table の直後に
+	 * pv_lock_table_size(npages) = (npages + 7) / 8 バイト足して pv_hash_lock_table を置く。NumberOfPages が 32 の倍数で
+	 * ないと (例: 2GB で bootkexts_pa 0x7fe10000 → npages 0x7fe0f → 0xffc2 バイト)、pv_hash_lock_table が 4 バイト境界から
+	 * 2 バイトずれ、lock btsl / btrl が 64B キャッシュライン境界をまたぐ split lock になり 1 回 約 7 µs 止まる
+	 */
+	mem_top &= ~(uint64_t)0x1fffffull;
 	ydk_memmap[0].NumberOfPages = mem_top >> 12;
 	/*
 	 * 画面と kext は min(上端, YDK_LOW_PLACE_TOP) の下に詰めてある (host.h)。物理メモリが 4GB を超える時は、その上から
 	 * 上端までをもう 1 つの使える範囲にする
 	 */
-	uint64_t top = ydk_host->ramdisk_size ? ydk_host->ramdisk_pa : ydk_host->phys_size;
+	uint64_t top = (ydk_host->ramdisk_size ? ydk_host->ramdisk_pa : ydk_host->phys_size) & ~(uint64_t)0x1fffffull;
 	uint64_t place_top = top < YDK_LOW_PLACE_TOP ? top : YDK_LOW_PLACE_TOP;
 	uint32_t nmap = 1;
 	if (mem_top < top && place_top < top) {

@@ -725,7 +725,12 @@ GRO int sys_try_local(struct ydk_sysblk *b)
 		return 2; /* WakeByAddress* は xsave 保護下の sys_slow(b, 3) で呼ぶ */
 	}
 
-	/* ulock_wait (515) / ulock_wait2 (544): まず非ブロッキングで値を確認 */
+	/* ulock_wait (515) / ulock_wait2 (544): まず非ブロッキングで値を確認し、短い待ちはプロセス内で軽く空回りしてから WaitOnAddress へ */
+	uint64_t raw_to = s->regs.gpr[10];
+	/* タイムアウトが極端に短い (15 µs 未満) 場合は空回りせず WaitOnAddress へ渡す */
+	int allow_spin = unfair && b->spin_ticks > 0 &&
+			 (raw_to == 0 || (no == 544 ? raw_to >= 15000ull : raw_to >= 15ull));
+	uint64_t spin_lim = allow_spin ? (b->spin_ticks * 2 / 5) : 0; /* 既定 50 µs の 40% = 約 20 µs */
 	if (sz == 4) {
 		uint32_t cur = 0;
 		if (!ydk_probe_u32(addr, &cur)) {
@@ -738,6 +743,32 @@ GRO int sys_try_local(struct ydk_sysblk *b)
 			s->n_local_ulock++;
 			return 1;
 		}
+		if (spin_lim) {
+			__atomic_store_n(&s->ulock_abort, 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&s->ulock_wait, 1, __ATOMIC_SEQ_CST);
+			uint64_t t0 = __builtin_ia32_rdtsc();
+			do {
+				if (__atomic_load_n(&s->ulock_abort, __ATOMIC_ACQUIRE)) {
+					__atomic_store_n(&s->ulock_wait, 0, __ATOMIC_SEQ_CST);
+					__atomic_store_n(&ulock_xnu_ever[bkt], 1, __ATOMIC_RELEASE);
+					return 0;
+				}
+				if (!ydk_probe_u32(addr, &cur)) {
+					__atomic_store_n(&s->ulock_wait, 0, __ATOMIC_SEQ_CST);
+					__atomic_store_n(&ulock_xnu_ever[bkt], 1, __ATOMIC_RELEASE);
+					return 0;
+				}
+				if (cur != (uint32_t)val) {
+					__atomic_store_n(&s->ulock_wait, 0, __ATOMIC_SEQ_CST);
+					int32_t w = __atomic_load_n(&ulock_waiters[bkt], __ATOMIC_ACQUIRE);
+					ulock_set_ret(s, op, w > 0 ? 1 : 0, 0);
+					s->n_local_ulock++;
+					return 1;
+				}
+				__asm__ volatile("pause");
+			} while (__builtin_ia32_rdtsc() - t0 < spin_lim);
+			__atomic_store_n(&s->ulock_wait, 0, __ATOMIC_SEQ_CST);
+		}
 	} else {
 		uint64_t cur = 0;
 		if (!ydk_probe_u64(addr, &cur)) {
@@ -749,6 +780,32 @@ GRO int sys_try_local(struct ydk_sysblk *b)
 			ulock_set_ret(s, op, w > 0 ? 1 : 0, 0);
 			s->n_local_ulock++;
 			return 1;
+		}
+		if (spin_lim) {
+			__atomic_store_n(&s->ulock_abort, 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&s->ulock_wait, 1, __ATOMIC_SEQ_CST);
+			uint64_t t0 = __builtin_ia32_rdtsc();
+			do {
+				if (__atomic_load_n(&s->ulock_abort, __ATOMIC_ACQUIRE)) {
+					__atomic_store_n(&s->ulock_wait, 0, __ATOMIC_SEQ_CST);
+					__atomic_store_n(&ulock_xnu_ever[bkt], 1, __ATOMIC_RELEASE);
+					return 0;
+				}
+				if (!ydk_probe_u64(addr, &cur)) {
+					__atomic_store_n(&s->ulock_wait, 0, __ATOMIC_SEQ_CST);
+					__atomic_store_n(&ulock_xnu_ever[bkt], 1, __ATOMIC_RELEASE);
+					return 0;
+				}
+				if (cur != val) {
+					__atomic_store_n(&s->ulock_wait, 0, __ATOMIC_SEQ_CST);
+					int32_t w = __atomic_load_n(&ulock_waiters[bkt], __ATOMIC_ACQUIRE);
+					ulock_set_ret(s, op, w > 0 ? 1 : 0, 0);
+					s->n_local_ulock++;
+					return 1;
+				}
+				__asm__ volatile("pause");
+			} while (__builtin_ia32_rdtsc() - t0 < spin_lim);
+			__atomic_store_n(&s->ulock_wait, 0, __ATOMIC_SEQ_CST);
 		}
 	}
 	return 2;

@@ -414,6 +414,8 @@ struct ydk_host_ops {
 	 * デバッガーなし (VEH 専用) の作り置きプール (UP_SPARE_VEH) から ydkproc を返す
 	 */
 #define YDK_UCREATE_VEH 1u
+/* 12-16 (ydk_keepro=1): 8 ビット目から上に fork の親の pid。前の同じ親の子が残した、読むだけのビューのある ydkproc を優先して返す */
+#define YDK_UCREATE_FORK_SHIFT 8
 	int32_t (YDK_SYSV *uproc_create_ex)(uint32_t flags);
 	/*
 	 * 版 41 (12-14):
@@ -422,6 +424,8 @@ struct ydk_host_ops {
 	 * - ushadow_sync_units: prof_place / hot_place の複数 2MB 単位を 1 回の host_call で一括確認・配置する
 	 */
 #define YDK_UMAP_F_PREFETCH 1u
+/* 12-16 (ydk_keepro=1): 置き終えた。残してあったビューのうち、ここまでに同じ物理ページと確かめなかったものを全部外す */
+#define YDK_UMAP_F_KEEP_DONE 2u
 	int32_t (YDK_SYSV *umap_batch)(int32_t upid, const struct ydk_umap_ent *ents, uint32_t n, uint32_t flags);
 	int32_t (YDK_SYSV *ushadow_sync_units)(const struct ydk_sh_units_req *req);
 };

@@ -32,6 +32,10 @@
 
 extern const struct ydk_host_ops *ydk_host;
 
+/* 調べの時系列 (user_ydk.c。起動の引数 ydk_tl / ydk_tl_name の時だけ) */
+extern int ydk_tl_active(void);
+extern void ydk_tl_note(char kind, uint64_t a, uint64_t b);
+
 /* pmap ごとの同期の錠 (pmap の番地で引く) */
 #define YDK_SYNC_LOCKS 64
 static volatile int ydk_sync_locks[YDK_SYNC_LOCKS];
@@ -47,11 +51,15 @@ void
 ydk_pmap_sync_lock(pmap_t pmap)
 {
 	volatile int *l = sync_lock_of(pmap);
+	uint64_t t0 = __improbable(ydk_tl_active()) ? mach_absolute_time() : 0;
 	disable_preemption();
 	while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE)) {
 		while (*l) {
 			__builtin_ia32_pause();
 		}
+	}
+	if (__improbable(t0 != 0) && mach_absolute_time() - t0 > 1000) {
+		ydk_tl_note('w', mach_absolute_time() - t0, pmap == kernel_pmap); /* 調べの時系列: 1 µs を超えた錠の待ち (ns) */
 	}
 }
 
@@ -115,12 +123,18 @@ void
 ydk_pmap_sync(pmap_t pmap, vm_map_offset_t start, vm_map_offset_t end)
 {
 	ydk_pmap_sync_lock(pmap);
+	if (__improbable(ydk_tl_active())) {
+		ydk_tl_note('u', start, ((end - start) >> PAGE_SHIFT) | ((uint64_t)(pmap == kernel_pmap) << 32)); /* 同期の始まり */
+	}
 	if (pmap != kernel_pmap) {
 		/* ユーザーのタスクの pmap は、そのタスクのホストのプロセス (ydkproc) に写す (user_ydk.c) */
 		extern void ydk_user_pmap_sync(pmap_t pmap, uint64_t start, uint64_t end);
 		ydk_user_pmap_sync(pmap, start, end);
 	} else {
 		ydk_pmap_sync_locked(pmap, start, end);
+	}
+	if (__improbable(ydk_tl_active())) {
+		ydk_tl_note('v', start, 0); /* 同期の終わり */
 	}
 	ydk_pmap_sync_unlock(pmap);
 }

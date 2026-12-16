@@ -93,10 +93,16 @@ struct rp_slot {
 	uint64_t va[RP_CAP];
 };
 
+/* 確かめの回の間隔 (起動の引数 ydk_srreplay_grow。下の probe_due) */
+struct rp_probe_st {
+	uint32_t ival, next;
+};
+
 struct rp_name {
 	char name[17];
 	uint32_t n;
 	uint32_t runs; /* つないだ回数 (確かめの回を決める) */
+	struct rp_probe_st pb;
 	uint64_t used; /* 入れ替えの順 (大きいほど新しい) */
 	uint64_t va[RP_CAP];
 };
@@ -133,6 +139,7 @@ struct fp_name {
 	char name[17];
 	uint32_t n;
 	uint32_t runs;
+	struct rp_probe_st pb;
 	uint64_t used;
 	struct fp_ent ent[FP_CAP];
 };
@@ -154,6 +161,7 @@ struct kp_name {
 	int32_t ppid;
 	uint32_t n;
 	uint32_t runs;
+	struct rp_probe_st pb;
 	uint64_t used;
 	uint64_t va[RP_CAP];
 };
@@ -169,7 +177,48 @@ static int rp_on = -1;
 static int fp_on = -1; /* 起動の引数 ydk_srreplay_file (既定 0) */
 static int kp_on = -1; /* 起動の引数 ydk_srreplay_fork (既定 0) */
 static uint32_t rp_probe = RP_PROBE; /* 確かめの回の間隔 (起動の引数 ydk_srreplay_probe) */
+/*
+ * 起動の引数 ydk_srreplay_grow=1 (既定 0。12-16): 確かめの回 (先に解かず、踏んだページを覚え直す) は 1 回 約 2.9 ms 余計にかかり、32 回に
+ * 1 回でも posix_spawn の平均を約 90 µs 上げていた。確かめの後に表がほとんど縮まなければ (使われないページが溜まっていない)
+ * 間隔を倍にし (RP_GROW_MAX 倍まで)、4 分の 1 を超えて縮むか表が一杯なら元の間隔に戻す。新しく踏んだページは毎回足される
+ * ので、中身が入れ替わった時も表は先に大きくなっていて、確かめで縮む
+ */
+#define RP_GROW_MAX 16
+static int rp_grow;
 static uint64_t rec_abs;
+
+static bool
+probe_due(uint32_t *runs, struct rp_probe_st *pb)
+{
+	uint32_t r = (*runs)++;
+	if (rp_grow <= 0) {
+		return r % rp_probe == 0;
+	}
+	if (pb->ival == 0) {
+		pb->ival = rp_probe;
+		pb->next = rp_probe;
+	}
+	if (r < pb->next) {
+		return false;
+	}
+	pb->next = r + pb->ival;
+	return true;
+}
+
+/* 確かめの回の記録を表に入れた時: 前の件数、新しい件数、表の大きさ */
+static void
+probe_done(uint32_t runs, struct rp_probe_st *pb, uint32_t was, uint32_t now, uint32_t cap)
+{
+	if (rp_grow <= 0 || pb->ival == 0) {
+		return;
+	}
+	if (was > 0 && now < cap && was < cap && now >= was - was / 4) {
+		pb->ival = pb->ival < rp_probe * RP_GROW_MAX ? pb->ival * 2 : pb->ival;
+	} else {
+		pb->ival = rp_probe;
+	}
+	pb->next = runs + pb->ival;
+}
 static LCK_GRP_DECLARE(ydk_replay_lck_grp, "ydk_replay");
 static LCK_MTX_DECLARE(ydk_replay_mtx, &ydk_replay_lck_grp);
 
@@ -251,6 +300,7 @@ enabled(void)
 		uint32_t pr = RP_PROBE;
 		(void)PE_parse_boot_argn("ydk_srreplay_probe", &pr, sizeof(pr));
 		rp_probe = pr > 0 ? pr : RP_PROBE;
+		(void)PE_parse_boot_argn("ydk_srreplay_grow", &rp_grow, sizeof(rp_grow));
 		rp_on = v;
 	}
 	return rp_on > 0;
@@ -281,6 +331,7 @@ commit_locked(struct rp_slot *s)
 			strlcpy(e->name, s->name, sizeof(e->name));
 			e->n = 0;
 			e->runs = 1;
+			e->pb = (struct rp_probe_st){0, 0};
 		}
 		/* 同じページは 1 件にまとめる (印は合わせる)。足す回は今の表の後ろに、入れ替える回は空から */
 		uint32_t m = s->merge ? e->n : 0;
@@ -295,6 +346,9 @@ commit_locked(struct rp_slot *s)
 			} else if (m < RP_CAP) {
 				e->va[m++] = s->va[i];
 			}
+		}
+		if (!s->merge) {
+			probe_done(e->runs, &e->pb, e->n, m, RP_CAP);
 		}
 		e->n = m;
 		e->used = ++name_clock;
@@ -359,7 +413,7 @@ ydk_replay_attach(task_t task)
 	for (int i = 0; i < RP_NAMES; i++) {
 		if (names[i].name[0] && strncmp(names[i].name, name, sizeof(names[i].name)) == 0) {
 			names[i].used = ++name_clock;
-			if (names[i].runs++ % rp_probe != 0) {
+			if (!probe_due(&names[i].runs, &names[i].pb)) {
 				n = names[i].n;
 				memcpy(va, names[i].va, n * sizeof(uint64_t));
 				merge = 1;
@@ -407,6 +461,39 @@ ydk_replay_attach(task_t task)
 	uint8_t sh_cov[RP_CAP];
 	if (n > 0) {
 		ydk_shadow_covers_batch(pmap, va, n, sh_cov);
+		uint32_t n_cov = 0;
+		for (uint32_t i = 0; i < n; i++) {
+			if (sh_cov[i]) {
+				n_cov++;
+			}
+		}
+		if (n_cov > 0) {
+			/*
+			 * 影が開く前 (最初のプロセス等) に記録された影カバー済み RO/RX 項目が RP_CAP を埋めたまま
+			 * 次の probe まで残り、__DATA / __DATA_CONST の新規記録を弾くのを防ぐため名前の表から取り除く
+			 */
+			lck_mtx_lock(&ydk_replay_mtx);
+			for (int idx = 0; idx < RP_NAMES; idx++) {
+				if (names[idx].name[0] && strncmp(names[idx].name, name, sizeof(names[idx].name)) == 0) {
+					uint32_t w = 0;
+					for (uint32_t j = 0; j < names[idx].n; j++) {
+						bool drop = false;
+						for (uint32_t k = 0; k < n; k++) {
+							if (sh_cov[k] && names[idx].va[j] == va[k]) {
+								drop = true;
+								break;
+							}
+						}
+						if (!drop) {
+							names[idx].va[w++] = names[idx].va[j];
+						}
+					}
+					names[idx].n = w;
+					break;
+				}
+			}
+			lck_mtx_unlock(&ydk_replay_mtx);
+		}
 	}
 	int dslot = ydk_replay_sync_begin(pmap);
 	uint64_t done[RP_CAP + 1];
@@ -476,6 +563,7 @@ fcommit_locked(struct fp_slot *s)
 			strlcpy(e->name, s->name, sizeof(e->name));
 			e->n = 0;
 			e->runs = 1;
+			e->pb = (struct rp_probe_st){0, 0};
 		}
 		uint32_t m = s->merge ? e->n : 0;
 		for (uint32_t i = 0; i < n; i++) {
@@ -492,6 +580,9 @@ fcommit_locked(struct fp_slot *s)
 			} else if (m < FP_CAP) {
 				e->ent[m++] = *r;
 			}
+		}
+		if (!s->merge) {
+			probe_done(e->runs, &e->pb, e->n, m, FP_CAP);
 		}
 		e->n = m;
 		e->used = ++fname_clock;
@@ -707,7 +798,7 @@ file_exec(task_t task)
 		for (int i = 0; i < RP_NAMES; i++) {
 			if (fnames[i].name[0] && strncmp(fnames[i].name, name, sizeof(fnames[i].name)) == 0) {
 				fnames[i].used = ++fname_clock;
-				if (fnames[i].runs++ % rp_probe != 0) {
+				if (!probe_due(&fnames[i].runs, &fnames[i].pb)) {
 					n = fnames[i].n;
 					memcpy(pl, fnames[i].ent, n * sizeof(struct fp_ent));
 					merge = 1;
@@ -791,6 +882,7 @@ kcommit_locked(struct kp_slot *s)
 			e->ppid = s->ppid;
 			e->n = 0;
 			e->runs = 1;
+			e->pb = (struct rp_probe_st){0, 0};
 		}
 		uint32_t m = s->merge ? e->n : 0;
 		for (uint32_t i = 0; i < n; i++) {
@@ -807,6 +899,9 @@ kcommit_locked(struct kp_slot *s)
 			} else if (m < RP_CAP) {
 				e->va[m++] = s->va[i];
 			}
+		}
+		if (!s->merge) {
+			probe_done(e->runs, &e->pb, e->n, m, RP_CAP);
 		}
 		e->n = m;
 		e->used = ++kname_clock;
@@ -845,7 +940,7 @@ fork_start(task_t task, int32_t ppid)
 	for (int i = 0; i < RP_NAMES; i++) {
 		if (knames[i].name[0] && knames[i].ppid == ppid && strncmp(knames[i].name, name, sizeof(knames[i].name)) == 0) {
 			knames[i].used = ++kname_clock;
-			if (knames[i].runs++ % rp_probe != 0) {
+			if (!probe_due(&knames[i].runs, &knames[i].pb)) {
 				n = knames[i].n;
 				memcpy(va, knames[i].va, n * sizeof(uint64_t));
 				merge = 1;
@@ -883,6 +978,16 @@ fork_start(task_t task, int32_t ppid)
 	if (n > 0) {
 		__atomic_fetch_add(&st.khit, 1, __ATOMIC_RELAXED);
 	}
+	/* 昇順に並べて (1) vm_map_ilk_lock_shared 走査を連続エントリで 1 回に集約し (2) 同一 64KB 塊の連続書きを subview 化 */
+	for (uint32_t i = 1; i < n; i++) {
+		uint64_t v = va[i];
+		uint32_t j = i;
+		while (j > 0 && va[j - 1] > v) {
+			va[j] = va[j - 1];
+			j--;
+		}
+		va[j] = v;
+	}
 	uint8_t sh_cov[RP_CAP];
 	if (n > 0) {
 		ydk_shadow_covers_batch(pmap, va, n, sh_cov);
@@ -891,44 +996,85 @@ fork_start(task_t task, int32_t ppid)
 	uint64_t done[RP_CAP + 1];
 	uint32_t ndone = 0;
 	ydk_tl_note('j', n, 0); /* 調べの時系列: vm_fault の前 (tlfork.py の X → j → k → x) */
-	for (uint32_t i = 0; i < n; i++) {
-		uint64_t a = va[i] & ~(uint64_t)PAGE_MASK, fl = va[i] & PAGE_MASK;
-		if (a == 0 || a >= RP_HI) {
+	extern int ydk_ct_begin_small(int want);
+	extern void ydk_ct_end_small(int slot);
+	uint64_t vme_lo = 0, vme_hi = 0;
+	int vme_shfile = 0;
+	for (uint32_t i = 0; i < n; ) {
+		uint64_t a0 = va[i] & ~(uint64_t)PAGE_MASK, fl0 = va[i] & PAGE_MASK;
+		if (a0 == 0 || a0 >= RP_HI || sh_cov[i]) {
+			if (a0 != 0 && a0 < RP_HI && sh_cov[i]) {
+				__atomic_fetch_add(&st.kskipped, 1, __ATOMIC_RELAXED);
+			}
+			i++;
 			continue;
 		}
-		if (sh_cov[i]) {
-			__atomic_fetch_add(&st.kskipped, 1, __ATOMIC_RELAXED);
-			continue;
+		/* 同一 64KB 塊内の連続する書きページ (2〜15 枚) をまとめて連続物理ページで解く */
+		uint32_t run = 1;
+		if ((fl0 & RP_W) && a0 >= 0x10000ull && a0 < RP_LO) {
+			uint64_t c0 = a0 & ~0xffffull;
+			while (i + run < n && run < 15 && !sh_cov[i + run]) {
+				uint64_t ak = va[i + run] & ~(uint64_t)PAGE_MASK;
+				uint64_t flk = va[i + run] & PAGE_MASK;
+				if (!(flk & RP_W) || ak != a0 + (uint64_t)run * PAGE_SIZE || (ak & ~0xffffull) != c0) {
+					break;
+				}
+				run++;
+			}
 		}
-		if ((fl & RP_W) && a < RP_LO) {
-			/* 親から受け継いだ共有ファイル (MAP_SHARED) を書かない子で汚さないよう高速確認して読みへ落とす */
-			vm_map_entry_t ent = VM_MAP_ENTRY_NULL;
-			vm_map_ilk_lock_shared(map);
-			if (vm_map_lookup_or_next(map, (vm_map_address_t)a, &ent) && !ent->is_sub_map) {
-				vm_object_t o = VME_OBJECT(ent);
-				if (o != VM_OBJECT_NULL && !o->internal && !ent->needs_copy) {
+		int cslot = -1;
+		if (run >= 2 && pmap_pte(pmap, a0) != NULL) {
+			cslot = ydk_ct_begin_small((int)run);
+		}
+		for (uint32_t k = 0; k < run; k++) {
+			uint64_t a = va[i + k] & ~(uint64_t)PAGE_MASK, fl = va[i + k] & PAGE_MASK;
+			if ((fl & RP_W) && a < RP_LO) {
+				if (a < vme_lo || a >= vme_hi) {
+					/* 親から受け継いだ共有ファイル (MAP_SHARED) を書かない子で汚さないようエントリ単位で確認 */
+					vm_map_entry_t ent = VM_MAP_ENTRY_NULL;
+					vme_lo = vme_hi = 0;
+					vme_shfile = 0;
+					vm_map_ilk_lock_shared(map);
+					if (vm_map_lookup_or_next(map, (vm_map_address_t)a, &ent) && !ent->is_sub_map) {
+						vme_lo = ent->vme_start;
+						vme_hi = ent->vme_end;
+						vm_object_t o = VME_OBJECT(ent);
+						if (o != VM_OBJECT_NULL && !o->internal && !ent->needs_copy) {
+							vme_shfile = 1;
+						}
+					}
+					vm_map_ilk_unlock_shared(map);
+				}
+				if (vme_shfile) {
 					fl &= ~RP_W;
 				}
 			}
-			vm_map_ilk_unlock_shared(map);
-		}
-		if (mapped_enough(pmap, a, fl)) {
-			__atomic_fetch_add(&st.kskipped, 1, __ATOMIC_RELAXED);
-			continue;
-		}
-		vm_prot_t prot = VM_PROT_READ | ((fl & RP_W) ? VM_PROT_WRITE : 0) | ((fl & RP_X) ? VM_PROT_EXECUTE : 0);
-		kern_return_t kr = vm_fault(map, a, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
-		if (kr != KERN_SUCCESS && prot != VM_PROT_READ) {
-			kr = vm_fault(map, a, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
-		}
-		if (kr == KERN_SUCCESS) {
-			__atomic_fetch_add(&st.kpages, 1, __ATOMIC_RELAXED);
-			if (ndone < RP_CAP) {
-				done[ndone++] = a;
+			if (mapped_enough(pmap, a, fl)) {
+				__atomic_fetch_add(&st.kskipped, 1, __ATOMIC_RELAXED);
+				continue;
 			}
-		} else {
-			__atomic_fetch_add(&st.kfailed, 1, __ATOMIC_RELAXED);
+			vm_prot_t prot = VM_PROT_READ | ((fl & RP_W) ? VM_PROT_WRITE : 0) | ((fl & RP_X) ? VM_PROT_EXECUTE : 0);
+			kern_return_t kr = vm_fault(map, a, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
+			if (kr != KERN_SUCCESS && prot != VM_PROT_READ) {
+				kr = vm_fault(map, a, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
+			}
+			if (kr == KERN_SUCCESS) {
+				__atomic_fetch_add(&st.kpages, 1, __ATOMIC_RELAXED);
+				if (ndone < RP_CAP) {
+					done[ndone++] = a;
+				}
+			} else {
+				__atomic_fetch_add(&st.kfailed, 1, __ATOMIC_RELAXED);
+			}
+			/* 最初の 1 枚で PT が作られた直後に残りの連続ページ (2 枚以上) へ連続物理ページを当てる */
+			if (k == 0 && cslot < 0 && run >= 3 && pmap_pte(pmap, a0) != NULL) {
+				cslot = ydk_ct_begin_small((int)(run - 1));
+			}
 		}
+		if (cslot >= 0) {
+			ydk_ct_end_small(cslot);
+		}
+		i += run;
 	}
 	/* fork の子も commpage (0x7fffffe00000) を必ず読むので先に置く (12-14) */
 	if (!mapped_enough(pmap, 0x00007FFFFFE00000ull, 0) &&

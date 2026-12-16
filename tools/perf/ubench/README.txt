@@ -45,3 +45,9 @@ bvtest.c は 64KB の倍数のビュー (YDK_BIGVIEW=2 と ydk_bigrun=1。perf-3
 
 mmbench.c: mmap_anon の中身 (perf-3.md の 31)。触らない 4MB の mmap + munmap を回数 (-Only に数。既定 20 万) だけ回した
 落ち着いた時の 1 回と、ubench と同じ並び (mmap、全ページに書く、munmap) の mmap を 1 回ずつ。ubench の名前で置いて -Bin に渡す
+
+jointest.c: スレッドが終わってから pthread_join が戻るまでの遅れと、YDK_PT_ANCHOR=1 の錨の下で中身が壊れないかの確かめ。
+fedist.c: fork + exec を 300 回、1 回ずつ測った分布 (中央値、p99、遅い回の番号)。ubench の平均は初めの 1 回 (約 100 ms) に引かれる。
+fedist は -Only exit で fork + _exit だけを測る。
+keeptest.c: 使い回した ydkproc に残したビュー (ydk_keepro=1) から、古い中身や別のプロセスの中身が見えないかの確かめ。
+3 つとも SDK なしで作れる (MSYS2 の bash で build-jointest.sh)。できた build/jointest、build/fedist、build/keeptest を -Bin に渡す

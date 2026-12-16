@@ -623,6 +623,88 @@ int32_t physmem_map_big_new(HANDLE p, uint64_t va, uint64_t pa, uint64_t size, u
 	return v == a ? 0 : -2;
 }
 
+/*
+ * YDK_SUBVIEW=1: 同一 64KB 塊の中の連続 2〜15 ページ (8KB〜60KB) を 1 つのビューで置く。
+ * physmem_map_sub_ph: ちょうど size の placeholder が既にある場合。
+ * physmem_map_sub_in_ph: 既存の大きい placeholder から size を切り出して置く。
+ * physmem_map_sub_new_64k: 64KB 塊が MEM_FREE の時に 64KB placeholder 作成 → size 切り出し → 置く。
+ * いずれも条件が合わなければ -2 (呼ぶ側は 4KB ずつの道へ落とす)
+ */
+int32_t physmem_map_sub_ph(HANDLE p, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
+{
+	if ((va | pa | size) & (PG - 1) || size < 2 * PG || size >= 0x10000 ||
+	    (va & ~0xffffull) != ((va + size - PG) & ~0xffffull) || !pa_range_ok(pa, size))
+		return -1;
+	uint64_t qoff = 0, qoff2 = 0;
+	HANDLE qs = NULL, qs2 = NULL;
+	if (pa_backing(pa, &qs, &qoff) != 1 || pa_backing(pa + size - PG, &qs2, &qoff2) != 1 || qs2 != qs ||
+	    qoff2 != qoff + size - PG)
+		return -2;
+	uint8_t *a = (uint8_t *)(uintptr_t)va;
+	PF_T0();
+	void *v = pMV3(qs, p, a, qoff, size, MEM_REPLACE_PLACEHOLDER, win_prot(prot), NULL, 0);
+	PF_ADD(pf_m_n, pf_m_t);
+	return v == a ? 0 : -2;
+}
+
+int32_t physmem_map_sub_in_ph(HANDLE p, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
+{
+	if ((va | pa | size) & (PG - 1) || size < 2 * PG || size >= 0x10000 ||
+	    (va & ~0xffffull) != ((va + size - PG) & ~0xffffull) || !pa_range_ok(pa, size))
+		return -1;
+	uint64_t qoff = 0, qoff2 = 0;
+	HANDLE qs = NULL, qs2 = NULL;
+	if (pa_backing(pa, &qs, &qoff) != 1 || pa_backing(pa + size - PG, &qs2, &qoff2) != 1 || qs2 != qs ||
+	    qoff2 != qoff + size - PG)
+		return -2;
+	uint8_t *a = (uint8_t *)(uintptr_t)va;
+	{
+		PF_T0();
+		BOOL ok = VirtualFreeEx(p, a, (SIZE_T)size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+		PF_ADD(pf_s_n, pf_s_t);
+		split_note(va, 1);
+		if (!ok)
+			return -2;
+	}
+	PF_T0();
+	void *v = pMV3(qs, p, a, qoff, size, MEM_REPLACE_PLACEHOLDER, win_prot(prot), NULL, 0);
+	PF_ADD(pf_m_n, pf_m_t);
+	return v == a ? 0 : -2;
+}
+
+int32_t physmem_map_sub_new_64k(HANDLE p, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
+{
+	if ((va | pa | size) & (PG - 1) || size < 2 * PG || size >= 0x10000 ||
+	    (va & ~0xffffull) != ((va + size - PG) & ~0xffffull) || !pa_range_ok(pa, size))
+		return -1;
+	uint64_t qoff = 0, qoff2 = 0;
+	HANDLE qs = NULL, qs2 = NULL;
+	if (pa_backing(pa, &qs, &qoff) != 1 || pa_backing(pa + size - PG, &qs2, &qoff2) != 1 || qs2 != qs ||
+	    qoff2 != qoff + size - PG)
+		return -2;
+	uint8_t *a = (uint8_t *)(uintptr_t)va;
+	uint8_t *base = (uint8_t *)((uintptr_t)va & ~(uintptr_t)0xffff);
+	{
+		PF_T0();
+		void *r = pVA2(p, base, 0x10000, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
+		PF_ADD(pf_a_n, pf_a_t);
+		if (r != base)
+			return -2;
+	}
+	{
+		PF_T0();
+		BOOL ok = VirtualFreeEx(p, a, (SIZE_T)size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+		PF_ADD(pf_s_n, pf_s_t);
+		split_note(va, 1);
+		if (!ok)
+			return -2;
+	}
+	PF_T0();
+	void *v = pMV3(qs, p, a, qoff, size, MEM_REPLACE_PLACEHOLDER, win_prot(prot), NULL, 0);
+	PF_ADD(pf_m_n, pf_m_t);
+	return v == a ? 0 : -2;
+}
+
 /* YDK_BIGVIEW=1 の形: 外した大きいビューの跡 (ちょうど size の placeholder) を piece ごとの placeholder に割る */
 int32_t physmem_split_ph_by(HANDLE p, uint64_t va, uint64_t size, uint64_t piece)
 {

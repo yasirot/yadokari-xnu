@@ -147,6 +147,12 @@ struct uproc {
 	 */
 	struct pageset *hv;
 	/*
+	 * YDK_SUBVIEW=1: 同一 64KB 塊の中の連続 2〜15 ページ (8KB〜60KB) のビューの控え。
+	 * subv: 各ページ v → ビューの頭 | ページ数 (2..15)。
+	 * subph: 外した跡の placeholder の各ページ v → 頭 | ページ数 (次回同位置・同サイズなら問わずに MapViewOfFile3)
+	 */
+	struct pageset *subv, *subph;
+	/*
 	 * ydkproc の実行ファイルと DLL (MEM_IMAGE) の範囲 (下の in_guest_code)。デバッグのスレッドが足し (CREATE_PROCESS と
 	 * LOAD_DLL の知らせ)、準備ができた時に番地の空間を 1 度だけ歩いて足す。足すのは項目を書いてから数を増やす (読み手は
 	 * 錠を取らない)。あふれたら img_full を立て、in_guest_code は前の形 (VirtualQueryEx) に戻る
@@ -165,6 +171,27 @@ struct uproc {
 	uint8_t hybrid_checked;
 	/* YDK_SPARE_WARM=1: 作り置きで事前 map した影がまだ確定していない (uproc_map がぶつかれば剥がす) */
 	volatile uint8_t warm_unconfirmed;
+	/*
+	 * YDK_PT_ANCHOR=1 (12-16): くり返し空になる 2MB ごとの錨 (下の pta_note)。reg は 2MB の頭、va は置いた錨 (0 なら無い)、
+	 * n は「外した」回数、off はこの 2MB に置かない印 (ゲストが錨の塊を使った、空にならない、置ける所が無い)
+	 */
+	struct pt_anchor {
+		uint64_t reg;
+		volatile LONG64 va;
+		uint32_t used; /* 最後に外した順 (古い欄から譲る) */
+		uint16_t n;
+		uint8_t miss, off;
+		uint8_t full; /* 調べた時に空でなかった回数 */
+	} pta[16];
+	uint32_t pta_clock;
+	volatile LONG pta_live;
+	/*
+	 * 起動の引数 ydk_keepro=1 (12-16。下の keep_touch): 使い回しの時に外さずに残した、読むだけの 4KB のビュー。まだ今の
+	 * プロセスのものと確かめていないページだけが載る (ビューの控えは mapped にもある)。ゲストが走る前に必ず空にする
+	 */
+	struct pageset *keep;
+	uint32_t hint;       /* fork の子なら親の pid (それ以外は 0) */
+	ULONGLONG keep_tick; /* 残した時刻 (古いものから空ける) */
 	/* 版 38 (ydk_win_anon=1): Windows ネイティブに委譲した無名メモリチャンクと退避 (spill) ページ */
 	struct wa_chunk {
 		uint64_t lo, hi;
@@ -2278,49 +2305,170 @@ static void spare_init(void)
 	}
 }
 
-int32_t uproc_create(void)
+/*
+ * fork の子の読むだけのビューを残す (起動の引数 ydk_keepro=1。12-16)。
+ * 同じ親の fork の子が続く時、先に置く約 100 枚のうち約 46 枚は、前の子と番地も物理ページも保護も同じ (親と分け合う読むだけの
+ * ページ)。使い回しの片付けで外して置き直す代わりに残す。残したビューは「未確認」(u->keep) で、
+ * - XNU がその番地に同じ物理ページを同じ保護で置こうとした時だけ確かめ済みになる (keep_touch)。違えばその場で外す
+ * - 置き終えた時 (YDK_UMAP_F_KEEP_DONE) に未確認のものを全部外す。知らせが来なくても、ゲストのスレッドを走らせる前 (uproc_run)
+ *   に必ず外し、外せなければ走らせない
+ * 待っている間に物理ページが別のプロセスに回っても、その ydkproc ではゲストのコードは走っていないので、中身は見えない
+ */
+#define KEEP_PER_HINT 4
+static volatile LONG64 perf_keep_kept, perf_keep_hit, perf_keep_drop, perf_keep_late, perf_keep_reclaim;
+
+static int32_t unmap_one(struct uproc *u, size_t i);
+static DWORD WINAPI destroy_rest(void *arg);
+
+/* 未確認のものを全部外す。外せないものがあれば -1 (呼ぶ側は走らせない) */
+static int32_t keep_drop_all(struct uproc *u)
 {
-	if (spare_target > 0) {
-		int32_t id = 0, cold = 0;
-		uproc_lock();
-		for (int32_t i = 1; i <= MAX_UPROC; i++) {
-			if (up[i].used == UP_SPARE) {
-				if (up[i].nsv > 0) {
-					id = i;
-					break;
-				}
-				if (!cold)
-					cold = i;
+	struct pageset *k = u->keep;
+	int32_t r = 0;
+	if (!k)
+		return 0;
+	for (size_t j = 0; j < k->cap; j++) {
+		uint64_t va = k->slot[j];
+		if (va <= 1)
+			continue;
+		size_t i = ps_find(u->mapped, va);
+		if (i != SIZE_MAX && unmap_one(u, i) != 0) {
+			r = -1;
+			continue;
+		}
+		InterlockedIncrement64(&perf_keep_drop);
+	}
+	if (r == 0) {
+		u->keep = NULL;
+		ps_free(k);
+		free(k);
+	}
+	return r;
+}
+
+/* umap の前: [va, va + size) の未確認のビューを、同じなら確かめ済みに、違えば外す */
+static int32_t keep_touch(struct uproc *u, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
+{
+	int32_t r = 0;
+	for (uint64_t o = 0; o < size; o += 0x1000) {
+		if (!ps_has(u->keep, va + o))
+			continue;
+		size_t i = ps_find(u->mapped, va + o);
+		if (i != SIZE_MAX) {
+			if (u->mapped->val[i] == PS_VAL(pa + o, prot)) {
+				InterlockedIncrement64(&perf_keep_hit);
+			} else if (unmap_one(u, i) != 0) {
+				r = -1;
+				continue; /* 未確認のまま残す (走る前にもう一度外す) */
+			} else {
+				InterlockedIncrement64(&perf_keep_drop);
 			}
 		}
-		if (!id)
-			id = cold;
-		if (id)
-			up[id].used = UP_READY;
-		uproc_unlock();
+		ps_del(u->keep, va + o);
+	}
+	return r;
+}
+
+/* 作り置きを 1 つ取る。hint の親の子が残したものがあればそれ、無ければ何も残していないもの、それも無ければ何でも */
+static int32_t spare_pick(uint32_t hint)
+{
+	int32_t best = 0;
+	int rank = 0;
+	uproc_lock();
+	for (int32_t i = 1; i <= MAX_UPROC && rank < 5; i++) {
+		struct uproc *u = &up[i];
+		if (u->used != UP_SPARE)
+			continue;
+		int r = u->keep ? (hint && u->hint == hint ? 5 : 1) : u->nsv > 0 ? (hint ? 3 : 5) : 2;
+		if (r > rank) {
+			rank = r;
+			best = i;
+		}
+	}
+	if (best)
+		up[best].used = UP_READY;
+	uproc_unlock();
+	return best;
+}
+
+/* 残してよいか: 同じ親の分は KEEP_PER_HINT 個、全部で作り置きの半分まで。一杯なら一番古いものを空ける (裏のスレッドから) */
+static int keep_room(uint32_t hint)
+{
+	int32_t old = 0;
+	int same = 0, all = 0;
+	uproc_lock();
+	for (int32_t i = 1; i <= MAX_UPROC; i++) {
+		struct uproc *u = &up[i];
+		if (u->used != UP_SPARE || !u->keep)
+			continue;
+		all++;
+		same += u->hint == hint;
+		if (!old || u->keep_tick < up[old].keep_tick)
+			old = i;
+	}
+	if (same >= KEEP_PER_HINT || all < spare_target / 2)
+		old = 0;
+	if (old)
+		up[old].used = UP_BUSY; /* 配られないように。片付けたら戻す */
+	uproc_unlock();
+	if (!old)
+		return same < KEEP_PER_HINT;
+	InterlockedDecrement(&spare_count);
+	struct uproc *u = &up[old];
+	if (keep_drop_all(u) != 0) {
+		InterlockedExchange(&u->destroying, 1);
+		u->destroy_td0 = __rdtsc();
+		TerminateProcess(u->proc, 0);
+		destroy_rest(u);
+		return 1;
+	}
+	InterlockedIncrement64(&perf_keep_reclaim);
+	uproc_lock();
+	u->used = UP_SPARE;
+	uproc_unlock();
+	InterlockedIncrement(&spare_count);
+	return 1;
+}
+
+static int32_t create_hint(uint32_t hint)
+{
+	if (spare_target > 0) {
+		int32_t id = spare_pick(hint);
 		/* 数を減らしてから鳴らす (逆だと、作り足しのスレッドが減る前の数を見て眠り、1 個足りないままになる) */
 		LONG rem = id ? InterlockedDecrement(&spare_count) : spare_count;
 		int low = proc_reuse_on() && spare_target >= 4 ? spare_target / 2 : spare_target;
 		if (!id || rem + reuse_pending < low)
 			SetEvent(spare_wake);
 		if (id) {
+			struct uproc *u = &up[id];
+			if (u->keep && (!hint || u->hint != hint))
+				(void)keep_drop_all(u); /* ほかの親の分。外せなければ u->keep が残り、走る前に断る */
+			u->hint = hint;
 			if (ydk_perf) {
 				InterlockedIncrement64(&perf_spare_hit);
 				PROCESS_MEMORY_COUNTERS pmc = {.cb = sizeof pmc};
-				if (K32GetProcessMemoryInfo(up[id].proc, &pmc, sizeof pmc))
-					up[id].pf_handout = (uint32_t)pmc.PageFaultCount;
+				if (K32GetProcessMemoryInfo(u->proc, &pmc, sizeof pmc))
+					u->pf_handout = (uint32_t)pmc.PageFaultCount;
 			}
 			return id;
 		}
 	}
-	return create_one(UP_READY, trap_debug ? 1 : 0);
+	int32_t id = create_one(UP_READY, trap_debug ? 1 : 0);
+	if (id > 0)
+		up[id].hint = hint;
+	return id;
+}
+
+int32_t uproc_create(void)
+{
+	return create_hint(0);
 }
 
 /* 版 40: YDK_UCREATE_VEH なら YDK_TRAP=hybrid の VEH 専用作り置きプール (UP_SPARE_VEH) から返す */
 int32_t uproc_create_ex(uint32_t flags)
 {
 	if (!(flags & YDK_UCREATE_VEH) || !trap_hybrid)
-		return uproc_create();
+		return create_hint(flags >> YDK_UCREATE_FORK_SHIFT);
 	if (veh_spare_target > 0) {
 		int32_t id = 0, cold = 0;
 		uproc_lock();
@@ -2730,6 +2878,18 @@ static DWORD WINAPI destroy_rest(void *arg)
 		ps_free(u->hv);
 		free(u->hv);
 	}
+	if (u->subv) {
+		ps_free(u->subv);
+		free(u->subv);
+	}
+	if (u->subph) {
+		ps_free(u->subph);
+		free(u->subph);
+	}
+	if (u->keep) {
+		ps_free(u->keep);
+		free(u->keep);
+	}
 	free(u->sv);
 	free(u->wa);
 	for (size_t i = 0; i < u->nwspill; i++)
@@ -2805,7 +2965,22 @@ static int uprot_on(void)
  * 4KB ちょうどでないビューを飛ばすので、大きいビューが解放済みのページを指したまま残る)
  */
 #define PS_BIG 0x400ull
+#define PS_SUB 0x200ull
+#define PS_VIEW_FLAGS (PS_BIG | PS_SUB)
 static volatile LONG64 perf_big_placed, perf_big_split, perf_big_unmap, perf_big_refused;
+static volatile LONG64 perf_sub_placed, perf_sub_ph_hit, perf_sub_unmap, perf_sub_split;
+
+static int subview_on(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_SUBVIEW");
+		v = e && *e == '1';
+	}
+	return v;
+}
+
+static void subph_forget(struct uproc *u, uint64_t v);
 
 static int bigview_on(void)
 {
@@ -2856,13 +3031,15 @@ static int32_t big_map_try(struct uproc *u, uint64_t va, uint64_t pa, uint32_t p
 	for (int k = 0; k < 16; k++) {
 		if (ps_has(u->mapped, va + (uint64_t)k * 0x1000))
 			return -2;
-		ph4 |= ps_has(u->ph, va + (uint64_t)k * 0x1000);
+		ph4 |= ps_has(u->ph, va + (uint64_t)k * 0x1000) || (u->subph && ps_has(u->subph, va + (uint64_t)k * 0x1000));
 	}
 	int done = 0;
 	if (ph4 && u->ph64 && ps_has(u->ph64, va) &&
 	    VirtualFreeEx(u->proc, (void *)(uintptr_t)va, 0x10000, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) {
 		if (u->ph)
 			ps_range(u->ph, va, va + 0x10000, 1);
+		if (u->subph)
+			ps_range(u->subph, va, va + 0x10000, 1);
 		(void)ps_set(u->ph64, va, 0x10000ull);
 		ph4 = 0;
 	}
@@ -2886,6 +3063,8 @@ static int32_t big_map_try(struct uproc *u, uint64_t va, uint64_t pa, uint32_t p
 		uint64_t v = va + (uint64_t)k * 0x1000;
 		if (u->ph)
 			ps_del(u->ph, v);
+		if (u->subph)
+			subph_forget(u, v);
 		if (ps_set(u->mapped, v, PS_VAL(pa + (uint64_t)k * 0x1000, prot) | PS_BIG) < 0)
 			return -1;
 	}
@@ -2918,8 +3097,8 @@ static int32_t huge_map_try(struct uproc *u, uint64_t va, uint64_t pa, uint64_t 
 	for (uint64_t o = 0; o < size; o += 0x1000) {
 		if (ps_has(u->mapped, va + o))
 			return -2;
-		if (u->ph && !ph4)
-			ph4 = ps_has(u->ph, va + o);
+		if (!ph4 && ((u->ph && ps_has(u->ph, va + o)) || (u->subph && ps_has(u->subph, va + o))))
+			ph4 = 1;
 	}
 	for (uint64_t o = 0; o < size; o += 0x10000) {
 		int h = ps_has(u->ph64, va + o);
@@ -2933,6 +3112,8 @@ static int32_t huge_map_try(struct uproc *u, uint64_t va, uint64_t pa, uint64_t 
 	    VirtualFreeEx(u->proc, (void *)(uintptr_t)va, (SIZE_T)size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) {
 		if (u->ph)
 			ps_range(u->ph, va, va + size, 1);
+		if (u->subph)
+			ps_range(u->subph, va, va + size, 1);
 		for (uint64_t o = 0; o < size; o += 0x10000)
 			(void)ps_set(u->ph64, va + o, 0x10000ull);
 		ph4 = 0;
@@ -2958,6 +3139,8 @@ static int32_t huge_map_try(struct uproc *u, uint64_t va, uint64_t pa, uint64_t 
 		uint64_t v = va + o;
 		if (u->ph)
 			ps_del(u->ph, v);
+		if (u->subph)
+			subph_forget(u, v);
 		if (ps_set(u->mapped, v, PS_VAL(pa + o, prot) | PS_BIG) < 0)
 			return -1;
 	}
@@ -3120,6 +3303,170 @@ static int big_unmap_or_split(struct uproc *u, uint64_t a, uint64_t va, uint64_t
 	return 0;
 }
 
+/* --- YDK_SUBVIEW=1: 同一 64KB 塊の中の連続 2〜15 ページ (8KB〜60KB) のビュー --- */
+static uint64_t sub_head(struct uproc *u, uint64_t a, uint64_t *size)
+{
+	uint64_t v = u->subv ? ps_val(u->subv, a) : 0;
+	if (!v) {
+		*size = 0x1000;
+		return a;
+	}
+	*size = (v & 0xffull) << 12;
+	return v & ~0xfffull;
+}
+
+static void subph_forget(struct uproc *u, uint64_t v)
+{
+	if (!u->subph)
+		return;
+	uint64_t sp = ps_val(u->subph, v);
+	if (!sp)
+		return;
+	uint64_t sh = sp & ~0xfffull, sz = (sp & 0xffull) << 12;
+	for (uint64_t o = 0; o < sz; o += 0x1000)
+		ps_del(u->subph, sh + o);
+}
+
+static int32_t sub_map_try(struct uproc *u, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
+{
+	uint64_t npg = size >> 12;
+	if (npg < 2 || npg > 15)
+		return -2;
+	uint64_t base64 = va & ~0xffffull;
+	if (base64 != ((va + size - 0x1000) & ~0xffffull))
+		return -2;
+	int all_ph4 = 1, any_ph4 = 0, any_subph = 0;
+	for (uint64_t o = 0; o < size; o += 0x1000) {
+		uint64_t v = va + o;
+		if (ps_has(u->mapped, v))
+			return -2;
+		int h4 = u->ph && ps_has(u->ph, v);
+		all_ph4 &= h4;
+		any_ph4 |= h4;
+		if (u->subph && ps_has(u->subph, v))
+			any_subph = 1;
+	}
+	if (!u->subv && !(u->subv = calloc(1, sizeof *u->subv)))
+		return -2;
+	int done = 0;
+	/* 1. 前に外した同位置・同サイズの subview placeholder なら問わずに MapViewOfFile3 */
+	if (u->subph && ps_val(u->subph, va) == (va | npg)) {
+		if (physmem_map_sub_ph(u->proc, va, pa, size, prot) == 0) {
+			done = 1;
+			InterlockedIncrement64(&perf_sub_ph_hit);
+		}
+	}
+	/* 2. すべて 4KB placeholder ならまとめて 1 つにして置く */
+	if (!done && all_ph4 && !any_subph &&
+	    VirtualFreeEx(u->proc, (void *)(uintptr_t)va, (SIZE_T)size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) {
+		if (u->ph)
+			ps_range(u->ph, va, va + size, 1);
+		if (physmem_map_sub_ph(u->proc, va, pa, size, prot) == 0) {
+			done = 1;
+		} else {
+			/* まとめたまま失敗: subph として残す */
+			if (u->subph || (u->subph = calloc(1, sizeof *u->subph)))
+				for (uint64_t o = 0; o < size; o += 0x1000)
+					(void)ps_set(u->subph, va + o, va | npg);
+			if (u->ph64 && ps_has(u->ph64, base64))
+				(void)ps_set(u->ph64, base64, 0);
+			return -2;
+		}
+	}
+	/* 3. 既存の 64KB placeholder の未切り出し範囲なら切り出して置く */
+	if (!done && !any_ph4 && !any_subph && u->ph64 && ps_has(u->ph64, base64)) {
+		if (physmem_map_sub_in_ph(u->proc, va, pa, size, prot) == 0) {
+			done = 1;
+			(void)ps_set(u->ph64, base64, 0);
+		}
+	}
+	/* 4. 64KB 塊が MEM_FREE なら新規作成 → 切り出し → 置く */
+	if (!done && !any_ph4 && !any_subph && vad_track_on() && u->busy_ok &&
+	    !(u->ph64 && ps_has(u->ph64, base64)) && !busy_hit(u, base64, base64 + 0x10000)) {
+		if (physmem_map_sub_new_64k(u->proc, va, pa, size, prot) == 0) {
+			done = 1;
+			if (u->ph64 || (u->ph64 = calloc(1, sizeof *u->ph64)))
+				(void)ps_set(u->ph64, base64, 0);
+		}
+	}
+	if (!done)
+		return -2;
+	for (uint64_t o = 0; o < size; o += 0x1000) {
+		uint64_t v = va + o;
+		if (u->ph)
+			ps_del(u->ph, v);
+		if (u->subph)
+			ps_del(u->subph, v);
+		if (ps_set(u->mapped, v, PS_VAL(pa + o, prot) | PS_SUB) < 0)
+			return -1;
+		if (ps_set(u->subv, v, va | npg) < 0)
+			return -1;
+	}
+	InterlockedIncrement64(&perf_sub_placed);
+	return 0;
+}
+
+static int32_t sub_split(struct uproc *u, uint64_t head, uint64_t size)
+{
+	uint64_t npg = size >> 12;
+	uint64_t vals[16];
+	for (uint64_t k = 0; k < npg; k++)
+		vals[k] = ps_val(u->mapped, head + k * 0x1000);
+	if (physmem_unmap_known(u->proc, head) != 0) {
+		eprintf("ydkd-xnu: ydkproc %d: 小まとめビュー %#llx (%#llx) を外せない (err=%lu)\n", (int)(u - up),
+			(unsigned long long)head, (unsigned long long)size, GetLastError());
+		return -1;
+	}
+	for (uint64_t k = 0; k < npg; k++)
+		if (u->subv)
+			ps_del(u->subv, head + k * 0x1000);
+	int ok = physmem_split_ph(u->proc, head, size) == 0;
+	for (uint64_t k = 0; k < npg; k++) {
+		uint64_t v = head + k * 0x1000;
+		if (!ok || !vals[k]) {
+			ps_del(u->mapped, v);
+			continue;
+		}
+		uint64_t pa = vals[k] & ~0xfffull;
+		uint32_t prot = (uint32_t)(vals[k] & 7);
+		int32_t rr = physmem_map_known(u->proc, v, pa, prot, 0);
+		size_t idx = ps_find(u->mapped, v);
+		if (idx != SIZE_MAX)
+			u->mapped->val[idx] = rr == 0 ? PS_VAL(pa, prot) : 0;
+	}
+	InterlockedIncrement64(&perf_sub_split);
+	return ok ? 0 : -1;
+}
+
+static int sub_unmap_or_split(struct uproc *u, uint64_t a, uint64_t va, uint64_t end, uint64_t *skip, int32_t *r)
+{
+	uint64_t size = 0, head = sub_head(u, a, &size);
+	uint64_t npg = size >> 12;
+	if (head >= va && head + size <= end) {
+		if (physmem_unmap_known(u->proc, head) != 0) {
+			eprintf("ydkd-xnu: ydkproc %d: 小まとめビュー %#llx (%#llx) を外せない (err=%lu)\n", (int)(u - up),
+				(unsigned long long)head, (unsigned long long)size, GetLastError());
+			*r |= -1;
+			return 0;
+		}
+		for (uint64_t o = 0; o < size; o += 0x1000) {
+			ps_del(u->mapped, head + o);
+			if (u->subv)
+				ps_del(u->subv, head + o);
+		}
+		if (u->subph || (u->subph = calloc(1, sizeof *u->subph)))
+			for (uint64_t o = 0; o < size; o += 0x1000)
+				(void)ps_set(u->subph, head + o, head | npg);
+		if (u->ph64 || (u->ph64 = calloc(1, sizeof *u->ph64)))
+			(void)ps_set(u->ph64, head & ~0xffffull, 0);
+		InterlockedIncrement64(&perf_sub_unmap);
+		*skip = head + size;
+		return 1;
+	}
+	*r |= sub_split(u, head, size);
+	return 0;
+}
+
 /*
  * YDK_DSCFILL=sim (shadow.h、dscfill.c): メモリの影の決まりごとを今のファイルの影の上で試す。置く時に穴にした粒の数、
  * 帯の中の埋まっていない粒に 4KB で置いたページの数
@@ -3188,6 +3535,115 @@ static void sim_touch(struct uproc *u, uint64_t va, uint64_t size)
 
 static int32_t umap_do(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot);
 
+/*
+ * 錨 (環境変数 YDK_PT_ANCHOR=1。12-16、exp/e21-pt-anchor): Windows は、ある 2MB の中の最後のビューを外すと、その 2MB の
+ * ページの表 (まわりに何も無ければ上の段の表も) を解放し、次に触った時に作り直す。最後の 1 枚だけ 11〜13 µs (ほかは 3 µs)、
+ * 次の初めての触りも 3.1 µs (ほかは 1.3 µs) かかる。スレッドのスタック (0x7000... に離れて置かれる) は作って返すたびに
+ * これを払っていた (ubench の pthread_create_join の 1 周 約 55 µs のうち約 17 µs)。同じ 2MB が PTA_AFTER 回外されて空に
+ * なったら、ゲストが使っていない 64KB の塊に、触れない (PAGE_NOACCESS) 自分のメモリを 1 枚置き、PTE を 0 でないまま残す。
+ * - ゲストがその塊に何かを置く前に必ず返す (umap_do、uproc_win_anon の頭の pta_evict)。返した回が PTA_MISS 回、空でなかった回が PTA_FULL 回になった 2MB にはもう置かない
+ * - 共有領域 (0x7ff800000000 から上) と 4GB より下には置かない
+ * - ゲストが錨の番地を触れば、空いている所と同じくページフォルトになり XNU へ行く
+ * - 呼ぶのは pmap の同期の錠の中 (umap / uunmap) だけ。使い回しの時は全部返す
+ */
+#define PTA_AFTER 8
+#define PTA_MISS 4
+#define PTA_FULL 64
+static volatile LONG64 perf_pta_put, perf_pta_evict;
+
+static int pta_on(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_PT_ANCHOR");
+		v = e && *e == '1';
+	}
+	return v;
+}
+
+static void pta_evict(struct uproc *u, uint64_t lo, uint64_t hi)
+{
+	if (!u->pta_live)
+		return;
+	for (size_t i = 0; i < sizeof u->pta / sizeof u->pta[0]; i++) {
+		struct pt_anchor *p = &u->pta[i];
+		uint64_t va = (uint64_t)p->va;
+		if (!va || va + 0x10000 <= lo || va >= hi)
+			continue;
+		if (!VirtualFreeEx(u->proc, (void *)(uintptr_t)va, 0, MEM_RELEASE))
+			eprintf("ydkd-xnu: 錨を返せない: %#llx (err=%lu)\n", (unsigned long long)va, GetLastError());
+		p->va = 0;
+		p->n = 0;
+		p->off = ++p->miss >= PTA_MISS; /* 次は別の塊に (ゲストの置いた塊は ph64 で避ける) */
+		InterlockedDecrement(&u->pta_live);
+		InterlockedIncrement64(&perf_pta_evict);
+	}
+}
+
+/* va のページを外した後に呼ぶ。1MB までの範囲だけ (大きい領域は 1 回の重さに占める割合が小さく、置き直しの損が勝つ) */
+static void pta_note(struct uproc *u, uint64_t va)
+{
+	if (va < 0x100000000ull || va >= 0x7ff800000000ull || u->nwa || !vad_track_on() || !u->busy_ok)
+		return;
+	uint64_t reg = va & ~0x1fffffull;
+	/* 欄はどの 2MB でも使える。無ければ一番古い欄を譲らせる (番地で欄を決めていた時は、ほかの錨と 32MB ごとに取り合い、まれに置けなかった) */
+	struct pt_anchor *p = NULL, *old = &u->pta[0];
+	for (size_t i = 0; i < sizeof u->pta / sizeof u->pta[0]; i++) {
+		if (u->pta[i].reg == reg) {
+			p = &u->pta[i];
+			break;
+		}
+		if (u->pta[i].used < old->used)
+			old = &u->pta[i];
+	}
+	if (!p) {
+		p = old;
+		uint64_t ova = (uint64_t)p->va;
+		if (ova) {
+			p->va = 0;
+			InterlockedDecrement(&u->pta_live);
+			VirtualFreeEx(u->proc, (void *)(uintptr_t)ova, 0, MEM_RELEASE);
+		}
+		*p = (struct pt_anchor){.reg = reg};
+	}
+	p->used = ++u->pta_clock;
+	if (p->va || p->off || ++p->n < PTA_AFTER)
+		return;
+	p->n = 0;
+	for (uint64_t a = reg; a < reg + 0x200000; a += 0x1000) {
+		if (ps_has(u->mapped, a)) {
+			/*
+			 * まだ空でない: 次に外した時にもう一度見る。スレッド 1 本の片付けはビューを 2 回外すので、決まった回数ごとに見ると
+			 * いつも 1 回目 (まだ空でない) に当たる並びがあり、空になる 2MB をあきらめていた
+			 */
+			p->n = PTA_AFTER - 1;
+			p->off = ++p->full >= PTA_FULL; /* 空にならない 2MB */
+			return;
+		}
+	}
+	/* 上の端から、ゲストのページを置いたことの無い塊を探す (予約できれば空いている) */
+	for (uint64_t c = reg + 0x1f0000; c >= reg && c >= 0x10000; c -= 0x10000) {
+		if (busy_hit(u, c, c + 0x10000) || ps_has(u->ph64, c))
+			continue;
+		void *v = VirtualAllocEx(u->proc, (void *)(uintptr_t)c, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+		if (!v)
+			continue;
+		char one = 1;
+		SIZE_T w;
+		DWORD old;
+		if (v != (void *)(uintptr_t)c || !WriteProcessMemory(u->proc, v, &one, 1, &w) ||
+		    !VirtualProtectEx(u->proc, v, 0x1000, PAGE_NOACCESS, &old)) {
+			VirtualFreeEx(u->proc, v, 0, MEM_RELEASE);
+			break;
+		}
+		p->va = (LONG64)c;
+		InterlockedIncrement(&u->pta_live);
+		InterlockedIncrement64(&perf_pta_put);
+		return;
+	}
+	p->off = 1;
+}
+
 /* 外側: 遅かった回 (100 µs を超えた) を、YDK_SLOWTRAP の名前の ydkproc なら輪に入れる (番地、長さ、通った道) */
 static int32_t uproc_map_inner(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot);
 
@@ -3234,6 +3690,8 @@ int32_t uproc_map_batch(int32_t upid, const struct ydk_umap_ent *ents, uint32_t 
 	struct uproc *u = get(upid);
 	if (!u)
 		return -1;
+	if (flags & YDK_UMAP_F_KEEP_DONE)
+		return keep_drop_all(u);
 	int32_t r = 0;
 	int do_pf = (flags & YDK_UMAP_F_PREFETCH) && uproc_prefetch_on();
 	uproc_prefetch_entry_t pfe[128];
@@ -3310,6 +3768,9 @@ static int32_t umap_do(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, ui
 		return -1;
 	if (u->nwa)
 		wa_before_umap(u, va, pa, size);
+	pta_evict(u, va, va + size); /* 錨 (YDK_PT_ANCHOR=1) の塊を使うなら先に返す */
+	if (u->keep && keep_touch(u, va, pa, size, prot) != 0)
+		return -1;
 	if (!u->mapped && !(u->mapped = calloc(1, sizeof *u->mapped)))
 		return -1;
 	/*
@@ -3323,7 +3784,7 @@ static int32_t umap_do(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, ui
 	}
 	if (same_on) {
 		uint64_t o = 0;
-		while (o < size && (ps_val(u->mapped, va + o) & ~PS_BIG) == PS_VAL(pa + o, prot))
+		while (o < size && (ps_val(u->mapped, va + o) & ~PS_VIEW_FLAGS) == PS_VAL(pa + o, prot))
 			o += 0x1000;
 		if (o >= size) {
 			InterlockedIncrement64(&perf_umap_same);
@@ -3397,6 +3858,11 @@ static int32_t umap_do(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, ui
 		if (br != -2)
 			return br;
 	}
+	if (subview_on() && size >= 0x2000 && size < 0x10000 && (va & ~0xffffull) == ((va + size - 0x1000) & ~0xffffull)) {
+		int32_t sr = sub_map_try(u, va, pa, size, prot);
+		if (sr != -2)
+			return sr;
+	}
 	int32_t r = 0;
 	int ph_known = physmem_ph_known_on();
 	for (uint64_t o = 0; o < size; o += 0x1000) {
@@ -3415,6 +3881,21 @@ static int32_t umap_do(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, ui
 			}
 			umap_path |= UP_SPLIT;
 			if (big_split(u, v & ~0xffffull) != 0)
+				r = -1;
+			cur = ps_val(u->mapped, v);
+		}
+		if (cur & PS_SUB) {
+			if ((cur & ~PS_SUB) == PS_VAL(p, prot)) {
+				InterlockedIncrement64(&perf_umap_same);
+				continue;
+			}
+			if ((cur & ~0xfffull) == p && physmem_protect_known(u->proc, v, prot) == 0) {
+				InterlockedIncrement64(&perf_umap_prot);
+				(void)ps_set(u->mapped, v, PS_VAL(p, prot) | PS_SUB);
+				continue;
+			}
+			uint64_t ssz = 0, sh = sub_head(u, v, &ssz);
+			if (sub_split(u, sh, ssz) != 0)
 				r = -1;
 			cur = ps_val(u->mapped, v);
 		}
@@ -3484,6 +3965,8 @@ static int32_t umap_do(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, ui
 		}
 		if (u->ph)
 			ps_del(u->ph, v);
+		if (u->subph)
+			subph_forget(u, v);
 		/* 失敗しても置いたかもしれないので入れる (多めに入っているのは uunmap を Windows に回すだけ)。控えは置けた時だけ */
 		if (ps_set(u->mapped, v, rr == 0 ? PS_VAL(p, prot) : 0) < 0)
 			return -1;
@@ -3543,12 +4026,19 @@ static int32_t unmap_one(struct uproc *u, size_t i)
 static int32_t unmap_known_pages(struct uproc *u, uint64_t va, uint64_t end)
 {
 	struct pageset *s = u->mapped;
+	if (!s || !s->n || end <= va) {
+		if (ydk_perf)
+			InterlockedIncrement64(&perf_uunmap_skip);
+		return 0;
+	}
 	int32_t r = 0;
+	int any = 0;
 	if (((end - va) >> 12) <= s->cap) {
 		for (uint64_t a = va; a < end; a += 0x1000) {
 			size_t i = ps_find(s, a);
 			if (i == SIZE_MAX)
 				continue;
+			any = 1;
 			if (s->val[i] & PS_BIG) {
 				uint64_t skip = 0;
 				if (big_unmap_or_split(u, a, va, end, &skip, &r)) {
@@ -3557,15 +4047,26 @@ static int32_t unmap_known_pages(struct uproc *u, uint64_t va, uint64_t end)
 				}
 				if ((i = ps_find(s, a)) == SIZE_MAX)
 					continue;
+			} else if (s->val[i] & PS_SUB) {
+				uint64_t skip = 0;
+				if (sub_unmap_or_split(u, a, va, end, &skip, &r)) {
+					a = skip - 0x1000;
+					continue;
+				}
+				if ((i = ps_find(s, a)) == SIZE_MAX)
+					continue;
 			}
 			r |= unmap_one(u, i);
 		}
+		if (!any && ydk_perf)
+			InterlockedIncrement64(&perf_uunmap_skip);
 		return r;
 	}
 	for (size_t j = 0; j < s->cap; j++) {
 		uint64_t a = s->slot[j];
 		if (a <= 1 || a < va || a >= end)
 			continue;
+		any = 1;
 		if (s->val[j] & PS_BIG) {
 			/* 外すのは欄を消すだけ、置き直しは今ある欄の書き換えか消すだけ (表は大きくならない) */
 			uint64_t skip = 0;
@@ -3573,21 +4074,42 @@ static int32_t unmap_known_pages(struct uproc *u, uint64_t va, uint64_t end)
 				continue;
 			if (s->slot[j] != a)
 				continue;
+		} else if (s->val[j] & PS_SUB) {
+			uint64_t skip = 0;
+			if (sub_unmap_or_split(u, a, va, end, &skip, &r))
+				continue;
+			if (s->slot[j] != a)
+				continue;
 		}
 		r |= unmap_one(u, j);
 	}
+	if (!any && ydk_perf)
+		InterlockedIncrement64(&perf_uunmap_skip);
 	return r;
 }
 
 static int32_t unmap_piece(struct uproc *u, uint64_t va, uint64_t end)
 {
-	if (end <= va || !ps_range(u->mapped, va, end, 0)) {
+	if (end <= va) {
+		if (ydk_perf)
+			InterlockedIncrement64(&perf_uunmap_skip);
+		return 0;
+	}
+	if (unmap_known_on() || bigview_on() || subview_on()) {
+		size_t n0 = u->mapped ? u->mapped->n : 0;
+		int32_t kr = unmap_known_pages(u, va, end);
+		if (kr == 0 && n0 && u->mapped->n != n0 && end - va <= 0x100000 && pta_on()) {
+				pta_note(u, end - 0x1000);
+				if ((va ^ (end - 0x1000)) >> 21)
+					pta_note(u, va);
+			}
+		return kr;
+	}
+	if (!ps_range(u->mapped, va, end, 0)) {
 		if (ydk_perf)
 			InterlockedIncrement64(&perf_uunmap_skip);
 		return 0; /* 置いたページが無い */
 	}
-	if (unmap_known_on() || bigview_on())
-		return unmap_known_pages(u, va, end);
 	int32_t r = physmem_unmap(u->proc, va, end - va);
 	if (r == 0) {
 		/* 置いたと分かっていたビューは、外した後ちょうど 4KB の placeholder になっている (physmem_unmap の PRESERVE) */
@@ -3790,6 +4312,29 @@ int32_t uproc_protect(int32_t upid, uint64_t va, uint64_t size, uint32_t prot)
 				a = run_end - 0x1000;
 				continue;
 			}
+			if (cur & PS_SUB) {
+				uint64_t vsz = 0, vh = sub_head(u, a, &vsz);
+				uint64_t limit = vh + vsz;
+				if (limit > end)
+					limit = end;
+				uint64_t run_end = a + 0x1000;
+				while (run_end < limit) {
+					uint64_t nv = ps_val(s, run_end);
+					if (!(nv & PS_SUB) || ((uint32_t)(nv & 7) & prot) != newp)
+						break;
+					run_end += 0x1000;
+				}
+				if (physmem_protect_known_range(u->proc, a, run_end - a, newp) != 0)
+					return -2;
+				for (uint64_t v = a; v < run_end; v += 0x1000) {
+					size_t vi = ps_find(s, v);
+					if (vi != SIZE_MAX)
+						s->val[vi] = PS_VAL(s->val[vi] & ~0xfffull, newp) | PS_SUB;
+				}
+				InterlockedAdd64(&perf_umap_prot, (LONG64)((run_end - a) >> 12));
+				a = run_end - 0x1000;
+				continue;
+			}
 			if (physmem_protect_known(u->proc, a, newp) != 0)
 				return -2;
 			s->val[idx] = PS_VAL(cur & ~0xfffull, newp);
@@ -3810,7 +4355,7 @@ int32_t uproc_protect(int32_t upid, uint64_t va, uint64_t size, uint32_t prot)
 			continue;
 		if (physmem_protect_known(u->proc, a, newp) != 0)
 			return -2;
-		s->val[j] = PS_VAL(cur & ~0xfffull, newp) | (cur & PS_BIG);
+		s->val[j] = PS_VAL(cur & ~0xfffull, newp) | (cur & PS_VIEW_FLAGS);
 		InterlockedIncrement64(&perf_umap_prot);
 	}
 	return 0;
@@ -4608,6 +5153,10 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 	uint64_t t0 = __rdtsc();
 	int64_t n_views = 0, n_phs = 0;
 
+	/* 0. 錨 (YDK_PT_ANCHOR=1) を全部返し、数えも初めから */
+	pta_evict(u, 0, UINT64_MAX);
+	memset(u->pta, 0, sizeof u->pta);
+
 	/*
 	 * 1. 共有キャッシュの影のビュー (u->sv): 使い回しでそのまま残し (confirmed=0, warm_unconfirmed=1)、
 	 * 次の fork/spawn が同じ (sid, slide) なら 1,700〜2,800 個の unmap/remap を丸ごと省く (12-14)
@@ -4665,7 +5214,9 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 #define REUSE_PH_LO 0x7ff800000000ull
 #define REUSE_PH_HI 0x7fffffe01000ull
 #define REUSE_PH_MAX64 384
-	struct pageset *kept_ph = NULL, *kept_ph64 = NULL;
+	struct pageset *kept_ph = NULL, *kept_ph64 = NULL, *kept_subph = NULL;
+	struct pageset *kept_map = NULL, *kept_ro = NULL; /* ydk_keepro=1: 外さずに残す読むだけのビュー */
+	int keep_ro = u->hint && !to_veh && keep_sv && keep_room(u->hint);
 	uint64_t a = 0x10000;
 	MEMORY_BASIC_INFORMATION m;
 	while (a < 0x800000000000ull) {
@@ -4709,6 +5260,21 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 			if (busy_hit(u, ab, ab + 0x1000)) {
 				InterlockedIncrement64(&perf_reuse_fail_mem);
 				goto reuse_fail;
+			}
+			if (keep_ro && can_keep64 && e - b == 0x1000 && b == ab && m.State == MEM_COMMIT && m.Protect == PAGE_READONLY) {
+				uint64_t mv0 = ps_val(u->mapped, b);
+				if (mv0 && !(mv0 & PS_VIEW_FLAGS) && mv0 == PS_VAL(mv0, YDK_PROT_READ) &&
+				    (kept_map || (kept_map = calloc(1, sizeof *kept_map))) &&
+				    (kept_ro || (kept_ro = calloc(1, sizeof *kept_ro))) &&
+				    (kept_ph64 || (kept_ph64 = calloc(1, sizeof *kept_ph64))) && ps_set(kept_ro, b, 1) >= 0) {
+					if (ps_set(kept_map, b, mv0) >= 0) {
+						uint64_t cur = ps_val(kept_ph64, base64);
+						(void)ps_set(kept_ph64, base64, cur | 0x10000ull | (1ull << ((b >> 12) & 15)));
+						a = e;
+						continue;
+					}
+					ps_del(kept_ro, b); /* 控えが作れない: ふつうに外す */
+				}
 			}
 			if (can_keep64 && e - b == 0x1000 && b == ab) {
 				if (!sv_uv2(u->proc, (void *)(uintptr_t)ab, MEM_PRESERVE_PLACEHOLDER)) {
@@ -4757,9 +5323,18 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 					uint64_t cur = ps_val(kept_ph64, base64);
 					if (e - b == 0x1000) {
 						(void)ps_set(kept_ph, b, 1);
-						cur |= (1ull << ((b >> 12) & 15));
+						cur |= (1ull << ((b >> 12) & 15)) | 0x10000ull;
+					} else if (subview_on() && e - b >= 0x2000 && e - b < 0x10000 &&
+						   ((u->subv && ps_has(u->subv, b)) || (u->subph && ps_has(u->subph, b))) &&
+						   (kept_subph || (kept_subph = calloc(1, sizeof *kept_subph)))) {
+						uint64_t npg = (e - b) >> 12;
+						for (uint64_t o = 0; o < e - b; o += 0x1000)
+							(void)ps_set(kept_subph, b + o, b | npg);
+						cur = 0; /* 4KB 正確フラグを下ろし、次回同サイズなら subph で直接 map */
+					} else if (cur == 0) {
+						cur = 0x10000ull;
 					}
-					(void)ps_set(kept_ph64, base64, cur | 0x10000ull);
+					(void)ps_set(kept_ph64, base64, cur);
 				}
 				a = e;
 				continue;
@@ -4890,6 +5465,8 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 			int kept_ok = kept_ph64 && mv.State == MEM_RESERVE && mv.Type == MEM_PRIVATE &&
 				      mv.AllocationProtect == PAGE_NOACCESS && b >= REUSE_PH_ALL_LO && e <= 0x800000000000ull &&
 				      (b & ~0xffffull) == ((e - 1) & ~0xffffull) && ps_has(kept_ph64, b & ~0xffffull);
+			if (!kept_ok && kept_ro && mv.Type == MEM_MAPPED && e - b == 0x1000 && mv.Protect == PAGE_READONLY && ps_has(kept_ro, b))
+				kept_ok = 1;
 			if (mv.State != MEM_FREE && !busy_contains(u, b, e) && !(keep_sv && sv_covers(u, b, e)) && !kept_ok) {
 				eprintf("ydkd-xnu: REUSE_VERIFY 失敗: ydkproc %d に残存領域 [%#llx, %#llx) state=%#lx type=%#lx\n",
 					(int)(u - up), (unsigned long long)b, (unsigned long long)e, (unsigned long)mv.State,
@@ -4915,8 +5492,16 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 	if (u->mapped) {
 		ps_free(u->mapped);
 		free(u->mapped);
-		u->mapped = NULL;
 	}
+	u->mapped = kept_map;
+	if (u->keep) {
+		ps_free(u->keep);
+		free(u->keep);
+	}
+	u->keep = kept_ro;
+	u->keep_tick = GetTickCount64();
+	if (kept_ro)
+		InterlockedAdd64(&perf_keep_kept, (LONG64)kept_ro->n);
 	if (u->ph) {
 		ps_free(u->ph);
 		free(u->ph);
@@ -4931,6 +5516,14 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 	u->ph64 = kept_ph64;
 	if (0) {
 	reuse_fail:
+		if (kept_map) {
+			ps_free(kept_map);
+			free(kept_map);
+		}
+		if (kept_ro) {
+			ps_free(kept_ro);
+			free(kept_ro);
+		}
 		if (kept_ph) {
 			ps_free(kept_ph);
 			free(kept_ph);
@@ -4939,6 +5532,10 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 			ps_free(kept_ph64);
 			free(kept_ph64);
 		}
+		if (kept_subph) {
+			ps_free(kept_subph);
+			free(kept_subph);
+		}
 		return 0;
 	}
 	if (u->hv) {
@@ -4946,6 +5543,16 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 		free(u->hv);
 		u->hv = NULL;
 	}
+	if (u->subv) {
+		ps_free(u->subv);
+		free(u->subv);
+		u->subv = NULL;
+	}
+	if (u->subph) {
+		ps_free(u->subph);
+		free(u->subph);
+	}
+	u->subph = kept_subph;
 	free(u->wa);
 	u->wa = NULL;
 	u->capwa = 0;
@@ -5396,9 +6003,14 @@ int32_t uproc_shadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va
 			return (int32_t)sim_nn;
 		}
 	}
+	/* 影を新しく置くなら、残してあるビュー (ydk_keepro=1) とぶつからないように先に外す */
+	if (u->keep && keep_drop_all(u) != 0)
+		return -1;
 	/* 影を置く所は placeholder をまとめ直すので、ちょうど 4KB の placeholder だという控えを忘れる */
 	if (u->ph)
 		ps_range(u->ph, va, va + size, 1);
+	if (u->subph)
+		ps_range(u->subph, va, va + size, 1);
 	if (u->ph64)
 		ps_range(u->ph64, va & ~0xffffull, va + size, 1);
 	AcquireSRWLockExclusive(&u->sv_lock);
@@ -5881,6 +6493,7 @@ int32_t uproc_win_anon(uint32_t op, int32_t upid, uint64_t va, uint64_t size, ui
 		if ((va & 0xffffull) || (size & 0xffffull) || size == 0 || va < 0x100000000ull || va + size > 0x7ff800000000ull)
 			return -2;
 		uint64_t end = va + size;
+		pta_evict(u, va, end);
 		if ((u->busy_ok && busy_hit(u, va, end)) || sv_evict_unconfirmed(u, va, end))
 			return -2;
 		if (wa_range_has_pageset(u->ph64, va, end, 0x10000) || wa_range_has_pageset(u->mapped, va, end, 0x1000) ||
@@ -6418,6 +7031,8 @@ static int32_t run_new_thread(struct uproc *u, int32_t *utid, const struct ydk_u
 		u->tctx_valid[t] = 0;
 		u->gsb[t] = 0;
 		s->regs = *regs;
+		s->t_post = 0;
+		s->t_run = 0;
 		s->fresh_fp = 1;
 		/* 速い経路の戻り (sys_done) が TlsSlots[63] に gsbase を書く */
 		u->tslot[t] = regs->gsbase;
@@ -6578,6 +7193,14 @@ int32_t uproc_run(int32_t upid, int32_t *utid, const struct ydk_uregs *regs)
 		return -1;
 	}
 	int32_t t = *utid;
+	if (u->keep) {
+		/* 安全の関門: 未確認のビューを残したままゲストを走らせない (ふつうは KEEP_DONE で空になっている) */
+		InterlockedIncrement64(&perf_keep_late);
+		if (keep_drop_all(u) != 0) {
+			eprintf("ydkd-xnu: urun: ydkproc %d: 残したビューを外せないので走らせない\n", upid);
+			return -1;
+		}
+	}
 	if (t == 0) {
 		EnterCriticalSection(&u->cs);
 		int32_t r = run_new_thread(u, utid, regs);
@@ -7121,9 +7744,19 @@ void uproc_perf_dump(void)
 			(double)thr_crt_max / tpm, (double)thr_res_tsc / tpm / (double)thr_new_n, (long long)thr_crt_hist[0],
 			(long long)thr_crt_hist[1], (long long)thr_crt_hist[2], (long long)thr_crt_hist[3], (long long)thr_crt_hist[4]);
 	eprintf("ydkd-xnu: perf: 置いたページの無い所の uunmap を Windows を呼ばずに済ませた %lld 回\n", (long long)perf_uunmap_skip);
+	if (perf_keep_kept)
+		eprintf("ydkd-xnu: perf: 残した読むだけのビュー (ydk_keepro=1): 残した %lld、同じと確かめた %lld、外した %lld、走る直前に残っていた %lld 回、古いので空けた %lld 個\n",
+			(long long)perf_keep_kept, (long long)perf_keep_hit, (long long)perf_keep_drop, (long long)perf_keep_late,
+			(long long)perf_keep_reclaim);
+	if (pta_on())
+		eprintf("ydkd-xnu: perf: 錨 (YDK_PT_ANCHOR=1): 置いた %lld、ゲストが使うので返した %lld\n", (long long)perf_pta_put,
+			(long long)perf_pta_evict);
 	if (unmap_known_on())
 		eprintf("ydkd-xnu: perf: uunmap (YDK_UNMAP_KNOWN=1): 問わずに外したページ %lld、問い合わせて外したページ %lld\n",
 			(long long)perf_uunmap_known, (long long)perf_uunmap_asked);
+	if (subview_on())
+		eprintf("ydkd-xnu: perf: 小まとめビュー (YDK_SUBVIEW=1): 置いた %lld (placeholder 直接 %lld)、まるごと外した %lld、割った %lld\n",
+			(long long)perf_sub_placed, (long long)perf_sub_ph_hit, (long long)perf_sub_unmap, (long long)perf_sub_split);
 	physmem_perf_dump(tpu);
 	uproc_shadow_perf_dump(tpu);
 	shadow_perf_dump();
