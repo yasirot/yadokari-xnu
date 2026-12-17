@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 O=build/a64; B=$O/sys/bin; mkdir -p $B $O/tbd
-for p in tstate cpuid; do
+for p in tstate cpuid recyc; do
 clang -target arm64-apple-macos13 -O1 -fno-stack-protector -fno-builtin -Wall -c tests/a64/$p.c -o $O/$p.o
 syms=$(llvm-nm -u $O/$p.o | sed 's/^ *U *//; s/ *$//' | tr -d '\r' | tr '\n' ',' | sed 's/,$//; s/,/, /g')
 cat >$O/tbd/libSystem.tbd <<EOF

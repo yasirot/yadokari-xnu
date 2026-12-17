@@ -1411,7 +1411,9 @@ ydk_shared_region_attached(task_t task, vm_shared_region_t sr)
 {
 	extern void ydk_replay_attach(task_t task);
 	if (sr != NULL && sr->sr_base_address != SHARED_REGION_BASE_X86_64) {
-		return; /* arm64 の共有領域 (パッチ 0048)。影も、フォルトの先回りの記録も x86_64 のキャッシュのもの */
+		extern void ydk_a64_replay_attach(task_t task);
+		ydk_a64_replay_attach(task); /* arm64 の共有領域 (パッチ 0048)。影と、下の先回りの記録は x86_64 のキャッシュのもの */
+		return;
 	}
 	shadow_attached(task, sr);
 	/* 前回の同じプログラムの共有領域のフォルトを先に解く (replay_ydk.c。影を置いた後に) */

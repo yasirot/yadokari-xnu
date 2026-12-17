@@ -4,7 +4,7 @@
  * JIT (jit.c) の一部: 浮動小数点と NEON。0 を返した命令はインタプリタ (simd.c) に渡す。
  * - どの命令も、書き先を変えるのは計算が終わってから。結果に NaN があれば、まだ何も変えていない所からインタプリタでやり直す
  *   (NaN の選び方と既定の NaN の符号が x86 と違うため)
- * - 丸めと FZ は MXCSR に入っている (jit.c の mx_of)。FPSR の IOC と DZC は MXCSR の印から作る。QC の付く飽和の命令は渡す
+ * - 丸めと FZ は MXCSR に入っている (jit.c の mx_of)。FPSR の IOC と DZC は MXCSR の印から作る。飽和の QC は、その場で cpu.fpsr に書く (v_qc)
  */
 #pragma once
 
@@ -296,8 +296,30 @@ static int fp_scalar(struct tr *t, u32 i)
 		cold_back(t, c);
 		return 1;
 	}
-	if (!BIT(i, 21))
-		return 0; /* 固定小数点 */
+	if (!BIT(i, 21)) { /* 固定小数点: SCVTF、UCVTF だけ。変換してから 2^-fbits を掛ける (掛け算では丸まらない) */
+		unsigned op = BITS(i, 18, 16), fb = 64 - BITS(i, 15, 10);
+		if (BITS(i, 20, 19) || (op != 2 && op != 3) || sz < 2 || (!sf && fb > 32))
+			return 0;
+		clob(t);
+		int g = greg(t, rn, sf ? W1 : 0, RAX), c = -1;
+		if (op == 3 && sf) {
+			x_test(a, W1, g, g);
+			c = cold(t, COLD_INTERP);
+			x_jcold(t, CC_S, c);
+		} else if (op == 3) {
+			x_op(a, 0, 0x8b, RAX, R(g), 0);
+			g = RAX;
+		}
+		v_zero(t, T0);
+		v_op(a, sf || op == 3, 0, pp | 0x012a, T0, T0, R(g), 0);
+		x_movi(a, RCX, d ? (u64)(1023 - fb) << 52 : (u64)(127 - fb) << 23);
+		v_op(a, 1, 0, 0x66016e, T1, 0, R(RCX), 0);
+		v_op(a, 0, 0, pp | 0x0159, T0, T0, R(T1), 0);
+		v_put(t, rd, T0);
+		if (c >= 0)
+			cold_back(t, c);
+		return 1;
+	}
 	if (BITS(i, 15, 10) == 0) {
 		unsigned rmode = BITS(i, 20, 19), op = BITS(i, 18, 16);
 		if (op >= 6) {
@@ -326,6 +348,27 @@ static int fp_scalar(struct tr *t, u32 i)
 						e8(a, 1);
 					}
 				}
+				return 1;
+			}
+			if (op == 6 && rmode == 3 && type == 1 && !sf) { /* FJCVTZS: 2^32 で割った余り。Z は、int32 にちょうど入った時 (-0 は除く) */
+				clob(t); /* フラグは全部書く (fl_class)。答えは jf に */
+				int x = vreg(t, rn, T1), c = cold(t, COLD_INTERP);
+				v_op(a, 1, 0, 0xf2012c, RAX, 0, R(x), 0);
+				x_alui(a, W1, A_CMP, R(RAX), 1);
+				x_jcold(t, CC_O, c); /* 2^63 以上、NaN */
+				v_op(a, 0, 0, 0xf2012c, RDX, 0, R(x), 0); /* int32 の外なら IOC も立つ */
+				v_zero(t, T0);
+				v_op(a, 0, 0, 0xf2012a, T0, T0, R(RDX), 0);
+				v_op(a, 1, 0, 0x66017e, T0, 0, R(RDX), 0);
+				v_op(a, 1, 0, 0x66017e, x, 0, R(RCX), 0);
+				x_alu(a, W1, A_CMP, RDX, R(RCX));
+				x_movi(a, RDX, 0x100);
+				x_movi(a, RCX, 0x4100);
+				CMOV(a, 0, CC_E, RDX, R(RCX));
+				x_store(a, 0, Mem(RBP, JO(jf)), RDX);
+				x_op(a, 0, 0x8b, RAX, R(RAX), 0);
+				dput(t, rd, W1, RAX);
+				cold_back(t, c);
 				return 1;
 			}
 			if (rmode || sz < 2 || (type == 0 && sf) || (type == 1 && !sf))
@@ -372,17 +415,34 @@ static int fp_scalar(struct tr *t, u32 i)
 				cold_back(t, c);
 			return 1;
 		}
-		if (rmode != 3 || op > 1)
+		if (op > 1)
 			return 0;
-		/* FCVTZS、FCVTZU */
+		/* FCVTZS、FCVTZU。N、P、M は先に丸める */
 		clob(t);
-		int c = cold(t, COLD_INTERP);
+		struct opd v = V(rn);
+		if (rmode != 3) {
+			static const u8 md[3] = {0, 2, 1};
+			int x = vreg(t, rn, T0);
+			v3i(t, d ? 0x66030b : 0x66030a, T0, x, R(x), 8 | md[rmode]);
+			v = R(T0);
+		}
+		int c = -1;
 		if (op == 0) {
-			v_op(a, sf, 0, pp | 0x012c, RAX, 0, V(rn), 0);
+			int x = v.reg >= 0 ? v.reg : vreg(t, rn, T0);
+			v_op(a, sf, 0, pp | 0x012c, RAX, 0, R(x), 0);
 			x_alui(a, sf, A_CMP, R(RAX), 1); /* いちばん小さい値 (範囲の外か NaN) なら OF */
-			x_jcold(t, CC_O, c);
+			u8 *ok = x_jshort(a, CC_NO);
+			/* 正なら最大、NaN なら 0、負ならそのまま。JavaScriptCore は数のあふれを、これで毎回確かめる (インタプリタへ渡すと 10 倍遅い) */
+			v_zero(t, T1);
+			v_op(a, 0, 0, d ? 0x66012e : 0x012e, x, 0, R(T1), 0);
+			x_movi(a, RCX, sf ? ~0ull >> 1 : 0x7fffffff);
+			CMOV(a, sf, CC_A, RAX, R(RCX));
+			x_movi(a, RCX, 0);
+			CMOV(a, sf, CC_P, RAX, R(RCX));
+			x_here(a, ok);
 		} else {
-			v_op(a, 1, 0, pp | 0x012c, RAX, 0, V(rn), 0);
+			c = cold(t, COLD_INTERP);
+			v_op(a, 1, 0, pp | 0x012c, RAX, 0, v, 0);
 			if (sf) {
 				x_test(a, W1, RAX, RAX);
 				x_jcold(t, CC_S, c);
@@ -393,7 +453,8 @@ static int fp_scalar(struct tr *t, u32 i)
 			}
 		}
 		dput(t, rd, W1, RAX);
-		cold_back(t, c);
+		if (c >= 0)
+			cold_back(t, c);
 		return 1;
 	}
 	if (sf || sz < 2)
@@ -559,6 +620,40 @@ static const u32 op_sx[3] = {0x660220, 0x660223, 0x660225};
 static const u32 op_zipl[4] = {0x660160, 0x660161, 0x660162, VPUNPCKLQDQ};
 static const u32 op_ziph[4] = {0x660168, 0x660169, 0x66016a, VPUNPCKHQDQ};
 
+/* 128 ビットの両方の半分に v (rax を使う) */
+static void v_const(struct tr *t, int x, u64 v)
+{
+	if (!v) {
+		v_zero(t, x);
+	} else if (v == ~0ull) {
+		v3(t, 0x660174, x, x, R(x));
+	} else {
+		x_movi(&t->a, RAX, v);
+		v_op(&t->a, 1, 0, 0x66016e, x, 0, R(RAX), 0);
+		v3(t, VPUNPCKLQDQ, x, x, R(x));
+	}
+}
+/* 幅 8 << sz のレーン全部に v */
+static void v_lanes(struct tr *t, int x, unsigned sz, u64 v)
+{
+	v_const(t, x, sz == 3 ? v : sz == 2 ? (v & 0xffffffff) * 0x0000000100000001ull : sz == 1 ? (v & 0xffff) * 0x0001000100010001ull : (v & 0xff) * 0x0101010101010101ull);
+}
+/* x が全部 0 でなければ FPSR の QC を立てる (clob の後に) */
+static void v_qc(struct tr *t, int x)
+{
+	v_op(&t->a, 0, 0, 0x660217, x, 0, R(x), 0); /* vptest */
+	u8 *e = x_jshort(&t->a, CC_E);
+	x_alui(&t->a, 0, A_OR, Mem(RBP, (i32)offsetof(struct a64_cpu, fpsr)), 1 << 27);
+	x_here(&t->a, e);
+}
+/* (x >> (n - 1)) & 1 をレーンごとに (丸めで足すもの。sz は 1〜3)。d と x は同じでもよい */
+static void v_rndbit(struct tr *t, unsigned sz, int d, int x, unsigned n)
+{
+	unsigned bits = 8u << sz;
+	v_shi(t, sz, 6, d, x, bits - n);
+	v_shi(t, sz, 2, d, d, bits - 1);
+}
+
 /* d = UZP1 / UZP2 (part) の 128 ビットの形。T2、T3 を使う */
 static void v_uzp(struct tr *t, unsigned sz, int part, int d, int x, int y)
 {
@@ -594,7 +689,7 @@ static int fp_vec3(struct tr *t, u32 i, unsigned op, unsigned sz, int a, int u, 
 		o = 0x59;
 		break;
 	case 0x1f:
-		if (!u || a || !q)
+		if (!u || a)
 			return 0;
 		o = 0x5e;
 		break;
@@ -613,6 +708,10 @@ static int fp_vec3(struct tr *t, u32 i, unsigned op, unsigned sz, int a, int u, 
 	if (!q) {
 		v3(t, VMOVQ, T1, 0, R(x));
 		v3(t, VMOVQ, T2, 0, y);
+		if (o == 0x5e) { /* 上の半分を 0 / 0 にしない */
+			v_const(t, T3, 0x3f8000003f800000ull);
+			v3(t, VPUNPCKLQDQ, T2, T2, R(T3));
+		}
 		x = T1;
 		y = R(T2);
 	}
@@ -725,6 +824,19 @@ static int three_same(struct tr *t, u32 i, int sc)
 			return 0;
 		v3(t, u ? op_umin[sz] : op_smin[sz], T0, x, y);
 		break;
+	case 0x01: case 0x05: { /* SQADD、UQADD、SQSUB、UQSUB */
+		static const u32 sat[2][2][2] = {{{0x6601ec, 0x6601ed}, {0x6601dc, 0x6601dd}}, {{0x6601e8, 0x6601e9}, {0x6601d8, 0x6601d9}}};
+		if (sz > 1)
+			return 0;
+		clob(t);
+		v3(t, sat[op == 5][u][sz], T0, x, y);
+		v3(t, op == 5 ? op_sub[sz] : op_add[sz], T2, x, y);
+		v3(t, VPXOR, T2, T2, R(T0));
+		if (!q)
+			v3(t, VMOVQ, T2, 0, R(T2));
+		v_qc(t, T2);
+		break;
+	}
 	case 0x02: /* URHADD */
 		if (!u || sz > 1)
 			return 0;
@@ -810,6 +922,42 @@ static int three_same(struct tr *t, u32 i, int sc)
 	v_fin(t, rd, T0, q);
 	return 1;
 }
+/* 下の 8 バイトに縮めた x を書く (q なら rd の上の半分へ) */
+static void v_narrow_fin(struct tr *t, unsigned rd, int x, int q)
+{
+	if (q) {
+		v3(t, VPUNPCKLQDQ, T0, vreg(t, rd, T3), R(x));
+		v_put(t, rd, T0);
+	} else {
+		v_fin(t, rd, x, 0);
+	}
+}
+static void v_narrow(struct tr *t, unsigned sz, int d, int x)
+{
+	if (sz == 2)
+		v3i(t, VPSHUFD, d, 0, R(x), 0x88);
+	else
+		v3(t, VPSHUFB, d, x, POOL(sz ? P_UZPH : P_UZPB));
+}
+/* 幅が倍の x を、飽和させて sz (0 か 1) に縮めて書く。sgn: 元が符号付き、uns: 先が符号なし。clob の後に。T0〜T3 を使う */
+static void v_qxtn(struct tr *t, unsigned sz, unsigned rd, int x, int sgn, int uns, int q)
+{
+	unsigned ws = sz + 1;
+	u64 um = sz ? 0xffff : 0xff;
+	if (!sgn) {
+		v_lanes(t, T2, ws, um);
+		v3(t, op_umin[ws], T0, x, R(T2));
+	} else {
+		v_lanes(t, T2, ws, uns ? um : um >> 1);
+		v3(t, op_smin[ws], T0, x, R(T2));
+		v_lanes(t, T2, ws, uns ? 0 : ~(um >> 1));
+		v3(t, op_smax[ws], T0, T0, R(T2));
+	}
+	v3(t, VPXOR, T2, T0, R(x));
+	v_qc(t, T2);
+	v_narrow(t, sz, T1, T0);
+	v_narrow_fin(t, rd, T1, q);
+}
 static int three_diff(struct tr *t, u32 i, int sc)
 {
 	unsigned rd = BITS(i, 4, 0), rn = BITS(i, 9, 5), rm = BITS(i, 20, 16), op = BITS(i, 15, 12), sz = BITS(i, 23, 22);
@@ -821,6 +969,17 @@ static int three_diff(struct tr *t, u32 i, int sc)
 			return 0;
 		v3i(t, 0x660344, T0, vreg(t, rn, T0), V(rm), q ? 0x11 : 0);
 		v_put(t, rd, T0);
+		return 1;
+	}
+	if ((op == 4 || op == 6) && sz < 3) { /* ADDHN、RADDHN、SUBHN、RSUBHN */
+		v3(t, op == 4 ? op_add[sz + 1] : op_sub[sz + 1], T0, vreg(t, rn, T1), V(rm));
+		if (u) {
+			v_lanes(t, T2, sz + 1, 1ull << ((8u << sz) - 1));
+			v3(t, op_add[sz + 1], T0, T0, R(T2));
+		}
+		v_shi(t, sz + 1, 2, T1, T0, 8u << sz);
+		v_narrow(t, sz, T1, T1);
+		v_narrow_fin(t, rd, T1, q);
 		return 1;
 	}
 	if (sz == 3 || op == 4 || op == 6 || op == 9 || op == 11 || op == 13 || op == 15)
@@ -863,23 +1022,6 @@ static int three_diff(struct tr *t, u32 i, int sc)
 	v_put(t, rd, T0);
 	return 1;
 }
-/* 下の 8 バイトに縮めた x を書く (q なら rd の上の半分へ) */
-static void v_narrow_fin(struct tr *t, unsigned rd, int x, int q)
-{
-	if (q) {
-		v3(t, VPUNPCKLQDQ, T0, vreg(t, rd, T3), R(x));
-		v_put(t, rd, T0);
-	} else {
-		v_fin(t, rd, x, 0);
-	}
-}
-static void v_narrow(struct tr *t, unsigned sz, int d, int x)
-{
-	if (sz == 2)
-		v3i(t, VPSHUFD, d, 0, R(x), 0x88);
-	else
-		v3(t, VPSHUFB, d, x, POOL(sz ? P_UZPH : P_UZPB));
-}
 static int two_misc(struct tr *t, u32 i, int sc)
 {
 	unsigned rd = BITS(i, 4, 0), rn = BITS(i, 9, 5), op = BITS(i, 16, 12), sz = BITS(i, 23, 22);
@@ -921,6 +1063,37 @@ static int two_misc(struct tr *t, u32 i, int sc)
 				v_put(t, rd, T0);
 				return 1;
 			}
+			if (op == 0x1d && !hi) { /* UCVTF */
+				clob(t);
+				struct opd v = V(rn);
+				int c = -1;
+				if (v.reg < 0)
+					x_mov(a, fs == 3, RAX, v);
+				else
+					v_op(a, fs == 3, 0, 0x66017e, v.reg, 0, R(RAX), 0);
+				if (fs == 3) {
+					x_test(a, W1, RAX, RAX);
+					c = cold(t, COLD_INTERP);
+					x_jcold(t, CC_S, c);
+				}
+				v_zero(t, T0);
+				v_op(a, 1, 0, (fs == 3 ? 0xf20000 : 0xf30000) | 0x012a, T0, T0, R(RAX), 0);
+				v_put(t, rd, T0);
+				if (c >= 0)
+					cold_back(t, c);
+				return 1;
+			}
+			if (op == 0x1b && hi && !u) { /* FCVTZS */
+				clob(t);
+				v_op(a, fs == 3, 0, (fs == 3 ? 0xf20000 : 0xf30000) | 0x012c, RAX, 0, V(rn), 0);
+				x_alui(a, fs == 3, A_CMP, R(RAX), 1);
+				int c = cold(t, COLD_INTERP);
+				x_jcold(t, CC_O, c);
+				v_op(a, fs == 3, 0, 0x66016e, T0, 0, R(RAX), 0);
+				v_put(t, rd, T0);
+				cold_back(t, c);
+				return 1;
+			}
 			return 0;
 		}
 		if (fs == 3 && !q)
@@ -948,6 +1121,32 @@ static int two_misc(struct tr *t, u32 i, int sc)
 				v3(t, VMOVQ, T1, 0, R(x)), x = T1;
 			v_op(a, 0, 0, 0x015b, T0, 0, R(x), 0);
 			v_fin(t, rd, T0, q);
+			return 1;
+		}
+		if (op == 0x1d && !hi && u && fs == 2) { /* UCVTF: 2^31 以上があれば渡す */
+			clob(t);
+			int x = vreg(t, rn, T1);
+			if (!q)
+				v3(t, VMOVQ, T1, 0, R(x)), x = T1;
+			int c = cold(t, COLD_INTERP);
+			v_op(a, 0, 0, 0x660217, x, 0, POOL(P_SIGNS), 0);
+			x_jcold(t, CC_NE, c);
+			v_op(a, 0, 0, 0x015b, T0, 0, R(x), 0);
+			v_fin(t, rd, T0, q);
+			cold_back(t, c);
+			return 1;
+		}
+		if (op == 0x1b && hi && u && fs == 2) { /* FCVTZU: 答えが負か 2^31 以上なら渡す */
+			clob(t);
+			int x = vreg(t, rn, T1);
+			if (!q)
+				v3(t, VMOVQ, T1, 0, R(x)), x = T1;
+			v_op(a, 0, 0, 0xf3015b, T0, 0, R(x), 0);
+			int c = cold(t, COLD_INTERP);
+			v_op(a, 0, 0, 0x660217, T0, 0, POOL(P_SIGNS), 0);
+			x_jcold(t, CC_NE, c);
+			v_fin(t, rd, T0, q);
+			cold_back(t, c);
 			return 1;
 		}
 		if (op == 0x1b && hi && !u && fs == 2) { /* FCVTZS */
@@ -1001,7 +1200,18 @@ static int two_misc(struct tr *t, u32 i, int sc)
 			v3(t, op_add[sz + 1], T0, T0, V(rd));
 		v_fin(t, rd, T0, q);
 		return 1;
+	case 0x14: /* SQXTN、UQXTN */
+		if (sc || sz > 1)
+			return 0;
+		clob(t);
+		v_qxtn(t, sz, rd, vreg(t, rn, T1), !u, u, q);
+		return 1;
 	case 0x12:
+		if (u && !sc && sz < 2) { /* SQXTUN */
+			clob(t);
+			v_qxtn(t, sz, rd, vreg(t, rn, T1), 1, 1, q);
+			return 1;
+		}
 		if (sc || u || sz == 3)
 			return 0;
 		v_narrow(t, sz, T1, vreg(t, rn, T1));
@@ -1321,19 +1531,6 @@ static int permute(struct tr *t, u32 i)
 	v_fin(t, rd, T0, q);
 	return 1;
 }
-/* 128 ビットの両方の半分に v */
-static void v_const(struct tr *t, int x, u64 v)
-{
-	if (!v) {
-		v_zero(t, x);
-	} else if (v == ~0ull) {
-		v3(t, 0x660174, x, x, R(x));
-	} else {
-		x_movi(&t->a, RAX, v);
-		v_op(&t->a, 1, 0, 0x66016e, x, 0, R(RAX), 0);
-		v3(t, VPUNPCKLQDQ, x, x, R(x));
-	}
-}
 static int mod_imm(struct tr *t, u32 i)
 {
 	unsigned rd = BITS(i, 4, 0), q = BIT(i, 30), op = BIT(i, 29), cm = BITS(i, 15, 12), b = BITS(i, 18, 16) << 5 | BITS(i, 9, 5);
@@ -1386,10 +1583,29 @@ static int shift_imm(struct tr *t, u32 i, int sc)
 	int q = sc ? 0 : (int)BIT(i, 30), u = (int)BIT(i, 29);
 	unsigned sz = 31 - (unsigned)__builtin_clz(immhb >> 3), bits = 8u << sz;
 	unsigned rs = 2 * bits - immhb, ls = immhb - bits;
-	if (op == 0x10 && !u) { /* SHRN */
+	if (op >= 0x10 && op <= 0x13 && (u || op >= 0x12)) { /* SQSHRUN、SQSHRN、UQSHRN と、丸める形 */
+		if (sz > 1 || sc)
+			return 0;
+		int x = vreg(t, rn, T0), sgn = op < 0x12 || !u;
+		clob(t);
+		v_shi(t, sz + 1, sgn ? 4 : 2, T1, x, rs);
+		if (op & 1) {
+			v_rndbit(t, sz + 1, T2, x, rs);
+			v3(t, op_add[sz + 1], T1, T1, R(T2));
+		}
+		v_qxtn(t, sz, rd, T1, sgn, op < 0x12 || u, q);
+		return 1;
+	}
+	if ((op == 0x10 || op == 0x11) && !u) { /* SHRN、RSHRN */
 		if (sz == 3 || sc)
 			return 0;
-		v_shi(t, sz + 1, 2, T1, vreg(t, rn, T1), rs);
+		int x = vreg(t, rn, T1);
+		if (op == 0x11) { /* 上へあふれた分は、どのみち捨てる */
+			v_lanes(t, T2, sz + 1, 1ull << (rs - 1));
+			v3(t, op_add[sz + 1], T1, x, R(T2));
+			x = T1;
+		}
+		v_shi(t, sz + 1, 2, T1, x, rs);
 		v_narrow(t, sz, T1, T1);
 		v_narrow_fin(t, rd, T1, q);
 		return 1;
@@ -1428,6 +1644,24 @@ static int shift_imm(struct tr *t, u32 i, int sc)
 			v3(t, VPOR, T0, T0, R(T2));
 		}
 		if (op == 2)
+			v3(t, op_add[sz], T0, T0, V(rd));
+		break;
+	case 0x04: case 0x06: /* SRSHR、URSHR、SRSRA、URSRA */
+		if (!u && (sz == 0 || sz == 3))
+			return 0;
+		if (sz == 0) {
+			v_shi(t, 1, 2, T0, x, rs);
+			v_lanes(t, T2, 0, 0xffu >> rs);
+			v3(t, VPAND, T0, T0, R(T2));
+			v_shi(t, 1, 2, T3, x, rs - 1);
+			v_lanes(t, T2, 0, 1);
+			v3(t, VPAND, T2, T2, R(T3));
+		} else {
+			v_shi(t, sz, u ? 2 : 4, T0, x, rs);
+			v_rndbit(t, sz, T2, x, rs);
+		}
+		v3(t, op_add[sz], T0, T0, R(T2));
+		if (op == 6)
 			v3(t, op_add[sz], T0, T0, V(rd));
 		break;
 	case 0x08: case 0x0a: { /* SRI、SHL、SLI */

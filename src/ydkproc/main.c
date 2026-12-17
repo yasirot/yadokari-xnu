@@ -33,6 +33,7 @@
 #include "../ydkd-xnu/gstramp.h"
 #include "../core/x86dec.h"
 #include "a64run.h"
+#include "../a64/jit.h"
 #include <string.h>
 #include <io.h>
 #include <intrin.h>
@@ -172,6 +173,7 @@ static void __attribute__((noreturn)) host_wait(int idx)
 		ha64[idx] = 0;
 	}
 	if (sh->a64) {
+		ydk_a64_recycle(idx);
 		/* arm64 のプロセス (a64run.c): 初めてならインタプリタを始める。インタプリタの中のフォルトの後なら、例外の所から続けるか、シグナルへ */
 		if (!ha64[idx]) {
 			ha64[idx] = 1;
@@ -189,6 +191,34 @@ static void __attribute__((noreturn)) host_wait(int idx)
 	__writegsqword(YDK_TSD_TEB_OFFSET, s->regs.gsbase);
 	RtlRestoreContext(c, NULL);
 	abort(); /* ここには来ない */
+}
+
+/*
+ * arm64 の使い回し (版 17)。ゲストのスレッドは 1 本だけで、もう終わっている。ホストのスタックの頭から、前のゲストのものを消して、作り置きと同じ形で
+ * 次を待つ (次の始まりは fresh_fp の道)
+ */
+static void __attribute__((noreturn, used)) a64_recycle_entry(int idx)
+{
+	struct ydk_uslot *s = &sh->slot[idx];
+	_mm_setcsr(0x1f80);
+	htrap[idx] = ha64[idx] = hctx_has_ex[idx] = 0;
+	memset(&hctx[idx], 0, sizeof hctx[idx]);
+	int ok = ydk_a64_clean(idx);
+	/* 使っていたスタック (ここより 4 KB 下から)。触ってあるのは YDK_A64_STACK_TOUCH の分 */
+	uint64_t lo = (hstack[idx] - YDK_A64_STACK_TOUCH + 4096) & ~4095ull, hi = ((uint64_t)(uintptr_t)__builtin_frame_address(0) - 4096) & ~4095ull;
+	memset((void *)(uintptr_t)lo, 0, hi - lo);
+	s->fresh_fp = 0;
+	InterlockedExchange((volatile LONG *)&s->state, US_FREE);
+	InterlockedExchange((volatile LONG *)&sh->a64_recycle, ok ? 2 : 3);
+	host_wait(idx);
+}
+void ydk_a64_recycle(int idx)
+{
+	if (sh->a64_recycle != 1)
+		return;
+	uint64_t sp = (hstack[idx] & ~(uint64_t)15) - 40;
+	__asm__ volatile("movq %0, %%rsp\n\tjmp a64_recycle_entry" : : "r"(sp), "c"(idx) : "memory");
+	__builtin_unreachable();
 }
 
 /* 枠にトラップを書き、CONTEXT を写して、ゲストのスレッドを host_wait へ向ける (VEH の中で呼ぶ) */
@@ -1085,6 +1115,12 @@ static DWORD WINAPI guest_entry(void *arg)
 	stack_touch();
 	sys_thread_setup(idx, hstack[idx]);
 	hctx_init_slot(idx);
+	if (idx == 1 && sh->a64) {
+		stack_touch_a64();
+		ydk_a64_warm(idx);
+		a64_aot_warm();
+		a64_jit_mark();
+	}
 	if (idx == 1)
 		InterlockedExchange((volatile LONG *)&sh->slot1_ready, 1);
 	if (sh->trap_debug && !((intptr_t)arg & YDK_ENTRY_NOPARK))

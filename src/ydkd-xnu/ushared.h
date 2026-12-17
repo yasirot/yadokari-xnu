@@ -25,7 +25,7 @@
 #include "../xnu-arch/include/ydk_xnu/host.h"
 
 #define YDK_USHARED_MAGIC 0x55444b59u /* "YDKU" */
-#define YDK_USHARED_VERSION 16
+#define YDK_USHARED_VERSION 17
 
 /*
  * CreateRemoteThread に渡す引数 (枠の番号) に足す印 (版 6): デバッガーの口でも入口で止まらず (ydk_park を踏まず)、
@@ -167,6 +167,11 @@ struct ydk_ushared {
 		uint32_t tid;
 		uint64_t handle;
 	} mk[YDK_USLOTS];
+	/*
+	 * 版 17: arm64 の ydkproc の使い回し。ydkd-xnu が 1 にして枠 1 を US_USER にすると、ydkproc は前のゲストのものを消し、枠を US_FREE に
+	 * 戻して 2 (渡せる) か 3 (渡せない) にする
+	 */
+	volatile int32_t a64_recycle;
 };
 
 /* mailbox の pend の語の数 (ydkproc の番号 0〜2047。uproc.c の MAX_UPROC はこれより小さくする) */

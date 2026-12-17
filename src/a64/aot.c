@@ -7,75 +7,48 @@
  *   4,096 バイトを全部比べる。UUID も slide も要らず、どのプロセスのどの番地でも使い回せる。中身が違えば使わない
  * - 変換器を作り直したら (stamp)、CPU の機能が違えば (feat)、前のファイルは使わずに作り直す
  * - 書くのは後ろへの追記だけ。塊を書き終えてから表 (slot) を指し替えるので、読む側は錠を取らない。塊ごとに検査値を持ち、合わなければ
- *   使わずに変換し直す。同じページを 2 つのプロセスが書いたら後のものが残る (抜けた分は次の時に足される)
+ *   使わずに変換し直す。同じページがもうあれば、その中身に足して書き直す (pack)。前の塊は残り、次に macOS を起こす時に詰め直す (aottidy.c)
+ * - よく使うページの一覧 (hot。2026-12-17): 3 つ以上のプロセスが使った共有キャッシュのページを、番地 (キャッシュの頭から) と鍵の組で覚える。作り置きの
+ *   ydkproc が、使ったプロセスの多い順に HOT_LOAD 枚を先に入れておくと、exec の後も fork の子もほとんど変換せずに始まる。キャッシュの番地と UUID が
+ *   変われば空からやり直し、使う側も初めて使う時に UUID を比べる (a64_hot_check)
+ * - 先に入れたページは、本当に使われたかが分からない。数えるのは何も先に入れていないプロセスだけで、新しく作る HOT_SAMPLE 個に 1 個をそうする
+ *   (使い回しで戻る時に、ふつうのものになる)
  * - ほかのプロセスの書いたコードを動かすことになる。このファイルを書けるのは ydkd-xnu と同じ Windows の利用者だけで、arm64 のプロセスも
  *   その利用者の権限で動いているので、守りの境目は増えも減りもしない
  */
 #include "jit_int.h"
+#include "aot_file.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <x86intrin.h>
 
-#define AOT_MAGIC 0x32544f4134364159ull /* "YA64AOT2" */
-#define GROW ((u64)64 << 20)
-#define CHUNK_MAGIC 0x4b4e4843u
-#define SLOTS (1u << 19)
-#define DATA_OFF (4096 + (u64)SLOTS * sizeof(struct slot))
+#define HOT_MIN 3                   /* これだけのプロセスが使ったら一覧に入れる */
+/*
+ * 前もって入れる枚数。窓のあるアプリはどれも 1,000 枚ほどを共通に使い、数が横並びになるので、512 枚では起動で必ず使うものの 1/3 がこぼれた。
+ * ふだんの macOS で出来た一覧を小さな環境で使って、posix_spawn は 512 枚 10.4 ms、1,024 枚 9.2 ms、2,048 枚 9.5 ms。多いほど使い回しの掃除が
+ * 重くなる (ydkproc の中が 1.6、1.6、3.4 ms)
+ */
+#define HOT_LOAD 1024
+#define HOT_SAMPLE 8
+#define HOT_STALE 8                 /* 数えたプロセスがこれだけ増えたら、使い回す時に選び直す */
+#define HOT_CODE ((size_t)12 << 20) /* 前もって入れるコードの大きさの上限 */
+#define REGION_LEN 0x180000000ull   /* 共有キャッシュの長さの上限 (arm64 の共有領域) */
 
-struct slot {
-	u64 hash, off;
-};
-struct head {
-	u64 magic, stamp, limit;
-	volatile u64 used;
-	u32 feat, slots;
-};
-struct chunk {
-	u32 magic, size; /* size: この塊の全部 (16 の倍数) */
-	u64 check;       /* この後ろの全部の検査値 */
-	u32 nblk, code_off, code_size, pad;
-	u8 page[4096];
-	/* struct cblk とその配列、code_off からコード */
-};
-struct cblk {
-	u32 idx, host, size; /* ページの中の命令の番号、コードの中の位置 */
-	u16 n, nlink, nent, nland, nrel, pad;
-	u32 next;            /* 次の cblk まで */
-	/* u16 map[n]; u32 rel[nrel]; jpos ent[nent]; jpos land[nland]; clink link[nlink] (それぞれ 8 の倍数から) */
-};
-struct clink {
-	u32 site, stub;
-	i64 target; /* ページの頭からの差 */
-};
-
+static struct hot *hot; /* 読み書きするビュー */
 static HANDLE fh = INVALID_HANDLE_VALUE;
 static const u8 *view;
 static u64 view_size;
+static u64 view_resv; /* ビューの後ろまで押さえてある番地の長さ (0 なら、伸びた分は見られない) */
+static int hot_old;   /* 前もって入れたページより新しいものが、ファイルにある */
+#define VIEW_MAX ((u64)2 << 30)
+typedef PVOID(WINAPI *va2_t)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void *, ULONG);
+typedef PVOID(WINAPI *mv3_t)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void *, ULONG);
 #define HEAD ((const struct head *)(const void *)view)
 #define SLOT ((const struct slot *)(const void *)(view + 4096))
 
 int a64_aot_on(void)
 {
 	return view != NULL;
-}
-
-static u64 hash64(const void *p, size_t n)
-{
-	const u8 *b = p;
-	u64 h[4] = {0x9e3779b97f4a7c15ull, 0xbf58476d1ce4e5b9ull, 0x94d049bb133111ebull, 0x2545f4914f6cdd1dull}, v[4];
-	for (; n >= 32; n -= 32, b += 32) {
-		memcpy(v, b, 32);
-		for (int k = 0; k < 4; k++)
-			h[k] = (h[k] ^ v[k]) * 0x9fb21c651e98df25ull, h[k] ^= h[k] >> 29;
-	}
-	for (; n >= 8; n -= 8, b += 8) {
-		memcpy(v, b, 8);
-		h[0] = (h[0] ^ v[0]) * 0x9fb21c651e98df25ull;
-		h[0] ^= h[0] >> 29;
-	}
-	u64 r = h[0] ^ _rotl64(h[1], 17) ^ _rotl64(h[2], 31) ^ _rotl64(h[3], 47);
-	r = (r ^ r >> 33) * 0xff51afd7ed558ccdull;
-	r ^= r >> 33;
-	return r ? r : 1;
 }
 
 /* 表の場所。hash の欄か、空きの欄。無ければ -1 */
@@ -88,16 +61,44 @@ static i64 slot_of(u64 h)
 	}
 	return -1;
 }
+/*
+ * 先に開いた後でファイルが伸びた分を、ビューのすぐ後ろに足す。見えないままだと、新しい所に書き直されたページが全部「無い」になり、変換し直して、
+ * 中身の少ないものを書き足していた (2026-12-17)。jit_lock の中で
+ */
+static int view_grow(void)
+{
+	LARGE_INTEGER z;
+	if (!view_resv || !GetFileSizeEx(fh, &z) || (u64)z.QuadPart <= view_size || (view_size & 0xffff))
+		return 0;
+	u64 len = ((u64)z.QuadPart < view_resv ? (u64)z.QuadPart & ~(u64)0xffff : view_resv) - view_size;
+	mv3_t mv3 = (mv3_t)(void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "MapViewOfFile3");
+	u8 *at = (u8 *)(uintptr_t)view + view_size;
+	HANDLE m = len ? CreateFileMappingA(fh, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+	if (!m)
+		return 0;
+	int ok = (view_size + len == view_resv || VirtualFree(at, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) &&
+		 mv3(m, GetCurrentProcess(), at, view_size, len, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, NULL, 0) == at;
+	CloseHandle(m);
+	if (ok)
+		__atomic_store_n(&view_size, view_size + len, __ATOMIC_RELEASE);
+	else
+		view_resv = 0;
+	return ok;
+}
+/* bytes が NULL なら、中身は鍵だけで見分ける (a64_aot_preload) */
 static const struct chunk *chunk_of(const u8 *bytes, u64 h)
 {
 	i64 s = slot_of(h);
 	if (s < 0 || SLOT[s].hash != h)
 		return NULL;
 	u64 off = __atomic_load_n(&SLOT[s].off, __ATOMIC_ACQUIRE);
-	if (off < DATA_OFF || off + sizeof(struct chunk) > view_size || (off & 63))
+	if (off < DATA_OFF || (off & 63) || (off + sizeof(struct chunk) > view_size && (!view_grow() || off + sizeof(struct chunk) > view_size)))
 		return NULL;
 	const struct chunk *c = (const struct chunk *)(const void *)(view + off);
-	if (c->magic != CHUNK_MAGIC || c->size < sizeof *c || off + c->size > view_size || (u64)c->code_off + c->code_size > c->size || memcmp(c->page, bytes, 4096))
+	if (c->magic == CHUNK_MAGIC && off + c->size > view_size)
+		view_grow();
+	if (c->magic != CHUNK_MAGIC || c->size < sizeof *c || off + c->size > view_size || (u64)c->code_off + c->code_size > c->size ||
+	    (bytes && memcmp(c->page, bytes, 4096)))
 		return NULL;
 	if (hash64(&c->nblk, c->size - offsetof(struct chunk, nblk)) != c->check)
 		return NULL;
@@ -105,14 +106,8 @@ static const struct chunk *chunk_of(const u8 *bytes, u64 h)
 }
 #define UP8(n) (((n) + 7) & ~(size_t)7)
 
-int a64_aot_load(struct jpage *pg, const u8 *bytes)
+static int load_chunk(struct jpage *pg, const struct chunk *c)
 {
-	u64 t0 = __rdtsc();
-	const struct chunk *c = chunk_of(bytes, hash64(bytes, 4096));
-	if (!c) {
-		a64_jstat.aot_miss++;
-		return 0;
-	}
 	if (!jit_room(c->code_size + 128))
 		return 0;
 	u8 *code = (u8 *)(((uintptr_t)jit_ptr + 63) & ~(uintptr_t)63);
@@ -163,10 +158,199 @@ int a64_aot_load(struct jpage *pg, const u8 *bytes)
 	jit_relink(b, c->nblk);
 	a64_jstat.aot_pages++;
 	a64_jstat.aot_blocks += c->nblk;
-	a64_jstat.aot_tsc += __rdtsc() - t0;
 	return (int)c->nblk;
 }
 
+int a64_aot_load(struct jpage *pg, const u8 *bytes)
+{
+	u64 t0 = __rdtsc();
+	const struct chunk *c = chunk_of(bytes, hash64(bytes, 4096));
+	int r = 0;
+	if (c)
+		r = load_chunk(pg, c);
+	else
+		a64_jstat.aot_miss++;
+	a64_jstat.aot_tsc += __rdtsc() - t0;
+	return r;
+}
+
+/* --- よく使うページ --- */
+volatile long a64_hot_state;
+u64 a64_hot_lo, a64_hot_hi;
+static u64 hot_va, region_va;
+static u8 hot_uuid[16];
+static LONG hot_at, hot_gen; /* 先に入れた枚数 (0 なら、このプロセスは数える係)、その時の hot->gen */
+
+/* 候補の欄。make なら、無い時に作る */
+static volatile LONG *cand_of(u64 rel, u64 hash, int make)
+{
+	u64 m = (rel ^ hash) * 0x9fb21c651e98df25ull;
+	LONG tag = (LONG)((u32)(m >> 32) | 1);
+	for (u32 k = 0, i = (u32)(m >> 16) & (HOT_CAND - 1); k < 16; k++, i = (i + 1) & (HOT_CAND - 1)) {
+		LONG t = hot->cand[i].tag;
+		if (!t && !make)
+			return NULL;
+		if (!t)
+			t = InterlockedCompareExchange(&hot->cand[i].tag, tag, 0), t = t ? t : tag;
+		if (t == tag)
+			return &hot->cand[i].count;
+	}
+	return NULL;
+}
+static int by_count(const void *a, const void *b)
+{
+	u64 x = *(const u64 *)a, y = *(const u64 *)b;
+	return x < y ? 1 : x > y ? -1 : 0;
+}
+/* 使ったプロセスの多い順に。同じ数なら、先に一覧に入ったもの (起動で先に触るもの) から */
+int a64_aot_preload(void)
+{
+	static u64 key[HOT_N];
+	if (!view || !hot || hot_at || a64_hot_state == 2)
+		return 0;
+	u64 va = hot->va, lo = ~0ull, hi = 0;
+	LONG n = hot->n, gen = hot->gen;
+	int got = 0;
+	if (!va || n <= 0)
+		return 0;
+	n = n > HOT_N ? HOT_N : n;
+	memcpy(hot_uuid, hot->uuid, 16);
+	AcquireSRWLockExclusive(&jit_lock);
+	for (LONG i = 0; i < n; i++) {
+		const volatile LONG *c = cand_of(hot->list[i].rel, hot->list[i].hash, 0);
+		key[i] = (u64)(u32)(c ? *c : 0) << 32 | (u32)(HOT_N - 1 - i);
+	}
+	qsort(key, (size_t)n, sizeof *key, by_count);
+	for (LONG k = 0; k < n && got < HOT_LOAD && (size_t)(jit_ptr - jit_stubs_end) < HOT_CODE; k++) {
+		u32 i = HOT_N - 1 - (u32)key[k];
+		u64 h = hot->list[i].hash, a = va + hot->list[i].rel;
+		const struct chunk *c = h ? chunk_of(NULL, h) : NULL;
+		struct jpage *pg = c ? jit_page(a, 1) : NULL;
+		if (!pg || pg->first)
+			continue;
+		pg->aot_tried = pg->hot = 1;
+		pg->bytes = (u8 *)(uintptr_t)c->page;
+		if (load_chunk(pg, c) <= 0)
+			continue;
+		lo = a < lo ? a : lo;
+		hi = a + 4096 > hi ? a + 4096 : hi;
+		got++;
+	}
+	if (got) {
+		hot_va = va;
+		hot_at = got;
+		hot_gen = gen;
+		a64_hot_lo = lo;
+		a64_hot_hi = hi;
+		a64_jstat.hot_pages += (u64)got;
+		InterlockedExchange(&a64_hot_state, 1);
+	}
+	ReleaseSRWLockExclusive(&jit_lock);
+	return got;
+}
+/* 新しく作った ydkproc で。HOT_SAMPLE 個に 1 個は数える係にして、何も入れない */
+void a64_aot_warm(void)
+{
+	if (view && hot && InterlockedIncrement(&hot->made) % HOT_SAMPLE)
+		a64_aot_preload();
+}
+int a64_aot_recycle(void)
+{
+	/* ファイルがビューより伸び、後ろに足せない: 新しい変換が見えないので、使い回さずに作り直す (64 MB ごと) */
+	if (view && !view_resv && HEAD->used > view_size)
+		return 0;
+	int keep = !hot_at || (!hot_old && hot->va == hot_va && !memcmp(hot->uuid, hot_uuid, 16) && (u32)(hot->gen - hot_gen) < HOT_STALE);
+	region_va = 0;
+	keep = a64_jit_rewind(keep);
+	if (keep < 0)
+		return 0;
+	if (!keep)
+		hot_at = 0;
+	hot_old = 0;
+	InterlockedExchange(&a64_hot_state, hot_at ? 1 : 0);
+	a64_aot_preload();
+	a64_jit_mark();
+	return 1;
+}
+
+static int is_cache(u64 va, const u8 *uuid)
+{
+	const u8 *g = (const u8 *)(uintptr_t)va;
+	u8 h[0x68];
+	memcpy(h, g, sizeof h); /* ゲストのメモリ (フォルトすれば XNU が置く) */
+	return !memcmp(h, "dyld_v1  arm64e", 16) && !memcmp(h + 0x58, uuid, 16);
+}
+void a64_hot_check(void)
+{
+	if (is_cache(hot_va, hot_uuid)) {
+		InterlockedCompareExchange(&a64_hot_state, 2, 1);
+	} else if (InterlockedCompareExchange(&a64_hot_state, 0, 1) == 1) {
+		a64_jit_inval(a64_hot_lo, a64_hot_hi - a64_hot_lo);
+	}
+}
+
+void a64_aot_region(u64 va)
+{
+	u8 h[0x68];
+	if (!view || !hot || !va || region_va == va)
+		return;
+	memcpy(h, (const void *)(uintptr_t)va, sizeof h);
+	if (memcmp(h, "dyld_v1  arm64e", 16))
+		return;
+	if (hot->va != va || memcmp(hot->uuid, h + 0x58, 16)) { /* 初めてか、キャッシュが替わった: 数え直す */
+		OVERLAPPED lk = {.Offset = 0xfffffff0u, .OffsetHigh = 0x7fffffffu};
+		if (!LockFileEx(fh, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &lk))
+			return;
+		if (hot->va != va || memcmp(hot->uuid, h + 0x58, 16)) {
+			hot->va = 0;
+			hot->n = hot->gen = 0;
+			memset((void *)(uintptr_t)hot->list, 0, sizeof hot->list);
+			memset((void *)(uintptr_t)hot->cand, 0, sizeof hot->cand);
+			memcpy(hot->uuid, h + 0x58, 16);
+			__atomic_store_n(&hot->va, va, __ATOMIC_RELEASE);
+		}
+		UnlockFileEx(fh, 0, 1, 0, &lk);
+	}
+	region_va = va;
+}
+
+static void bump(u64 rel, u64 hash)
+{
+	volatile LONG *c = cand_of(rel, hash, 1);
+	if (!c || InterlockedIncrement(c) != HOT_MIN)
+		return;
+	LONG at = hot->n < HOT_N ? InterlockedIncrement(&hot->n) - 1 : HOT_N;
+	if (at < HOT_N) {
+		hot->list[at].rel = rel;
+		__atomic_store_n(&hot->list[at].hash, hash, __ATOMIC_RELEASE);
+	}
+}
+/* 先に触ったページから数える (jit_pages は新しいものが頭)。前もって入れたプロセスでは数えない */
+void a64_aot_count(void)
+{
+	if (!region_va || hot->va != region_va || hot_at)
+		return;
+	AcquireSRWLockExclusive(&jit_lock);
+	size_t n = 0, k = 0;
+#define COUNTED(p) ((p)->first && !(p)->hot && (p)->bytes && (p)->base - region_va < REGION_LEN)
+	for (const struct jpage *p = jit_pages; p; p = p->all)
+		n += COUNTED(p);
+	struct jpage **v = n ? VirtualAlloc(NULL, n * sizeof *v, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) : NULL;
+	for (struct jpage *p = jit_pages; v && p; p = p->all)
+		if (COUNTED(p))
+			v[k++] = p;
+#undef COUNTED
+	if (k)
+		InterlockedIncrement(&hot->gen);
+	while (k) {
+		struct jpage *p = v[--k];
+		p->hot = 1;
+		bump(p->base - region_va, hash64(p->bytes, 4096));
+	}
+	if (v)
+		VirtualFree(v, 0, MEM_RELEASE);
+	ReleaseSRWLockExclusive(&jit_lock);
+}
 static int wr(u64 off, const void *p, u32 n)
 {
 	OVERLAPPED o = {.Offset = (DWORD)off, .OffsetHigh = (DWORD)(off >> 32)};
@@ -187,12 +371,66 @@ static int grow(u64 need)
 	e.QuadPart = (LONGLONG)((need + GROW - 1) / GROW * GROW);
 	return SetFilePointerEx(fh, e, NULL, FILE_BEGIN) && SetEndOfFile(fh);
 }
-/* ページのブロックを全部 1 つの塊に。大きさを返す (入らなければ 0) */
-static u32 pack(const struct jpage *pg, u8 *buf, u32 cap)
+/* 入口の集まり (ページの中の命令ごとに 1 ビット) */
+struct ents {
+	u64 b[16];
+};
+static int ent_test(const struct ents *e, u32 i)
+{
+	return e->b[i >> 6 & 15] >> (i & 63) & 1;
+}
+static const struct jpos *cblk_ents(const struct cblk *cb)
+{
+	return (const struct jpos *)(const void *)((const u8 *)(cb + 1) + UP8(cb->n * sizeof(u16)) + UP8(cb->nrel * sizeof(u32)));
+}
+static int cblk_new(const struct cblk *cb, const struct ents *e) /* e に無い入口があるか */
+{
+	for (int k = 0; k < cb->nent; k++)
+		if (!ent_test(e, cb->idx + cblk_ents(cb)[k].idx))
+			return 1;
+	return 0;
+}
+static void page_ents(const struct jpage *pg, struct ents *e)
+{
+	memset(e, 0, sizeof *e);
+	for (const struct jblk *b = pg->first; b; b = b->page_next)
+		for (int k = 0; !b->dead && k < b->nent; k++) {
+			u32 i = (u32)(b->pc - pg->base) / 4 + b->ent[k].idx;
+			e->b[i >> 6 & 15] |= 1ull << (i & 63);
+		}
+}
+/* ページの入口が、ファイルの塊に全部あるか */
+static int covered(const struct ents *e, const struct chunk *c)
+{
+	struct ents f = {0};
+	const u8 *p = (const u8 *)(c + 1);
+	for (u32 k = 0; k < c->nblk; k++, p += ((const struct cblk *)(const void *)p)->next) {
+		const struct cblk *cb = (const struct cblk *)(const void *)p;
+		for (int m = 0; m < cb->nent; m++) {
+			u32 i = cb->idx + cblk_ents(cb)[m].idx;
+			f.b[i >> 6 & 15] |= 1ull << (i & 63);
+		}
+	}
+	for (int k = 0; k < 16; k++)
+		if (e->b[k] & ~f.b[k])
+			return 0;
+	return 1;
+}
+/*
+ * ページのブロックを全部 1 つの塊に。大きさを返す (入らなければ 0)。old はファイルにある今の塊で、こちらに無い入口のブロックは写して残す:
+ * 置き換えると、ほかのプログラムの使うブロックが消え、互いに変換し直しては書き足し合った (2026-12-17)
+ */
+static u32 pack(const struct jpage *pg, const struct ents *mine, const struct chunk *old, u8 *buf, u32 cap)
 {
 	struct chunk *c = (struct chunk *)(void *)buf;
 	size_t meta = sizeof *c, code = 0;
 	u32 n = 0;
+	const u8 *op = old ? (const u8 *)(old + 1) : NULL;
+	for (u32 k = 0; old && k < old->nblk; k++, op += ((const struct cblk *)(const void *)op)->next) {
+		const struct cblk *cb = (const struct cblk *)(const void *)op;
+		if (cblk_new(cb, mine))
+			meta += cb->next, code += 64 + cb->size, n++;
+	}
 	for (const struct jblk *b = pg->first; b; b = b->page_next) {
 		if (b->dead)
 			continue;
@@ -250,6 +488,21 @@ static u32 pack(const struct jpage *pg, u8 *buf, u32 cap)
 		p += cb->next;
 		at = h + b->size;
 	}
+	op = old ? (const u8 *)(old + 1) : NULL;
+	for (u32 k = 0; old && k < old->nblk; k++, op += ((const struct cblk *)(const void *)op)->next) {
+		const struct cblk *o = (const struct cblk *)(const void *)op;
+		if (!cblk_new(o, mine))
+			continue;
+		u32 h = (at & ~63u) + (o->host & 63); /* ファイルの中の形は、置く番地によらない */
+		if (h < at)
+			h += 64;
+		memset(co + at, 0xcc, h - at);
+		memcpy(co + h, (const u8 *)old + old->code_off + o->host, o->size);
+		memcpy(p, o, o->next);
+		((struct cblk *)(void *)p)->host = h;
+		p += o->next;
+		at = h + o->size;
+	}
 	u32 size = (code_off + at + 15) & ~15u;
 	memset(co + at, 0, size - code_off - at);
 	c->magic = CHUNK_MAGIC;
@@ -261,9 +514,13 @@ static u32 pack(const struct jpage *pg, u8 *buf, u32 cap)
 	return size;
 }
 
-int a64_aot_save(void)
+/*
+ * ほかのプロセスが書いていたら、待たずにやめる (新しい分は次の時に)。書いている間、このプロセスは止める頼みに答えられず、終わることもできない:
+ * 空のファイルから始めた時に、ARM のアプリが全部ここで並んで、macOS が終了できなくなった (2026-12-17)。同じ訳で、1 回に書く量も max まで
+ */
+int a64_aot_save(u64 max)
 {
-	enum { CAP = 8 << 20 };
+	enum { CAP = CHUNK_MAX };
 	if (!view)
 		return 0;
 	u64 t0 = __rdtsc();
@@ -279,7 +536,7 @@ int a64_aot_save(void)
 		return 0;
 	OVERLAPPED lk = {.Offset = 0xfffffff0u, .OffsetHigh = 0x7fffffffu};
 	int n = 0;
-	if (LockFileEx(fh, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &lk)) {
+	if (LockFileEx(fh, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &lk)) {
 		AcquireSRWLockExclusive(&jit_lock);
 		u64 used = HEAD->used, at = used;
 		u32 fill = 0; /* buf にためて、まとめて書く */
@@ -292,8 +549,22 @@ int a64_aot_save(void)
 		struct jpage *p = jit_pages;
 		for (;;) {
 			u32 sz = 0;
-			if (p && p->bytes && p->fresh && np < 512)
-				sz = pack(p, buf + fill, CAP - fill);
+			u64 h = 0;
+			if (at - used >= max)
+				p = NULL; /* ここまで。ためた分を書いて終わる */
+			if (p && p->bytes && p->fresh && np < 512) {
+				struct ents e;
+				h = hash64(p->bytes, 4096);
+				const struct chunk *old = chunk_of(p->bytes, h);
+				page_ents(p, &e);
+				if (old && covered(&e, old)) { /* ほかのプロセスが、もう書いている */
+					p->fresh = 0;
+					hot_old |= p->hot && hot_at;
+					p = p->all;
+					continue;
+				}
+				sz = pack(p, &e, old, buf + fill, CAP - fill);
+			}
 			int flush = !p || np == 512 || (p->bytes && p->fresh && !sz && fill);
 			if (flush && np) {
 				if (!wr(at - fill, buf, fill))
@@ -304,6 +575,7 @@ int a64_aot_save(void)
 					if (!wr(4096 + (u64)pend[k].slot * sizeof(struct slot) + 8, &h[1], 8) || !wr(4096 + (u64)pend[k].slot * sizeof(struct slot), &h[0], 8))
 						break;
 					pend[k].pg->fresh = 0;
+					hot_old |= pend[k].pg->hot && hot_at;
 					n++;
 				}
 				wr(offsetof(struct head, used), &at, 8);
@@ -315,7 +587,6 @@ int a64_aot_save(void)
 				break;
 			if (sz) {
 				sz = (sz + 63) & ~63u;
-				u64 h = hash64(p->bytes, 4096);
 				i64 s = slot_of(h);
 				/* 同じ桶に、まだ書いていない新しい欄がぶつかるものは次の時に */
 				for (int k = 0; k < np && s >= 0; k++)
@@ -378,8 +649,22 @@ int a64_aot_open(const char *path, uint64_t limit)
 	HANDLE m = CreateFileMappingA(fh, NULL, PAGE_READONLY, 0, 0, NULL);
 	if (!m)
 		goto bad;
-	/* ゲストの番地とぶつからないように、コードの置き場の後ろに */
-	view = MapViewOfFileEx(m, FILE_MAP_READ, 0, 0, 0, jit_base + ((size_t)4 << 30));
+	/* ゲストの番地とぶつからないように、コードの置き場の後ろに。伸びた時に続きを置けるよう、上限まで番地を押さえておく (view_grow) */
+	u8 *want = jit_base + ((size_t)4 << 30);
+	HMODULE kb = GetModuleHandleA("kernelbase.dll");
+	va2_t va2 = (va2_t)(void *)GetProcAddress(kb, "VirtualAlloc2");
+	mv3_t mv3 = (mv3_t)(void *)GetProcAddress(kb, "MapViewOfFile3");
+	LARGE_INTEGER fz;
+	if (va2 && mv3 && GetFileSizeEx(fh, &fz) && fz.QuadPart > 0 && (u64)fz.QuadPart < VIEW_MAX && !(fz.QuadPart & 0xffff) &&
+	    va2(NULL, want, VIEW_MAX, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0) == want) {
+		if (VirtualFree(want, (size_t)fz.QuadPart, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) &&
+		    mv3(m, GetCurrentProcess(), want, 0, (size_t)fz.QuadPart, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, NULL, 0) == want) {
+			view = want;
+			view_resv = VIEW_MAX;
+		}
+	}
+	if (!view)
+		view = MapViewOfFileEx(m, FILE_MAP_READ, 0, 0, 0, want);
 	if (!view)
 		view = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
 	CloseHandle(m);
@@ -390,6 +675,11 @@ int a64_aot_open(const char *path, uint64_t limit)
 	MEMORY_BASIC_INFORMATION mi; /* 伸ばしている最中なら、ビューの方が小さいことがある */
 	if (VirtualQuery(view, &mi, sizeof mi) && mi.RegionSize < view_size)
 		view_size = mi.RegionSize;
+	HANDLE w = CreateFileMappingA(fh, NULL, PAGE_READWRITE, 0, 0, NULL);
+	if (w) {
+		hot = MapViewOfFileEx(w, FILE_MAP_READ | FILE_MAP_WRITE, 0, (DWORD)HOT_OFF, sizeof *hot, jit_base + ((size_t)7 << 30));
+		CloseHandle(w);
+	}
 	if (view_size < DATA_OFF) {
 		UnmapViewOfFile(view);
 		view = NULL;

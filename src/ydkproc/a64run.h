@@ -22,3 +22,9 @@ int ydk_a64_tbi(int idx, void *context);
 int ydk_a64_resume(int idx);
 /* インタプリタのスタックへ移って走る。first: 枠のレジスタから新しいスレッドを始める。0: 受けたシグナルから。戻らない */
 void __attribute__((noreturn)) ydk_a64_enter(int idx, uint64_t hstack, int first);
+/* 状態の置き場と JIT の用意だけをする (作り置きの間に。ydk_a64_enter も呼ぶ) */
+void ydk_a64_warm(int idx);
+/* 使い回し: 前のゲストのプロセスのものを消す。1: 次に渡せる (main.c の ydk_a64_recycle から) */
+int ydk_a64_clean(int idx);
+/* main.c: 片付けを頼まれていれば、片付けて次のゲストを待つ (戻らない)。頼まれていなければ、すぐ戻る */
+void ydk_a64_recycle(int idx);

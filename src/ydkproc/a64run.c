@@ -83,6 +83,24 @@ struct a64_thr {
 };
 static struct a64_thr *thr[YDK_USLOTS];
 static int jit_on = -1, stat_on; /* jit_on: -1 はまだ決めていない */
+/* YDK_A64_STAT: このプロセスの一生 (最初の命令から終わりまで) の内訳。時間は rdtsc の数 */
+static uint64_t st_born, st_fault_at[YDK_USLOTS];
+static volatile LONG64 st_fault_n, st_fault_tsc, st_sys_n, st_sys_tsc;
+/* 番号ごと (rax。0 は例外と止める頼み)。足すだけなので、スレッドが複数だと少しずれることがある */
+static struct {
+	uint32_t nr, n;
+	uint64_t tsc;
+} st_nr[128];
+static void st_count(uint32_t nr, uint64_t tsc)
+{
+	for (unsigned k = 0, h = (nr ^ nr >> 24) & 127; k < 128; k++, h = (h + 1) & 127)
+		if (!st_nr[h].n || st_nr[h].nr == nr) {
+			st_nr[h].nr = nr;
+			st_nr[h].n++;
+			st_nr[h].tsc += tsc;
+			return;
+		}
+}
 #define JIT_AT 0x7e0000000000ull   /* 置き場。ydkproc の image (0x7f0000000000) の下で、ゲストは使わない */
 #define JIT_SIZE ((size_t)1 << 30)
 
@@ -103,6 +121,38 @@ static uint64_t abs_time(void)
 	}
 }
 
+/*
+ * gettimeofday を、x86_64 の commpage の時刻の欄 (XNU が毎秒書き直す) から答える。libsyscall の __commpage_gettimeofday_internal と同じ計算。
+ * arm64 の commpage には時刻の欄を置いていないので、libSystem はいつもシステムコールに来る。欄が古い時などは 0 (XNU に聞く)
+ */
+static int time_of_day(uint64_t tv, uint64_t tz, uint64_t mat)
+{
+	const volatile uint64_t *g = (const volatile uint64_t *)(COMM_X86 + 0xd0); /* 刻み、秒、秒の端数、1 刻みの端数、1 秒の刻み */
+	if (tz || !tv)
+		return 0;
+	uint64_t tick, now, sec, frac, scale, per;
+	do {
+		tick = g[0];
+		_mm_lfence();
+		sec = g[1];
+		frac = g[2];
+		scale = g[3];
+		per = g[4];
+		now = abs_time();
+	} while (tick != g[0]);
+	if (!tick || now - tick >= per)
+		return 0;
+	unsigned __int128 f = (unsigned __int128)scale * (now - tick) + frac;
+	struct {
+		int64_t sec;
+		int32_t usec, pad;
+	} r = {(uint32_t)(sec + (uint64_t)(f >> 64)), (int32_t)((uint64_t)1000000 * (uint32_t)((uint64_t)f >> 32) >> 32), 0};
+	memcpy((void *)(uintptr_t)tv, &r, sizeof r);
+	if (mat)
+		memcpy((void *)(uintptr_t)mat, &now, sizeof now);
+	return 1;
+}
+
 static void __attribute__((noreturn)) give_up(int idx, const char *why)
 {
 	const struct a64_cpu *c = &thr[idx]->j.cpu;
@@ -120,6 +170,7 @@ void ydk_a64_fill(int idx, struct ydk_uregs *r, const void *context)
 	struct a64_thr *t = thr[idx];
 	if (!t->busy)
 		a64_jit_fault(&t->j, context);
+	st_fault_at[idx] = stat_on ? __rdtsc() : 0;
 	if (t->npend) { /* シグナルを受けた後の片付けの途中: XNU から見た今の場所は、最後に向けられた所 */
 		*r = t->pend[t->npend - 1];
 		return;
@@ -154,6 +205,11 @@ int ydk_a64_resume(int idx)
 {
 	struct a64_thr *t = thr[idx];
 	const struct ydk_uregs *r = &ydk_slot(idx)->regs;
+	if (st_fault_at[idx]) {
+		InterlockedIncrement64(&st_fault_n);
+		InterlockedAdd64(&st_fault_tsc, (LONG64)(__rdtsc() - st_fault_at[idx]));
+		st_fault_at[idx] = 0;
+	}
 	if (ydk_slot(idx)->a64_set) {
 		take_set(idx);
 		return 0;
@@ -178,8 +234,16 @@ static struct ydk_uregs trip(int idx, const struct ydk_uregs *r, uint32_t kind, 
 	s->kind = kind;
 	s->code = code;
 	s->addr = s->err = 0;
+	uint64_t t0 = stat_on ? __rdtsc() : 0;
 	ydk_slot_post(idx);
 	ydk_slot_wait(idx);
+	if (t0) {
+		InterlockedIncrement64(&st_sys_n);
+		t0 = __rdtsc() - t0;
+		InterlockedAdd64(&st_sys_tsc, (LONG64)t0);
+		st_count(kind == YDK_UEV_SYSCALL ? (uint32_t)r->gpr[RAX] : 0, t0);
+	}
+	ydk_a64_recycle(idx);
 	if (s->fresh_fp) { /* このスレッドは終わり (bsdthread_terminate など)、器を新しいスレッドが使う */
 		s->fresh_fp = 0;
 		ydk_a64_enter(idx, ydk_hstack(idx), 1);
@@ -351,9 +415,31 @@ static void leaving(void)
 {
 	if (!jit_on)
 		return;
-	a64_aot_save();
-	if (stat_on)
+	a64_aot_save((uint64_t)16 << 20);
+	a64_aot_count();
+	if (stat_on) {
+		LARGE_INTEGER f, q;
+		QueryPerformanceFrequency(&f);
+		QueryPerformanceCounter(&q);
+		static uint64_t q0, c0; /* rdtsc の刻み: 0.2 ms だけ見る */
+		c0 = __rdtsc();
+		q0 = (uint64_t)q.QuadPart;
+		do
+			QueryPerformanceCounter(&q);
+		while ((uint64_t)q.QuadPart - q0 < (uint64_t)f.QuadPart / 5000);
+		double ms = (double)(__rdtsc() - c0) / 0.2;
+		static char line[8192]; /* 1 文字ずつ書くと、1 プロセスに 300 ms かかった */
+		setvbuf(stderr, line, _IOFBF, sizeof line);
+		fprintf(stderr, "a64life: 一生 %.2f ms、システムコール %lld 回 %.2f ms、フォルト %lld 回 %.2f ms\n", (double)(c0 - st_born) / ms, st_sys_n, (double)st_sys_tsc / ms,
+			st_fault_n, (double)st_fault_tsc / ms);
 		a64_jit_print(stderr);
+		fprintf(stderr, "a64sys:"); /* 番号の頭: 1 は Mach、2 は BSD、3 は機種ごと */
+		for (int k = 0; k < 128; k++)
+			if (st_nr[k].n)
+				fprintf(stderr, " %x.%u:%u/%.0f", st_nr[k].nr >> 24, st_nr[k].nr & 0xffffff, st_nr[k].n, (double)st_nr[k].tsc * 1000 / ms);
+		fprintf(stderr, " (番号:回数/µs)\n");
+		setvbuf(stderr, NULL, _IONBF, 0);
+	}
 }
 /* 番地の中身が入れ替わりうる呼び出しの後: そこのコードの変換を捨てる (IC IVAU は出ない) */
 static void remapped(int64_t n, const uint64_t *x, const struct a64_cpu *c)
@@ -398,6 +484,9 @@ static void svc(int idx, struct a64_cpu *c)
 	} else if (n == -4) {
 		c->x[0] = abs_time() + *(const volatile uint64_t *)(COMM_X86 + 0xc0);
 		return;
+	} else if (n == 116 && time_of_day(c->x[0], c->x[1], c->x[2])) {
+		sys_result(c, 0, 0, 0, 0);
+		return;
 	} else if (n == 184 && (uint32_t)c->x[1] != 0x40000000u && (uint32_t)c->x[1] != 0x80000000u) {
 		do_sigreturn(idx, c, next);
 		return;
@@ -430,6 +519,9 @@ static void svc(int idx, struct a64_cpu *c)
 		sys_result(c, mach, r.gpr[RAX], r.gpr[RDX], r.rflags);
 		if (jit_on)
 			remapped(n, x, c);
+		/* shared_region_check_np: 共有キャッシュの頭の番地が返る (dyld は、ページインの時のつなぎ込みを終える合図に -1 も渡す) */
+		if (n == 294 && !(c->nzcv & A64_C) && x[0] && !(x[0] & 7) && x[0] < (1ull << 47))
+			a64_aot_region(*(const uint64_t *)(uintptr_t)x[0]);
 	} else if (r.gpr[RSP] == sp && r.rip == next - 2) { /* やり直し (x86 の syscall は 2 バイト): svc からもう一度 */
 		c->pc = next - 4;
 	} else if (!is_signal(&r)) {
@@ -491,6 +583,8 @@ static void __attribute__((noreturn, used)) a64_entry(int idx, int first)
 	struct a64_cpu *c = &t->j.cpu;
 	t->busy = 1;
 	a64_jit_abandon(&t->j);
+	if (first && !st_born)
+		st_born = __rdtsc();
 	if (first) {
 		const struct ydk_uregs r = ydk_slot(idx)->regs; /* 下のフォルトで枠は書き換わる */
 		InterlockedExchange((volatile LONG *)&ydk_slot(idx)->a64_set, 0);
@@ -518,11 +612,8 @@ static void __attribute__((noreturn, used)) a64_entry(int idx, int first)
 	a64_loop(idx);
 }
 
-/*
- * ホストのスタックの上端 hstack の下は host_wait が使う (フォルトのたびに頭から) ので、インタプリタは YDK_A64_STACK_GAP だけ下で走る。
- * first が 0 (シグナル) の時は、前のインタプリタの枠を捨てて頭から (状態は cpu に揃っている)
- */
-void __attribute__((noreturn)) ydk_a64_enter(int idx, uint64_t hstack, int first)
+/* スレッドの状態の置き場と、最初のスレッドなら JIT を用意する。作り置きの ydkproc では、ゲストのスレッドが来る前に済ませておく */
+void ydk_a64_warm(int idx)
 {
 	if (!thr[idx])
 		thr[idx] = VirtualAlloc(NULL, sizeof(struct a64_thr), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -549,10 +640,34 @@ void __attribute__((noreturn)) ydk_a64_enter(int idx, uint64_t hstack, int first
 			a64_jit_hi = (uint32_t)strtoul(strchr(e, '-') + 1, NULL, 0);
 		}
 		e = getenv("YDK_A64_AOT");
-		if (on && e && *e)
+		if (on && e && *e && strcmp(e, "0"))
 			a64_aot_open(e, 0);
 		jit_on = on;
 	}
+}
+
+int ydk_a64_clean(int idx)
+{
+	for (int i = 0; i < YDK_USLOTS; i++)
+		if (i != idx && thr[i])
+			return 0; /* ほかのスレッドがいた (ydkd-xnu が先に外しているはず) */
+	if (!jit_on || !thr[idx] || !a64_aot_recycle())
+		return 0;
+	memset(thr[idx], 0, sizeof *thr[idx]); /* スレッドの一覧は a64_jit_rewind が空にした */
+	st_born = st_fault_at[idx] = 0;
+	st_fault_n = st_fault_tsc = st_sys_n = st_sys_tsc = 0;
+	if (stat_on)
+		memset(st_nr, 0, sizeof st_nr);
+	return 1;
+}
+
+/*
+ * ホストのスタックの上端 hstack の下は host_wait が使う (フォルトのたびに頭から) ので、インタプリタは YDK_A64_STACK_GAP だけ下で走る。
+ * first が 0 (シグナル) の時は、前のインタプリタの枠を捨てて頭から (状態は cpu に揃っている)
+ */
+void __attribute__((noreturn)) ydk_a64_enter(int idx, uint64_t hstack, int first)
+{
+	ydk_a64_warm(idx);
 	uint64_t sp = ((hstack - YDK_A64_STACK_GAP) & ~(uint64_t)15) - 40;
 	__asm__ volatile("movq %0, %%rsp\n\tjmp a64_entry" : : "r"(sp), "c"(idx), "d"(first) : "memory");
 	__builtin_unreachable();

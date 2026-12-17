@@ -138,13 +138,13 @@ static void run(void)
 				total_blocks += a64_jstat.blocks;
 				a64_jstat.blocks = 0;
 				if (!bench)
-					a64_aot_save();
+					a64_aot_save(~0ull);
 				a64_jit_reset();
 				batch = 0;
 			}
 		}
 	if (!bench)
-		a64_aot_save();
+		a64_aot_save(~0ull);
 	total_blocks += a64_jstat.blocks;
 	a64_jstat.blocks = 0;
 	a64_jit_reset();

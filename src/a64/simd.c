@@ -133,15 +133,16 @@ static enum a64_stop fp_scalar(C *c, u32 i)
 			if (type == 1 && !sf && rmode == 3 && op == 6) { /* FJCVTZS */
 				double d = as_d(a), t;
 				u32 v = 0;
-				int exact = 0;
+				int exact = 0, in = 0;
 				if (d - d == 0) {
 					t = d_rint(d, RND_Z);
-					exact = t == d && t >= -0x1p31 && t < 0x1p31 && a != 1ull << 63;
+					in = t >= -0x1p31 && t < 0x1p31;
+					exact = t == d && in && a != 1ull << 63;
 					int e = (int)(a >> 52 & 0x7ff) - 1075; /* 仮数 × 2^e の下 32 ビット */
 					u64 m = (a & ones(52)) | 1ull << 52, q = e >= 32 ? 0 : e >= 0 ? m << e : e > -64 ? m >> -e : 0;
 					v = (u32)(a >> 63 ? 0 - q : q);
 				}
-				if (!exact)
+				if (!in)
 					c->fpsr |= FPSR_IOC;
 				wx(c, rd, v);
 				c->nzcv = exact ? A64_Z : 0;

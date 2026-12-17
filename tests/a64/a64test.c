@@ -396,7 +396,7 @@ static int diff(uint64_t count)
 			fc = f1;
 			memcpy(dmem, mj, DMEM);
 		}
-		if (!same || (fi & ~fjit & 3)) {
+		if (!same || (fi & ~fjit & 3) || ((fi ^ fjit) & 1u << 27)) {
 			bad++;
 			printf("NG %llu: 止まり方 %d / %d、fpsr %x / %x\n", (unsigned long long)n, ri, rj, fi, fjit);
 			for (uint32_t k = 0; k < len; k++)
@@ -537,7 +537,7 @@ int main(int argc, char **argv)
 	}
 	printf("%s: %d 種 × %d 回、違い %d 種、%llu 命令\n", argv[1], ran, rounds, bad, (unsigned long long)insns);
 	if (jit) {
-		a64_aot_save();
+		a64_aot_save(~0ull);
 		printf("  JIT: ブロック %llu (うち AOT から %llu)、インタプリタへ %llu、あふれ %llu、AOT に書いたページ %llu\n", (unsigned long long)a64_jstat.blocks, (unsigned long long)a64_jstat.aot_blocks,
 		       (unsigned long long)a64_jstat.steps, (unsigned long long)a64_jstat.full, (unsigned long long)a64_jstat.aot_saved);
 	}

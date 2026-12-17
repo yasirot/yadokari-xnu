@@ -1470,6 +1470,8 @@ void ydk_replay_pmap_gone(pmap_t pmap);
 void
 ydk_replay_pmap_gone(pmap_t pmap)
 {
+	extern void ydk_a64_replay_gone(pmap_t pmap);
+	ydk_a64_replay_gone(pmap);
 	if (rp_on <= 0) {
 		return;
 	}
@@ -1510,6 +1512,8 @@ void ydk_replay_dump(void);
 void
 ydk_replay_dump(void)
 {
+	extern void ydk_a64_replay_dump(void);
+	ydk_a64_replay_dump();
 	{
 		extern void ydk_shadow_prof_save(void);
 		ydk_shadow_prof_save(); /* 名前ごとの単位の表を残す (shadow_ydk.c) */

@@ -97,6 +97,18 @@ static struct jent *ent_find(u64 pc)
 			return e;
 	return NULL;
 }
+/* 変換したページのある 2 MB の印 (番地の下の方だけで引く。消さない)。mmap や munmap のたびに全部のページを見ないために */
+#define REG_N 65536
+static volatile u8 regs[REG_N];
+static int reg_maybe(u64 lo, u64 hi)
+{
+	if ((hi - lo) >> 21 >= REG_N)
+		return 1;
+	for (u64 r = lo >> 21; r <= (hi - 1) >> 21; r++)
+		if (regs[r & (REG_N - 1)])
+			return 1;
+	return 0;
+}
 struct jpage *jit_page(u64 base, int make)
 {
 	struct jpage **h = &pgs[(base >> 12) * 0x9e3779b97f4a7c15ull >> 52];
@@ -108,6 +120,7 @@ struct jpage *jit_page(u64 base, int make)
 		return NULL;
 	*p = (struct jpage){.base = base, .next = *h, .all = jit_pages};
 	*h = jit_pages = p;
+	regs[base >> 21 & (REG_N - 1)] = 1;
 	return p;
 }
 
@@ -212,9 +225,32 @@ static void thr_flush(void)
 		for (int k = 0; k < A64_JC_N; k++)
 			__atomic_store_n(&j->jc[k].pc, 1, __ATOMIC_RELAXED);
 }
+/* b の入口だけを、飛び先の控えから消す */
+static void thr_forget(const struct jblk *b)
+{
+	for (struct a64_jthr *j = threads; j; j = j->next)
+		for (int k = 0; k < b->nent; k++) {
+			u64 pc = b->pc + 4ull * b->ent[k].idx;
+			if (__atomic_load_n(&j->jc[pc >> 2 & (A64_JC_N - 1)].pc, __ATOMIC_RELAXED) == pc)
+				__atomic_store_n(&j->jc[pc >> 2 & (A64_JC_N - 1)].pc, 1, __ATOMIC_RELAXED);
+		}
+}
+/*
+ * 使い回し (a64_jit_rewind) で戻る所: 前もって入れ終えた時 (a64_jit_mark) の置き場の先。ここより前は、ゲストのものを含まない
+ * (共有キャッシュの変換だけ)。前の分を消すか変えるかしたら broken を立て、戻る時に全部捨てる
+ */
+static struct {
+	u8 *code, *meta;
+	size_t nblk;
+	struct a64_jstat st;
+	int broken;
+} keep0;
+static u32 find_since; /* find: 前に AOT に書いた時の数 */
+
 static void blk_kill(struct jblk *b)
 {
 	b->dead = 1;
+	keep0.broken |= b->host < keep0.code;
 	for (int k = 0; k < b->nent; k++) {
 		u64 pc = b->pc + 4ull * b->ent[k].idx;
 		for (struct jent **h = &ents[hent(pc)]; *h; h = &(*h)->next)
@@ -270,6 +306,13 @@ void a64_jit_inval(u64 va, u64 len)
 		return;
 	u64 lo = va & ~0xfffull, hi = (va + len + 0xfff) & ~0xfffull;
 	int any = 0, excl = 0;
+	if (!reg_maybe(lo, hi))
+		return;
+	if (a64_hot_state == 1 && lo < a64_hot_hi && hi > a64_hot_lo && InterlockedCompareExchange(&a64_hot_state, 0, 1) == 1) {
+		/* 確かめる前に、そこへ別のものが置かれた: 前もって入れたものは全部捨てる */
+		lo = lo < a64_hot_lo ? lo : a64_hot_lo;
+		hi = hi > a64_hot_hi ? hi : a64_hot_hi;
+	}
 	AcquireSRWLockShared(&jit_lock);
 again:
 	if (hi - lo <= 64 * 4096) {
@@ -289,8 +332,14 @@ again:
 		goto again;
 	}
 	if (any) {
-		for (struct jpage *p = jit_pages; p; p = p->all) {
-			if (p->base - lo >= hi - lo || !(p->first || p->aot_tried))
+		int few = hi - lo <= 64 * 4096;
+		u64 at = lo;
+		for (struct jpage *p = few ? NULL : jit_pages; few ? at < hi : p != NULL; p = few ? p : p->all) {
+			if (few) {
+				p = jit_page(at, 0);
+				at += 4096;
+			}
+			if (!p || p->base - lo >= hi - lo || !(p->first || p->aot_tried))
 				continue;
 			for (struct jblk *b = p->first; b; b = b->page_next)
 				blk_kill(b);
@@ -298,6 +347,7 @@ again:
 			p->nblk = p->fresh = 0;
 			p->aot_tried = p->aot_tried == 2 ? 2 : 0;
 			p->bytes = NULL;
+			p->hot = 0;
 		}
 		thr_flush();
 		a64_jstat.invals++;
@@ -307,13 +357,49 @@ again:
 	else
 		ReleaseSRWLockShared(&jit_lock);
 }
+/*
+ * 実行時にコードを作るプログラムのページ (on_ic_ivau が印を付けた後): va からの 64 バイトに掛かるブロックだけを捨てる。1: 済んだ。
+ * JavaScriptCore は小さいコードを同じページに続けて置き、行ごとに IC IVAU を出す。ページの変換を全部捨て、飛び先の控えも全部消していた時は、
+ * 新しいスクリプトを続けて走らせると、JIT の無い時の 10 倍の時間がかかった (2026-12-17)
+ */
+static int inval_line(u64 va)
+{
+	AcquireSRWLockShared(&jit_lock);
+	struct jpage *p = jit_page(va & ~0xfffull, 0);
+	int mine = p && p->aot_tried == 2 && !p->bytes && !p->hot, any = 0;
+#define HIT(b) ((b)->pc < va + 64 && (b)->pc + 4ull * (b)->n > va)
+	for (const struct jblk *b = mine ? p->first : NULL; b && !any; b = b->page_next)
+		any = HIT(b);
+	ReleaseSRWLockShared(&jit_lock);
+	if (!any)
+		return mine;
+	AcquireSRWLockExclusive(&jit_lock);
+	mine = p->aot_tried == 2 && !p->bytes && !p->hot;
+	for (struct jblk **h = &p->first; mine && *h;) { /* ページの帳簿は消えない (a64_jit_rewind はスレッドが 1 本の時だけ) */
+		struct jblk *b = *h;
+		if (!HIT(b)) {
+			h = &b->page_next;
+			continue;
+		}
+		*h = b->page_next;
+		p->nblk--;
+		p->fresh -= !b->from_aot;
+		blk_kill(b);
+		thr_forget(b);
+	}
+#undef HIT
+	a64_jstat.invals++;
+	ReleaseSRWLockExclusive(&jit_lock);
+	return mine;
+}
 static void on_ic_ivau(struct a64_cpu *c, u64 va)
 {
 	(void)c;
+	va &= ~63ull;
+	if (inval_line(va))
+		return;
 	a64_jit_inval(va, 64);
 	/* 自分でコードを書くプログラム (JavaScriptCore など) のページは、AOT に取っておかない */
-	if (!a64_aot_on())
-		return;
 	AcquireSRWLockExclusive(&jit_lock);
 	struct jpage *p = jit_page(va & ~0xfffull, 1);
 	if (p) {
@@ -561,7 +647,7 @@ static int fl_class(u32 i)
 			return 3;
 		if (BITS(i, 11, 10) == 3)
 			return 1;
-		return BITS(i, 15, 10) == 0 ? 1 : 0; /* FJCVTZS */
+		return (i & 0xfffffc00) == 0x1e7e0000 ? 2 : 0; /* FJCVTZS */
 	}
 	return 0;
 }
@@ -2266,7 +2352,7 @@ retry:
 		switch (t->cold[c].kind) {
 		case COLD_INTERP:
 			x_movpc(a, RAX, t->cold[c].pc);
-			x_calls(a, S_interp);
+			x_calls(a, t->cls[t->cold[c].k] ? S_interpf : S_interp); /* フラグも書く命令 (FJCVTZS) */
 			e8(a, 0xe9);
 			e32(a, (u32)(t->cold[c].back - (a->p + 4)));
 			break;
@@ -2397,6 +2483,8 @@ static __attribute__((used)) u32 jit_stepf(struct a64_jthr *j)
 static u8 *find(struct a64_jthr *j, u64 pc, struct jlink *l)
 {
 	u8 *h = NULL;
+	if (a64_hot_state == 1 && pc - a64_hot_lo < a64_hot_hi - a64_hot_lo)
+		a64_hot_check();
 	AcquireSRWLockShared(&jit_lock);
 	struct jent *e = ent_find(pc);
 	if (e)
@@ -2423,6 +2511,7 @@ static u8 *find(struct a64_jthr *j, u64 pc, struct jlink *l)
 			/* 知らないうちに中身が変わっていた: 前の変換と混ぜて取っておけない */
 			pg->bytes = NULL;
 			pg->aot_tried = 2;
+			keep0.broken |= (u8 *)pg < keep0.meta;
 		}
 		if (pg && !pg->aot_tried && a64_aot_on()) {
 			pg->aot_tried = 1;
@@ -2447,13 +2536,12 @@ static u8 *find(struct a64_jthr *j, u64 pc, struct jlink *l)
 	} else {
 		h = NULL;
 	}
-	static u32 since;
-	int save = a64_aot_on() && !l && a64_jstat.blocks - a64_jstat.aot_blocks - since > 20000;
+	int save = a64_aot_on() && !l && a64_jstat.blocks - a64_jstat.aot_blocks - find_since > 20000;
 	if (save)
-		since = (u32)(a64_jstat.blocks - a64_jstat.aot_blocks);
+		find_since = (u32)(a64_jstat.blocks - a64_jstat.aot_blocks);
 	ReleaseSRWLockExclusive(&jit_lock);
 	if (save) /* 長く動くプロセスは、終わりを待たずに */
-		a64_aot_save();
+		a64_aot_save((u64)4 << 20);
 	return h;
 }
 /* 共通の部分から: cpu.pc の続きのコードの番地を返す。data は S_link の後ろに置いた番号 (無ければ NULL)。0 なら status で抜ける */
@@ -2789,6 +2877,92 @@ void a64_jit_reset(void)
 	ReleaseSRWLockExclusive(&jit_lock);
 }
 
+/* --- 使い回し (ydkproc を次のゲストのプロセスに渡す。a64run.c の ydk_a64_clean) --- */
+void a64_jit_mark(void)
+{
+	AcquireSRWLockExclusive(&jit_lock);
+	keep0.code = jit_ptr;
+	keep0.meta = meta_ptr;
+	keep0.nblk = nblk;
+	keep0.st = a64_jstat;
+	keep0.broken = 0;
+	ReleaseSRWLockExclusive(&jit_lock);
+}
+/* [from, to) を 0 にする。1 MB より先は Windows に返す */
+static int wipe(u8 *from, u8 *to, u8 **commit)
+{
+	u8 *k = (u8 *)(((uintptr_t)from + (1 << 20) + 4095) & ~(uintptr_t)4095);
+	if (*commit > k) {
+		if (!VirtualFree(k, (size_t)(*commit - k), MEM_DECOMMIT))
+			return 0;
+		*commit = k;
+	}
+	to = to > k ? k : to;
+	if (to > from)
+		memset(from, 0, (size_t)(to - from));
+	return 1;
+}
+int a64_jit_rewind(int keep)
+{
+	if (!jit_base || !keep0.code)
+		return -1;
+	AcquireSRWLockExclusive(&jit_lock);
+	u8 *const code = jit_ptr, *const meta = meta_ptr;
+	keep = keep && !keep0.broken;
+	if (keep) {
+#define NEWER(p) ((const u8 *)(p) >= keep0.meta)
+		/* 表も一覧も頭に足していくので、新しいものは頭に固まっている */
+		for (u32 h = 0; h < ENT_N; h++)
+			while (ents[h] && NEWER(ents[h]))
+				ents[h] = ents[h]->next;
+		for (u32 h = 0; h < PG_N; h++)
+			while (pgs[h] && NEWER(pgs[h]))
+				pgs[h] = pgs[h]->next;
+		while (jit_pages && NEWER(jit_pages))
+			jit_pages = jit_pages->all;
+		for (struct jpage *p = jit_pages; p; p = p->all) {
+			while (p->first && NEWER(p->first))
+				p->first = p->first->page_next;
+			p->nblk = p->fresh = 0;
+			for (const struct jblk *b = p->first; b; b = b->page_next)
+				p->nblk++;
+		}
+		/* 残すブロックと、消すブロックの間のつなぎ */
+		for (size_t i = 0; i < keep0.nblk; i++) {
+			struct jblk *b = blks[i];
+			for (int k = 0; k < b->nlink; k++)
+				if (b->link[k].to && NEWER(b->link[k].to))
+					unlink_site(&b->link[k]);
+			for (struct jlink **h = &b->in; *h;)
+				if (NEWER(*h))
+					*h = (*h)->in_next;
+				else
+					h = &(*h)->in_next;
+		}
+#undef NEWER
+		nblk = keep0.nblk;
+		jit_ptr = keep0.code;
+		meta_ptr = keep0.meta;
+		a64_jstat = keep0.st;
+	} else {
+		memset(ents, 0, ENT_N * sizeof *ents);
+		memset(pgs, 0, PG_N * sizeof *pgs);
+		jit_pages = NULL;
+		nblk = 0;
+		jit_ptr = jit_stubs_end;
+		meta_ptr = meta_keep;
+		a64_jstat = (struct a64_jstat){0};
+	}
+	memset((void *)(uintptr_t)regs, 0, sizeof regs);
+	for (struct jpage *p = jit_pages; p; p = p->all)
+		regs[p->base >> 21 & (REG_N - 1)] = 1;
+	threads = NULL;
+	find_since = 0;
+	int ok = wipe(jit_ptr, code, &jit_commit) && wipe(meta_ptr, meta, &meta_commit);
+	ReleaseSRWLockExclusive(&jit_lock);
+	return ok ? keep : -1;
+}
+
 /* --- 数える --- */
 void a64_jit_note(u32 i)
 {
@@ -2816,8 +2990,9 @@ void a64_jit_print(void *file)
 	fprintf(f, "a64jit: ブロック %llu、命令 %llu、コード %llu KB、変換 %.2f ms、探す %llu、つなぐ %llu、インタプリタへ %llu、捨てる %llu、あふれ %llu、印の付いた番地 %llu\n",
 		(unsigned long long)s->blocks, (unsigned long long)s->insns, (unsigned long long)s->code >> 10, (double)s->trans_tsc / 3.9e6, (unsigned long long)s->resolves,
 		(unsigned long long)s->links, (unsigned long long)s->steps, (unsigned long long)s->invals, (unsigned long long)s->full, (unsigned long long)s->tbi);
-	fprintf(f, "a64jit: AOT: ページ %llu、ブロック %llu、無かったページ %llu、書いたページ %llu、%.2f ms\n", (unsigned long long)s->aot_pages,
-		(unsigned long long)s->aot_blocks, (unsigned long long)s->aot_miss, (unsigned long long)s->aot_saved, (double)s->aot_tsc / 3.9e6);
+	fprintf(f, "a64jit: AOT: ページ %llu、ブロック %llu、無かったページ %llu、書いたページ %llu、%.2f ms、前もって入れたページ %llu (状態 %ld)\n", (unsigned long long)s->aot_pages,
+		(unsigned long long)s->aot_blocks, (unsigned long long)s->aot_miss, (unsigned long long)s->aot_saved, (double)s->aot_tsc / 3.9e6,
+		(unsigned long long)s->hot_pages, a64_hot_state);
 	for (int k = 0; a64_jit_count && k < 40; k++) {
 		int best = -1;
 		for (int h = 0; h < 4096; h++)

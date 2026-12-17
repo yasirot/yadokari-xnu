@@ -49,6 +49,7 @@ struct jpage {
 	u32 nblk;            /* 今あるブロックの数 */
 	u32 fresh;           /* そのうち、AOT のファイルにまだ無いもの */
 	u8 aot_tried;        /* 1: AOT を見た、2: 取っておかない */
+	u8 hot;              /* 前もって入れたもの (a64_aot_preload) か、もう「使った」と数えたもの */
 	u8 *bytes;           /* 変換した時のページの中身 (AOT に書く時に要る。使わなければ NULL) */
 };
 
@@ -76,3 +77,10 @@ void jit_pristine(const struct jblk *b, u8 *out);
 /* AOT: ページの中身が同じものがあれば、その変換を全部入れる。入れたブロックの数。jit_lock の中で呼ぶ */
 int a64_aot_load(struct jpage *pg, const u8 *bytes);
 int a64_aot_on(void);
+/*
+ * 前もって入れた変換 (aot.c の a64_aot_preload)。1: 入れたが、このプロセスの共有キャッシュが同じものかをまだ見ていない、2: 見た。
+ * 1 の間に [a64_hot_lo, a64_hot_hi) のコードを探す時は、先に a64_hot_check (錠の外で。ゲストのメモリを読む)
+ */
+extern volatile long a64_hot_state;
+extern u64 a64_hot_lo, a64_hot_hi;
+void a64_hot_check(void);

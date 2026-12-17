@@ -27,6 +27,7 @@
 #include "gstramp.h"
 #include "gsabs.h"
 #include "../core/x86dec.h"
+#include "../a64/aottidy.h"
 #include "elog.h"
 #include <intrin.h>
 
@@ -39,7 +40,8 @@
 /* struct uproc の used */
 enum { UP_FREE = 0, UP_READY = 1, UP_BUSY = 2 /* 作っている途中か、消している途中 (表の外の扱い) */,
        UP_SPARE = 3 /* 作り置き (uproc_create が渡すまで表の外の扱い) */,
-       UP_SPARE_VEH = 4 /* YDK_TRAP=hybrid 用 VEH 専用作り置きプール (デバッガーなし) */ };
+       UP_SPARE_VEH = 4 /* YDK_TRAP=hybrid 用 VEH 専用作り置きプール (デバッガーなし) */,
+       UP_SPARE_A64 = 5 /* arm64 のプロセス用の作り置き (a64_spare_thread) */ };
 
 /*
  * ydkproc に置いたページ (4KB の番地) の集まり。arch 層の user_sync は PTE の無いページごとに uunmap を呼び
@@ -2113,6 +2115,7 @@ static HANDLE spare_wake;
 static volatile LONG spare_count;
 static volatile LONG64 perf_spare_hit;
 static int32_t create_one(int final_state, int use_dbg);
+#define UP_READY_A64 (UP_READY | 0x100) /* create_one の頼み方: arm64 のものをその場で */
 
 /*
  * 作っている途中の数 (作り手が複数の時に作り過ぎないため)。環境変数 YDK_SPARE_WORKERS=数 で作り手のスレッドを増やす
@@ -2212,6 +2215,95 @@ static DWORD WINAPI veh_spare_thread(void *arg)
 	return 0;
 }
 
+/*
+ * arm64 のプロセス用の作り置き (2026-12-17)。作るのに 1 つ 約 14 ms かかり、fork の時間のほとんどだった。最初の arm64 のプロセスが来てから作り始めるので、
+ * x86_64 だけの起動では何もしない。作り置きのうちに、枠 1 のスレッドと JIT の準備まで済ませる (ydkproc の guest_entry)。
+ * 環境変数 YDK_SPARE_A64=数 (既定 24、0 で使わない)
+ */
+static int a64_spare_target = -1;
+static HANDLE a64_spare_wake;
+static volatile LONG a64_spare_count, a64_spare_pending, a64_spare_hit, a64_spare_miss;
+static INIT_ONCE a64_spare_once = INIT_ONCE_STATIC_INIT;
+/*
+ * 終わった arm64 の ydkproc の使い回し (2026-12-17。下の a64_reuse_work): 作り置きに戻し、作り手が動くのは残りが半分を切った時だけにする。
+ * 環境変数 YDK_A64_REUSE=0 で使わない
+ */
+#define A64_REUSE_OVER 16 /* 作り置きの数を、これだけ超えるまで戻す */
+static volatile LONG a64_reuse_pending, a64_reuse_ok, a64_reuse_ng, a64_reuse_no;
+static volatile LONG64 a64_reuse_tsc, a64_reuse_child_tsc, a64_reuse_views;
+static int a64_reuse_on(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_A64_REUSE");
+		v = !(e && *e == '0');
+	}
+	return v;
+}
+
+static DWORD WINAPI a64_spare_thread(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		WaitForSingleObject(a64_spare_wake, INFINITE);
+		for (;;) {
+			if (InterlockedIncrement(&a64_spare_pending) + a64_spare_count > a64_spare_target) {
+				InterlockedDecrement(&a64_spare_pending);
+				break;
+			}
+			SetEvent(a64_spare_wake); /* ほかの作り手も起こす (足りていれば、すぐ眠る) */
+			int32_t r = create_one(UP_SPARE_A64, 0);
+			if (r >= 0)
+				InterlockedIncrement(&a64_spare_count);
+			InterlockedDecrement(&a64_spare_pending);
+			if (r < 0)
+				break;
+		}
+	}
+	return 0;
+}
+
+static BOOL CALLBACK a64_spare_init(PINIT_ONCE o, PVOID p, PVOID *q)
+{
+	(void)o, (void)p, (void)q;
+	a64_aot_tidy_wait(); /* ydkproc がファイルを開く前に */
+	const char *e = getenv("YDK_SPARE_A64");
+	a64_spare_target = e && *e ? atoi(e) : 24;
+	a64_spare_wake = a64_spare_target > 0 ? CreateEventA(NULL, FALSE, FALSE, NULL) : NULL;
+	e = getenv("YDK_SPARE_A64_WORKERS");
+	int workers = e && *e ? atoi(e) : 3; /* Windows がプロセスを作る速さ (1 秒に 約 110 個) で頭打ちなので、増やしても変わらない */
+	for (int i = 0; i < workers && a64_spare_wake; i++) {
+		HANDLE th = CreateThread(NULL, 0, a64_spare_thread, NULL, 0, NULL);
+		if (th)
+			CloseHandle(th);
+		else if (i == 0)
+			a64_spare_target = 0;
+	}
+	return TRUE;
+}
+
+/* 作り置きがあれば渡す。無ければ 0 */
+static int32_t a64_spare_take(void)
+{
+	InitOnceExecuteOnce(&a64_spare_once, a64_spare_init, NULL, NULL);
+	if (a64_spare_target <= 0)
+		return 0;
+	int32_t id = 0;
+	uproc_lock();
+	for (int32_t i = 1; i <= MAX_UPROC && !id; i++)
+		if (up[i].used == UP_SPARE_A64)
+			id = i;
+	if (id)
+		up[id].used = UP_READY;
+	uproc_unlock();
+	if (id)
+		InterlockedDecrement(&a64_spare_count);
+	InterlockedIncrement(id ? &a64_spare_hit : &a64_spare_miss);
+	if (!id || !a64_reuse_on() || a64_spare_count + a64_reuse_pending < (a64_spare_target + 1) / 2)
+		SetEvent(a64_spare_wake);
+	return id;
+}
+
 static void spare_init(void)
 {
 	const char *e = getenv("YDK_SPARE");
@@ -2291,13 +2383,9 @@ int32_t uproc_create(void)
 int32_t uproc_create_ex(uint32_t flags)
 {
 	if (flags & YDK_UCREATE_A64) {
-		/* 版 45: arm64 のプロセス。デバッガーなしで (例外はインタプリタの中で起き、VEH で受ける)、作り置きと使い回しはしない */
-		int32_t id = create_one(UP_READY, 0);
-		if (id > 0) {
-			up[id].a64 = 1;
-			up[id].sh->a64 = 1;
-		}
-		return id;
+		/* 版 45: arm64 のプロセス。デバッガーなしで (例外はインタプリタの中で起き、VEH で受ける)。作り置きも使い回しも専用のもの */
+		int32_t id = a64_spare_take();
+		return id > 0 ? id : create_one(UP_READY_A64, 0);
 	}
 	if (!(flags & YDK_UCREATE_VEH) || !trap_hybrid)
 		return uproc_create();
@@ -2359,6 +2447,7 @@ void uproc_gsabs_perf(void);
 static int32_t create_one(int final_state, int use_dbg)
 {
 	int32_t id = 0;
+	const int a64 = final_state == UP_SPARE_A64 || final_state == UP_READY_A64;
 	uproc_lock();
 	for (int32_t i = 1; i <= MAX_UPROC; i++) {
 		if (up[i].used == UP_FREE) {
@@ -2380,7 +2469,19 @@ static int32_t create_one(int final_state, int use_dbg)
 	uproc_unlock();
 	uint64_t t0 = __rdtsc();
 	int32_t r = uproc_create_unlocked(u, use_dbg);
-	if (r >= 0 && (final_state == UP_SPARE || final_state == UP_SPARE_VEH || proc_reuse_on())) {
+	if (r >= 0 && a64) {
+		u->a64 = 1;
+		u->sh->a64 = 1; /* 枠 1 のスレッドを作る前に (guest_entry が見て、JIT の準備をする) */
+		if (final_state == UP_SPARE_A64 || a64_reuse_on()) {
+			spare_prethread(u);
+			for (int w = 0; w < 500 && u->th[1] && !u->sh->slot1_ready; w++)
+				Sleep(w < 20 ? 0 : 1);
+			if (u->th[1] && u->sh->slot1_ready && a64_reuse_on()) {
+				img_scan(u); /* JIT の置き場と AOT のビューまで入れて、初めの形を覚える */
+				u->busy_has_t1 = 1;
+			}
+		}
+	} else if (r >= 0 && (final_state == UP_SPARE || final_state == UP_SPARE_VEH || proc_reuse_on())) {
 		spare_prethread(u);
 		if (u->th[1] && u->sh) {
 			/* 枠 1 の guest_entry が stack_touch/xsave/hctx を確保し終えてから busy_lo..hi を取り直す */
@@ -2400,7 +2501,7 @@ static int32_t create_one(int final_state, int use_dbg)
 	uproc_lock();
 	if (r < 0)
 		DeleteCriticalSection(&u->cs);
-	u->used = r < 0 ? UP_FREE : final_state;
+	u->used = r < 0 ? UP_FREE : final_state == UP_READY_A64 ? UP_READY : final_state;
 	uproc_unlock();
 	return r < 0 ? -1 : id;
 }
@@ -2570,6 +2671,23 @@ static int32_t uproc_create_unlocked(struct uproc *u, int use_dbg)
 static void destroy_rest(struct uproc *u);
 static void ws_destroy_scan(struct uproc *u);
 static int uproc_reuse_try(struct uproc *u);
+static int a64_reuse_try(struct uproc *u);
+/* arm64 の片付けを 1 つずつ: 一度に何十個も消すと、Windows の中で作り置きを作る側とぶつかって、両方が遅くなる */
+static SRWLOCK a64_reap_lock = SRWLOCK_INIT;
+static volatile LONG a64_reaping;
+static void a64_reap(struct uproc *u)
+{
+	AcquireSRWLockExclusive(&a64_reap_lock);
+	TerminateProcess(u->proc, 0);
+	destroy_rest(u);
+	ReleaseSRWLockExclusive(&a64_reap_lock);
+	InterlockedDecrement(&a64_reaping);
+}
+static VOID CALLBACK destroy_work(PTP_CALLBACK_INSTANCE inst, PVOID arg)
+{
+	CallbackMayRunLong(inst);
+	a64_reap(arg);
+}
 void uproc_destroy(int32_t upid)
 {
 	uproc_lock();
@@ -2613,10 +2731,20 @@ void uproc_destroy(int32_t upid)
 			snprintf(u->rzc->name, sizeof u->rzc->name, "%s", u->name);
 	}
 	ws_destroy_scan(u); /* YDK_DSCWS=1 の時だけ。消す時間に乗るので td0 の前に */
-	if (proc_reuse_on() && uproc_reuse_try(u))
+	if (u->a64 ? a64_reuse_try(u) : proc_reuse_on() && uproc_reuse_try(u))
 		return;
 	uint64_t td0 = __rdtsc();
 	InterlockedExchange(&u->destroying, 1);
+	/*
+	 * 使い回さない arm64 のものは、ここに来る。TerminateProcess (約 4 ms) と、消え切るのを待つ (約 7 ms) のを、終わるプロセスのスレッドの上でしない。
+	 * 残ったスレッドは全部、枠の答えを待って止まっていて、ゲストのメモリに触らない (答えはもう来ない。項目は片付くまで UP_BUSY)
+	 */
+	u->destroy_td0 = td0;
+	if (u->a64) {
+		if (InterlockedIncrement(&a64_reaping) <= 64 && TrySubmitThreadpoolCallback(destroy_work, u, NULL))
+			return;
+		InterlockedDecrement(&a64_reaping); /* 溜まりすぎ: 番号 (MAX_UPROC) を使い切らないように、ここで待つ */
+	}
 	TerminateProcess(u->proc, 0);
 	if (ydk_perf)
 		InterlockedAdd64(&perf_destroy_front_tsc, (LONG64)(__rdtsc() - td0));
@@ -4688,6 +4816,8 @@ static int uproc_reuse_can(struct uproc *u, int *from_kern_out, int *to_veh_out)
 	return 1;
 }
 
+/* to_veh: 0 と 1 は x86_64 の作り置き (UP_SPARE、UP_SPARE_VEH)、REUSE_TO_A64 は arm64 の */
+#define REUSE_TO_A64 2
 static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 {
 	uint64_t t0 = __rdtsc();
@@ -5096,8 +5226,14 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 		InterlockedAnd64(&mailbox->pend[(uint32_t)id >> 6 & (YDK_PEND_WORDS - 1)], ~((LONG64)1 << (id & 63)));
 
 	uproc_lock();
-	u->used = to_veh ? UP_SPARE_VEH : UP_SPARE;
+	u->used = to_veh == REUSE_TO_A64 ? UP_SPARE_A64 : to_veh ? UP_SPARE_VEH : UP_SPARE;
 	uproc_unlock();
+	if (to_veh == REUSE_TO_A64) {
+		InterlockedIncrement(&a64_spare_count);
+		InterlockedIncrement(&a64_reuse_ok);
+		InterlockedAdd64(&a64_reuse_views, n_views);
+		return 1;
+	}
 	if (to_veh)
 		InterlockedIncrement(&veh_spare_count);
 	else
@@ -5152,6 +5288,80 @@ static int uproc_reuse_try(struct uproc *u)
 			InterlockedDecrement(&reuse_pending);
 	}
 	return uproc_reuse_exec(u, from_kern, to_veh);
+}
+
+/*
+ * arm64 の使い回し。x86_64 と同じ条件 (短命、スレッド 1 本) で、同じ掃除をして、専用の作り置きに戻す。違うのは、先に ydkproc の中の片付け
+ * (変換したコード、レジスタ、スタック) をその枠 1 のスレッドにさせる所だけ。どこかで外れたら、今までどおり消す
+ */
+static int a64_child_clean(struct uproc *u)
+{
+	struct ydk_uslot *s = &u->sh->slot[1];
+	uint64_t t0 = __rdtsc();
+	s->a64_stop = 0;
+	s->a64_set = 0;
+	s->a64_cpu = 0;
+	s->fresh_fp = 0;
+	s->t_run = 0;
+	InterlockedExchange((volatile LONG *)&u->sh->a64_recycle, 1);
+	InterlockedExchange((volatile LONG *)&s->state, US_USER);
+	SetEvent(u->ev[1]);
+	ULONGLONG w0 = GetTickCount64();
+	for (int w = 0; u->sh->a64_recycle == 1; w++) {
+		if (GetTickCount64() - w0 > 2000 || (w % 64 == 63 && WaitForSingleObject(u->proc, 0) != WAIT_TIMEOUT))
+			return 0;
+		if (w < 4000)
+			YieldProcessor();
+		else
+			Sleep(w < 4200 ? 0 : 1);
+	}
+	int ok = u->sh->a64_recycle == 2;
+	u->sh->a64_recycle = 0;
+	InterlockedAdd64(&a64_reuse_child_tsc, (LONG64)(__rdtsc() - t0));
+	return ok;
+}
+
+static VOID CALLBACK a64_reuse_work(PTP_CALLBACK_INSTANCE inst, PVOID arg)
+{
+	struct uproc *u = arg;
+	CallbackMayRunLong(inst); /* 1 つの仕事で 2 回呼ぶと、Windows が例外にして ydkd-xnu ごと落ちる */
+	uint64_t t0 = __rdtsc();
+	static volatile LONG turn; /* 試験: YDK_A64_REUSE=N (2 以上) なら、N 回に 1 回は途中でやめる */
+	const char *e = getenv("YDK_A64_REUSE");
+	const int every = e ? atoi(e) : 0;
+	/* 子の片付けはゲストのメモリに触らないので、先でよい。終わると枠は US_FREE で、スレッドは host_wait で次を待つ */
+	int ok = !(every > 1 && InterlockedIncrement(&turn) % every == 0) && a64_child_clean(u) && uproc_reuse_exec(u, 0, REUSE_TO_A64);
+	InterlockedAdd64(&a64_reuse_tsc, (LONG64)(__rdtsc() - t0));
+	InterlockedDecrement(&a64_reuse_pending);
+	if (ok)
+		return;
+	InterlockedIncrement(&a64_reuse_ng);
+	u->destroy_td0 = __rdtsc();
+	InterlockedExchange(&u->destroying, 1);
+	InterlockedIncrement(&a64_reaping);
+	a64_reap(u);
+	if (a64_spare_wake && a64_spare_count + a64_reuse_pending < (a64_spare_target + 1) / 2)
+		SetEvent(a64_spare_wake); /* 戻るはずだった分 */
+}
+
+/* 1: 引き受けた (項目は片付くまで UP_BUSY) */
+static int a64_reuse_try(struct uproc *u)
+{
+	if (!a64_reuse_on() || a64_spare_target <= 0)
+		return 0;
+	struct ydk_uslot *s = &u->sh->slot[1];
+	if (!u->proc || !u->busy_ok || !u->busy_has_t1 || !u->th[1] || !u->ev[1] || u->slot_hi > 1 || u->dead_n || u->nsv || u->rzc || u->dbgs_n ||
+	    u->ndr || u->dbg_req || u->want_veh || u->use_debug || u->sh->mk_head != 0 || u->poisoned[1] || u->tsnap[1] || u->dsusp[1] ||
+	    !(u->idle[1] ? s->state == US_FREE : s->state == US_KERNEL) || WaitForSingleObject(u->proc, 0) != WAIT_TIMEOUT ||
+	    (!sv_uv2 && sv_init() < 0) || a64_spare_count + a64_reuse_pending >= a64_spare_target + A64_REUSE_OVER) {
+		InterlockedIncrement(&a64_reuse_no);
+		return 0;
+	}
+	InterlockedIncrement(&a64_reuse_pending);
+	if (TrySubmitThreadpoolCallback(a64_reuse_work, u, NULL))
+		return 1;
+	InterlockedDecrement(&a64_reuse_pending);
+	return 0;
 }
 
 /*
@@ -6657,6 +6867,14 @@ void uproc_perf_dump(void)
 		"呼んだ CPU のスレッドの上は %.0f\n",
 		(double)perf_destroy_term_tsc / tpm, (double)perf_destroy_dbg_tsc / tpm,
 		(double)(perf_destroy_tsc - perf_destroy_term_tsc - perf_destroy_dbg_tsc) / tpm, (double)perf_destroy_front_tsc / tpm);
+	if (a64_spare_hit + a64_spare_miss)
+		eprintf("ydkd-xnu: perf: arm64 の作り置き: 渡した %ld 回、無かった %ld 回、今 %ld 個\n", a64_spare_hit, a64_spare_miss, a64_spare_count);
+	if (a64_reuse_ok + a64_reuse_ng + a64_reuse_no) {
+		double n = a64_reuse_ok + a64_reuse_ng ? (double)(a64_reuse_ok + a64_reuse_ng) : 1, t = tsc_per_us() * 1000;
+		eprintf("ydkd-xnu: perf: arm64 の使い回し: 戻した %ld 回、途中でやめた %ld 回、条件に合わない %ld 回。平均 %.2f ms (うち ydkproc の中 %.2f ms)、"
+			"外したビュー %.0f 枚\n", a64_reuse_ok, a64_reuse_ng, a64_reuse_no, (double)a64_reuse_tsc / t / n, (double)a64_reuse_child_tsc / t / n,
+			(double)a64_reuse_views / n);
+	}
 	eprintf("ydkd-xnu: perf: 作り置きの ydkproc を渡した %lld 回 (YDK_SPARE=%d)、初めのスレッドを作っておいた %lld 個 "
 		"(YDK_SPARE_THREAD=1)\n", (long long)perf_spare_hit, spare_target, (long long)perf_spare_thr);
 	if (proc_reuse_on() || perf_reuse_ok)

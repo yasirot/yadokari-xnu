@@ -20,6 +20,14 @@
 #include <vm/vm_map_internal.h>
 #include <vm/vm_map_lock_internal.h>
 #include <vm/vm_object_internal.h>
+#include <vm/vm_fault.h>
+#include <kern/kalloc.h>
+#include <kern/clock.h>
+#include <kern/task.h>
+#include <i386/pmap.h>
+#include <i386/pmap_internal.h>
+#include <mach/shared_region.h>
+#include <pexpert/pexpert.h>
 
 #define A64_COMM_BASE 0x0000000FFFFFC000ull
 #define A64_COMM_RO   0x0000000FFFFF4000ull
@@ -111,5 +119,250 @@ ydk_a64_commpage_enter(vm_map_t map)
 	}
 	if (kr != KERN_SUCCESS) {
 		kprintf("ydk: arm64 の commpage を置けない (%d)\n", kr); /* プロセスは commpage を読んだ所で落ちる */
+	}
+}
+
+/*
+ * exec の後の、arm64 の共有キャッシュのフォルトの先回り (2026-12-17)。考え方は replay_ydk.c の共有領域と同じ: 同じ名前のプログラムが前に触った
+ * ページを、共有領域につないだ時にまとめて置く。x86_64 と違って影が無く、変換 (src/a64) が命令も読みで触るので、小さいプログラムでも 1,000 枚近い
+ * (1 回 約 7 µs で、exec の 1/3 の時間だった)。表は x86_64 のものと分け、arm64 のプロセスが来るまでは何も取らない。
+ * - 覚えるのは、つないでから 2 秒の間に触った共有領域のページ (番地 | 書きの印)。プロセスが消えるか、次につなぐものが来た時に、名前の表に足す
+ * - AR_PROBE 回に 1 回は先に置かず、触ったものだけで表を入れ替える (使わなくなったページを落とす)
+ * - 起動の引数 ydk_a64_replay=0 で使わない
+ */
+#define AR_CAP 3072
+#define AR_SLOTS 64
+#define AR_NAMES 128
+#define AR_PROBE 32
+#define AR_W 1ull
+
+struct ar_slot {
+	pmap_t pmap; /* NULL は空き */
+	char name[17];
+	uint64_t t0;
+	uint64_t *va;
+	volatile uint32_t n, closed;
+	uint32_t merge;
+};
+struct ar_name {
+	char name[17];
+	uint32_t n, runs;
+	uint64_t used;
+	uint64_t *va; /* 番地の順 */
+};
+static struct ar_slot ar_slots[AR_SLOTS];
+static struct ar_name ar_names[AR_NAMES];
+static volatile int ar_open;  /* 記録しているスロットの数 (0 なら ydk_a64_replay_note はすぐ戻る) */
+static int ar_on = -1;
+static uint64_t ar_clock, ar_rec, ar_hits, ar_pages, ar_attach;
+static LCK_MTX_DECLARE(ar_mtx, &a64_comm_grp);
+
+extern void proc_selfname(char *buf, int size);
+extern int ydk_replay_sync_begin(pmap_t pmap);
+extern void ydk_replay_sync_flush_ex(int slot, pmap_t pmap, uint64_t *vas, uint32_t n, int prefetch);
+
+static void
+ar_sort(uint64_t *a, uint32_t n)
+{
+	for (uint32_t start = n / 2, end = n; end > 1;) {
+		uint64_t v;
+		if (start > 0) {
+			v = a[--start];
+		} else {
+			v = a[--end];
+			a[end] = a[0];
+		}
+		uint32_t r = start, c;
+		while ((c = 2 * r + 1) < end) {
+			if (c + 1 < end && a[c + 1] > a[c]) {
+				c++;
+			}
+			if (a[c] <= v) {
+				break;
+			}
+			a[r] = a[c];
+			r = c;
+		}
+		a[r] = v;
+	}
+}
+
+/* 錠の中で: 記録を名前の表に入れ、スロットを空ける */
+static void
+ar_commit(struct ar_slot *s)
+{
+	__atomic_store_n(&s->closed, 1, __ATOMIC_SEQ_CST);
+	uint32_t n = __atomic_load_n(&s->n, __ATOMIC_SEQ_CST);
+	n = n > AR_CAP ? AR_CAP : n;
+	struct ar_name *e = NULL, *old = &ar_names[0];
+	for (int i = 0; i < AR_NAMES && e == NULL; i++) {
+		if (ar_names[i].name[0] && strncmp(ar_names[i].name, s->name, sizeof(s->name)) == 0) {
+			e = &ar_names[i];
+		} else if (ar_names[i].used < old->used) {
+			old = &ar_names[i];
+		}
+	}
+	uint64_t *m = n > 0 || !s->merge ? kalloc_data(AR_CAP * sizeof(uint64_t), Z_WAITOK) : NULL;
+	if (m != NULL) {
+		if (e == NULL) {
+			e = old;
+			strlcpy(e->name, s->name, sizeof(e->name));
+			e->n = 0;
+			e->runs = 1;
+		}
+		ar_sort(s->va, n);
+		uint32_t i = 0, j = 0, k = 0, en = s->merge ? e->n : 0;
+		while ((i < n || j < en) && k < AR_CAP) {
+			uint64_t v = j >= en || (i < n && s->va[i] < e->va[j]) ? s->va[i++] : e->va[j++];
+			if (v == 0) {
+				continue; /* 番号を取って、まだ書いていなかった欄 */
+			}
+			if (k > 0 && (m[k - 1] & ~(uint64_t)PAGE_MASK) == (v & ~(uint64_t)PAGE_MASK)) {
+				m[k - 1] |= v & PAGE_MASK;
+			} else {
+				m[k++] = v;
+			}
+		}
+		if (e->va != NULL) {
+			kfree_data(e->va, AR_CAP * sizeof(uint64_t));
+		}
+		e->va = m;
+		e->n = k;
+		e->used = ++ar_clock;
+	}
+	__atomic_store_n(&s->pmap, NULL, __ATOMIC_RELEASE);
+	__atomic_fetch_sub(&ar_open, 1, __ATOMIC_RELAXED);
+}
+
+/* shadow_ydk.c の ydk_shared_region_attached から */
+void ydk_a64_replay_attach(task_t task);
+void
+ydk_a64_replay_attach(task_t task)
+{
+	if (ar_on < 0) {
+		int v = 1;
+		(void)PE_parse_boot_argn("ydk_a64_replay", &v, sizeof(v));
+		nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &ar_rec);
+		ar_on = v > 0;
+	}
+	char name[17] = "";
+	if (!ar_on || task == TASK_NULL || task != current_task() || task->map == VM_MAP_NULL) {
+		return;
+	}
+	proc_selfname(name, sizeof(name));
+	uint64_t *va = kalloc_data(AR_CAP * sizeof(uint64_t), Z_WAITOK);
+	if (name[0] == 0 || va == NULL) {
+		kfree_data(va, AR_CAP * sizeof(uint64_t));
+		return;
+	}
+	vm_map_t map = task->map;
+	pmap_t pmap = vm_map_pmap(map);
+	uint32_t n = 0, merge = 0;
+	uint64_t now = mach_absolute_time();
+	struct ar_slot *s = NULL;
+	lck_mtx_lock(&ar_mtx);
+	ar_attach++;
+	for (int i = 0; i < AR_SLOTS; i++) {
+		if (ar_slots[i].pmap != NULL && (ar_slots[i].pmap == pmap || now - ar_slots[i].t0 > ar_rec)) {
+			ar_commit(&ar_slots[i]);
+		}
+		if (ar_slots[i].pmap == NULL && s == NULL) {
+			s = &ar_slots[i];
+		}
+	}
+	for (int i = 0; i < AR_NAMES; i++) {
+		if (ar_names[i].name[0] && strncmp(ar_names[i].name, name, sizeof(name)) == 0) {
+			ar_names[i].used = ++ar_clock;
+			if (++ar_names[i].runs % AR_PROBE != 0) {
+				n = ar_names[i].n;
+				memcpy(va, ar_names[i].va, n * sizeof(uint64_t));
+				merge = 1;
+			}
+			break;
+		}
+	}
+	if (s != NULL && (s->va != NULL || (s->va = kalloc_data(AR_CAP * sizeof(uint64_t), Z_WAITOK)) != NULL)) {
+		strlcpy(s->name, name, sizeof(s->name));
+		bzero(s->va, AR_CAP * sizeof(uint64_t));
+		s->t0 = now;
+		s->n = 0;
+		s->merge = merge;
+		s->closed = 0;
+		__atomic_store_n(&s->pmap, pmap, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&ar_open, 1, __ATOMIC_RELAXED);
+	}
+	lck_mtx_unlock(&ar_mtx);
+	if (n > 0) {
+		__atomic_fetch_add(&ar_hits, 1, __ATOMIC_RELAXED);
+	}
+	uint64_t done[256];
+	for (uint32_t i = 0; i < n;) {
+		uint32_t k = 0;
+		int slot = ydk_replay_sync_begin(pmap);
+		for (; i < n && k < 256; i++) {
+			uint64_t a = va[i] & ~(uint64_t)PAGE_MASK;
+			pt_entry_t *pte = pmap_pte(pmap, a);
+			if (pte != NULL && (*pte & INTEL_PTE_VALID) && (!(va[i] & AR_W) || (*pte & INTEL_PTE_WRITE))) {
+				continue;
+			}
+			if (vm_fault(map, a, VM_PROT_READ | ((va[i] & AR_W) ? VM_PROT_WRITE : 0), FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
+				done[k++] = a;
+			}
+		}
+		ydk_replay_sync_flush_ex(slot, pmap, done, k, 1);
+		__atomic_fetch_add(&ar_pages, k, __ATOMIC_RELAXED);
+	}
+	kfree_data(va, AR_CAP * sizeof(uint64_t));
+}
+
+/* user_ydk.c のフォルトの道から。1: 記録した (ほかの記録に入れない) */
+int ydk_a64_replay_note(pmap_t pmap, uint64_t va, uint64_t err);
+int
+ydk_a64_replay_note(pmap_t pmap, uint64_t va, uint64_t err)
+{
+	if (__atomic_load_n(&ar_open, __ATOMIC_RELAXED) == 0 || va - SHARED_REGION_BASE_ARM64 >= SHARED_REGION_SIZE_ARM64) {
+		return 0;
+	}
+	for (int i = 0; i < AR_SLOTS; i++) {
+		struct ar_slot *s = &ar_slots[i];
+		if (__atomic_load_n(&s->pmap, __ATOMIC_ACQUIRE) == pmap) {
+			if (!__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE) && mach_absolute_time() - s->t0 <= ar_rec && s->n < AR_CAP) {
+				uint32_t k = __atomic_fetch_add(&s->n, 1, __ATOMIC_ACQ_REL);
+				if (k < AR_CAP) {
+					s->va[k] = (va & ~(uint64_t)PAGE_MASK) | ((err & 2) ? AR_W : 0);
+				}
+			}
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* プロセスの地図が消える時 (replay_ydk.c の ydk_replay_pmap_gone から) */
+void ydk_a64_replay_gone(pmap_t pmap);
+void
+ydk_a64_replay_gone(pmap_t pmap)
+{
+	if (__atomic_load_n(&ar_open, __ATOMIC_RELAXED) == 0) {
+		return;
+	}
+	for (int i = 0; i < AR_SLOTS; i++) {
+		if (__atomic_load_n(&ar_slots[i].pmap, __ATOMIC_ACQUIRE) == pmap) {
+			lck_mtx_lock(&ar_mtx);
+			if (ar_slots[i].pmap == pmap) {
+				ar_commit(&ar_slots[i]);
+			}
+			lck_mtx_unlock(&ar_mtx);
+			return;
+		}
+	}
+}
+
+void ydk_a64_replay_dump(void);
+void
+ydk_a64_replay_dump(void)
+{
+	if (ar_attach > 0) {
+		kprintf("ydk_a64_replay: つないだ %llu、記録が当たった %llu、先に置いた %llu 枚\n", ar_attach, ar_hits, ar_pages);
 	}
 }

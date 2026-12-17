@@ -49,16 +49,39 @@ uint64_t a64_jit_base(void);
 /* 全部捨てる (試験用。ほかのスレッドが走っていないこと) */
 void a64_jit_reset(void);
 
+/*
+ * 使い回し: 今あるもの (前もって入れた変換だけのはず) を、戻る所として覚える
+ */
+void a64_jit_mark(void);
+/*
+ * 戻る所より後に足したものを全部消す (ほかのスレッドが走っていないこと)。スレッドの一覧も空にする。keep が 0 か、戻る所より前のものが変わって
+ * いたら、変換を 1 つも残さない。1: 前のものを残した、0: 全部捨てた、-1: 消せない
+ */
+int a64_jit_rewind(int keep);
+
 /* --- AOT (aot.c) --- */
 /* 置き場のファイルを開く (無ければ作る)。ページの中身が同じなら、どのプロセスの、どの番地でも使い回す。1: 使える */
 int a64_aot_open(const char *path, uint64_t limit);
-/* 新しく変換したものを書き足す。書いたページの数 */
-int a64_aot_save(void);
+/* 新しく変換したものを、max バイトほどまで書き足す (ほかが書いていれば何もしない)。書いたページの数 */
+int a64_aot_save(uint64_t max);
+/*
+ * よく使う共有キャッシュのページの変換を、ゲストのスレッドが来る前に入れておく (作り置きの ydkproc で)。どのページがよく使われるかは、終わるプロセスが
+ * 同じファイルに数えておく (a64_aot_count)。入れたページの数
+ */
+int a64_aot_preload(void);
+void a64_aot_warm(void); /* 新しく作った ydkproc で: 先に入れるか、数える係にする */
+/*
+ * 次のゲストのプロセスに渡せる形に戻す: 前のプロセスの変換を全部消し、一覧に増えたページを足し、戻る所を覚え直す。0: 渡せない (捨てる)
+ */
+int a64_aot_recycle(void);
+/* このプロセスの共有キャッシュの場所 (dyld の聞いた番地)。数えるのに使う */
+void a64_aot_region(uint64_t va);
+void a64_aot_count(void);
 
 /* 数えたもの。wall は rdtsc の数 */
 struct a64_jstat {
 	uint64_t blocks, insns, code, trans_tsc, resolves, links, steps, invals, full, tbi;
-	uint64_t aot_pages, aot_blocks, aot_miss, aot_saved, aot_tsc;
+	uint64_t aot_pages, aot_blocks, aot_miss, aot_saved, aot_tsc, hot_pages;
 };
 extern struct a64_jstat a64_jstat;
 /* 1 なら、インタプリタに渡した命令を種類ごとに数える (a64_jit_print で出す) */

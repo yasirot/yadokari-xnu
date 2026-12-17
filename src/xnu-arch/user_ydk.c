@@ -6245,7 +6245,10 @@ took:
 			tl_note('f', ev->addr, (uint64_t)fcls); /* 0 PTE なし、1 PTE があり権限も足りる、2 権限が足りない */
 			struct ydk_uthread *fu = ut_get(current_thread(), FALSE);
 			fs_enter(fu, current_thread());
-			ydk_replay_note(vm_map_pmap(current_thread()->map), ev->addr, ev->err);
+			extern int ydk_a64_replay_note(pmap_t pmap, uint64_t va, uint64_t err);
+			if (!ydk_a64_replay_note(vm_map_pmap(current_thread()->map), ev->addr, ev->err)) {
+				ydk_replay_note(vm_map_pmap(current_thread()->map), ev->addr, ev->err);
+			}
 			forkcow_note(fu, ev->addr, ev->err);
 			ap_note(fu, vm_map_pmap(current_thread()->map), ev->addr, fcls);
 			if (fu != NULL) {

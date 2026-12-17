@@ -52,6 +52,7 @@
 #include "ushared.h"
 #include "../xnu-arch/include/ydk_xnu/host.h"
 #include "../xnu-arch/include/ydk_xnu/window.h"
+#include "../a64/aottidy.h"
 #include "elog.h"
 #include "defaults.h"
 
@@ -2809,6 +2810,16 @@ int main(int argc, char **argv)
 		else if (!strncmp(argv[i], "--a64=", 6)) {
 			/* --a64=フォルダ: arm64e の共有キャッシュなど (internal/design/arm64.md)。/Volumes/.ydk-arm64 に、読むだけで見せる */
 			a64_dir = argv[i] + 6;
+			/* 変換したもの (src/a64/aot.c) の置き場: この exe の横。YDK_A64_AOT=0 で使わない */
+			if (!getenv("YDK_A64_AOT")) {
+				char aot[MAX_PATH + 32] = "YDK_A64_AOT=";
+				DWORD n = GetModuleFileNameA(NULL, aot + 12, MAX_PATH);
+				char *s = n && n < MAX_PATH ? strrchr(aot, '\\') : NULL;
+				if (s) {
+					strcpy(s + 1, "a64.aot");
+					_putenv(aot);
+				}
+			}
 		}
 		else if (!strncmp(argv[i], "--share-name=", 13)) {
 			share_nm = argv[i] + 13;
@@ -2915,6 +2926,7 @@ int main(int argc, char **argv)
 		log_line("%s", err);
 		return 2;
 	}
+	a64_aot_tidy_start(); /* 変換したもののファイルの詰め直し (arm64 を使う時だけ。YDK_A64_AOT) */
 	/* GPU (--gpu): region と BAR 0 を RAM の後ろの物理番地に置き、ライブラリで装置を作る */
 	hostshare_set_local(share_local);
 	if ((a64_dir && hostshare_add_a64(a64_dir, err, sizeof err) < 0) ||

@@ -34,9 +34,9 @@ build/kprobe.exe: src/ydkd-xnu/kprobe.c src/ydkd-xnu/kload.c src/ydkd-xnu/kload.
 
 YDKD_XNU_SRC := src/ydkd-xnu/main.c src/ydkd-xnu/kload.c src/ydkd-xnu/physmem.c src/ydkd-xnu/uproc.c src/ydkd-xnu/hostfs.c src/ydkd-xnu/bootkext.c src/ydkd-xnu/hostdisk.c src/ydkd-xnu/hostfb.c src/ydkd-xnu/hostinput.c src/ydkd-xnu/gstramp.c \
 	src/ydkd-xnu/rdrewrite.c src/core/rewrite.c src/core/x86dec.c src/core/log.c src/ydkd-xnu/hostnet.c src/ydkd-xnu/hostsmc.c src/ydkd-xnu/hostshare.c src/ydkd-xnu/hostclip.c src/ydkd-xnu/hostgpu.c src/ydkd-xnu/shadow.c src/ydkd-xnu/dscfill.c \
-	src/ydkd-xnu/elog.c src/ydkd-xnu/defaults.c src/launcher/apfs.c
+	src/ydkd-xnu/elog.c src/ydkd-xnu/defaults.c src/launcher/apfs.c src/a64/aottidy.c
 YDKD_XNU_HDR := src/launcher/apfs.h src/ydkd-xnu/hostfs.h src/ydkd-xnu/bootkext.h src/ydkd-xnu/hostdisk.h src/ydkd-xnu/hostfb.h src/ydkd-xnu/hostinput.h src/ydkd-xnu/gstramp.h src/ydkd-xnu/kload.h src/ydkd-xnu/physmem.h src/ydkd-xnu/uproc.h src/ydkd-xnu/perf.h src/ydkd-xnu/ushared.h 	src/xnu-arch/include/ydk_xnu/host.h src/xnu-arch/include/ydk_xnu/window.h \
-	src/ydkd-xnu/hostnet.h src/ydkd-xnu/hostsmc.h src/ydkd-xnu/hostshare.h src/ydkd-xnu/hostgpu.h src/ydkd-xnu/shadow.h src/ydkd-xnu/rzcount.h src/ydkd-xnu/elog.h src/ydkd-xnu/defaults.h
+	src/ydkd-xnu/hostnet.h src/ydkd-xnu/hostsmc.h src/ydkd-xnu/hostshare.h src/ydkd-xnu/hostgpu.h src/ydkd-xnu/shadow.h src/ydkd-xnu/rzcount.h src/ydkd-xnu/elog.h src/ydkd-xnu/defaults.h src/a64/aottidy.h src/a64/aot_file.h
 
 # ネットワーク (--net、src/ydkd-xnu/hostnet.c): libslirp は MSYS2 の mingw-w64-ucrt-x86_64-libslirp (BSD-3-Clause。
 # glib などの LGPL に依存)。取り込まず実行時に DLL を読むので、見出し (slirp/ だけ) を読み、DLL を build/ に写す。
@@ -58,7 +58,7 @@ $(NET_DLLS): build/%: $(SLIRP_PREFIX)/bin/%
 
 # ユーザーのプロセス (ydkd-xnu が起動する)。Windows のヒープとスタックを 4GB より下 (Mach-O の __PAGEZERO の中) に
 # 置かせるため high-entropy-va を外し、image も高い所に固定する
-build/ydkproc.exe: src/ydkproc/main.c src/ydkproc/a64run.c src/ydkproc/a64run.h src/a64/a64.h src/a64/fp.h src/a64/interp.c src/a64/simd.c src/a64/jit.c src/a64/jit.h src/a64/jit_int.h src/a64/jit_asm.h src/a64/jit_simd.h src/a64/aot.c src/ydkd-xnu/ushared.h src/ydkd-xnu/rzcount.h src/xnu-arch/include/ydk_xnu/host.h \
+build/ydkproc.exe: src/ydkproc/main.c src/ydkproc/a64run.c src/ydkproc/a64run.h src/a64/a64.h src/a64/fp.h src/a64/interp.c src/a64/simd.c src/a64/jit.c src/a64/jit.h src/a64/jit_int.h src/a64/jit_asm.h src/a64/jit_simd.h src/a64/aot.c src/a64/aot_file.h src/ydkd-xnu/ushared.h src/ydkd-xnu/rzcount.h src/xnu-arch/include/ydk_xnu/host.h \
 		src/ydkd-xnu/gstramp.c src/ydkd-xnu/gstramp.h src/core/x86dec.c src/core/x86dec.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -mcx16 -c src/a64/interp.c -o build/a64-interp.o
