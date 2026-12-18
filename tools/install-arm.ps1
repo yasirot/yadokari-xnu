@@ -3,6 +3,7 @@
 #   build\ub-dev (-From): xnu.dylib、ydkd-xnu.exe、ydkproc.exe、xnu-kexts (tools/wsl.ps1 xnu-arch-build.sh と tools/build.ps1 が作る)
 #   download\arm64\dyld-<ビルド番号> (-Cache。無ければいちばん新しいもの): arm64e の共有キャッシュ。入れた macOS と同じ版が良い (tools/aea/iaget.py と ridiff_dsc.py で取る)。同じディスクなら固いリンクで置く (場所は増えない)。違うディスクなら写さずに止まる
 #   download\arm64\reims-graphics.bundle: Metal の ARM 版 (無くてもよい。GPU を使うアプリの絵が出ない。tests/a64/gpu-build.sh)
+#   download\arm64\reims_vgpu_c.dll: Shared pool を出せる reims のホストの DLL (patches/reims-vgpu の 0001 と 0002。tools/reims/build-host-dll.sh)。無ければプール無しで、WebGL2 のページで GPU が落ちる
 #   pwsh -File tools\install-arm.ps1 [-From build\ub-dev]
 param([string]$From = 'build\ub-dev', [string]$Cache = '')
 $ErrorActionPreference = 'Stop'
@@ -19,6 +20,7 @@ foreach ($d in 'gfx-kexts', 'hid-kexts', 'net-kexts', 'smc-kexts', 'aks-kexts') 
 	if (Test-Path "build\play-s3\$d") { Copy-Item "build\play-s3\$d" "$dst\$d" -Recurse }
 }
 Copy-Item build\play-s3\*.dll $dst -Force
+if (Test-Path 'download\arm64\reims_vgpu_c.dll') { Copy-Item 'download\arm64\reims_vgpu_c.dll' $dst -Force } else { Write-Warning 'download\arm64\reims_vgpu_c.dll が無い (Shared pool 無し)' }
 if (Test-Path "$dst\xnu-kexts") { Remove-Item "$dst\xnu-kexts" -Recurse -Force }
 Copy-Item "$From\xnu-kexts" $dst -Recurse
 foreach ($f in 'xnu.dylib', 'xnu.dylib.poison', 'ydkd-xnu.exe', 'ydkproc.exe') { Copy-Item "$From\$f" $dst -Force }

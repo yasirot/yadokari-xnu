@@ -138,6 +138,8 @@ function run(a) {
 	while (-not $p.HasExited -and -not (Test-Path "$share\done.txt") -and ((Get-Date) - $s0).TotalSeconds -lt $Stay + $Limit) {
 		Start-Sleep -Milliseconds 500
 		if (Test-Path "$share\shot-req") { $n = "$(Get-Content "$share\shot-req" -TotalCount 1)".Trim(); if ($n) { Save-Shot "app-$n"; Remove-Item "$share\shot-req" -Force } }
+		# ゲストが key-req に入力の行 (YDK_INPUT_FILE の書き方。例 de05b;d33;u33;ue05b で ⌘,) を書けば、送って消す
+		if (Test-Path "$share\key-req") { $k = "$(Get-Content "$share\key-req" -TotalCount 1)".Trim(); if ($k) { Send-In $k 1; Remove-Item "$share\key-req" -Force } }
 	}
 	if (-not $p.HasExited) { Save-Shot 'end'; Stop-Guest }
 } else { Write-Host 'デスクトップに来ない'; if (-not $p.HasExited) { Save-Shot 'nodesk'; Send-In 'S' 1 } }

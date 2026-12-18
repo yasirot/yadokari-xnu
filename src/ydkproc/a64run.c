@@ -460,6 +460,156 @@ static void remapped(int64_t n, const uint64_t *x, const struct a64_cpu *c)
 		a64_jit_inval(va, len);
 }
 
+/*
+ * ydkproc 自身が頼む Mach のトラップ (ゲストの svc の答えを c に入れた後、同じスレッドで)。ふつうに戻れば 1 で、*ret は rax。
+ * シグナルなどで別の所から始める時は、ゲストの svc と同じに扱って 0 (c はゲストの svc の答えのままなので、そこへ戻る)
+ */
+static int own_trap(int idx, struct a64_cpu *c, uint32_t trapno, const uint64_t a[5], uint64_t *ret)
+{
+	uint64_t next = c->pc, sp = (c->sp - 128 - 32) & ~15ull;
+	struct ydk_uregs q = {.gpr = {[RAX] = 0x1000000u | trapno, [RDI] = a[0], [RSI] = a[1], [RDX] = a[2], [R10] = a[3], [R8] = a[4], [RSP] = sp, [RCX] = next, [R11] = 0x202}, .rip = next};
+	struct ydk_uregs r = trip(idx, &q, YDK_UEV_SYSCALL, 0);
+	if (r.gpr[RSP] == sp && r.rip == next) {
+		*ret = r.gpr[RAX];
+		return 1;
+	}
+	if (r.gpr[RSP] == sp && r.rip == next - 2)
+		return 0; /* やり直しの印: 頼まずにやめる */
+	if (!is_signal(&r))
+		start_state(c, &r);
+	else
+		signal_frame(idx, &r);
+	return 0;
+}
+
+/*
+ * arm64 の共有キャッシュの中で、mach の時刻の単位を Apple Silicon の 24 MHz (timebase 125/3) と決めて書いてある所を、このプロセスの
+ * 写しの上で直す。この移植の arm64 のプロセスは timebase 1/1 (mach_absolute_time はナノ秒で、x86_64 のデーモンと同じ値。abs_time) なので、
+ * timebase を読まずに決め打ちした所だけが 41.7 分の 1 にずれる。
+ * - libswift_Concurrency の swift_dispatchEnqueueWithDeadline: 期限のナノ秒を ×3÷125 して dispatch_after / dispatch_source に渡す。
+ *   期限がいつも過ぎた時刻になり、Task.sleep もタイムアウトの競争もすぐ戻る (Raycast 2.0 のアプリ探しが「120 秒の期限が 1 ms で切れた」と
+ *   空回りして、アプリの一覧が来ず、CPU を食っていた)。大きい値の道の頭 (mov x9, #0x5555…; cmp x8, x9) を「x21 = x8 のまま、続きへ飛ぶ」に替える。
+ *   小さい値の道 (×3 してから ÷125) はその後ろの b.lo の先なので、ここで飛べば通らない
+ * - オーディオの一式 (CoreAudio、AudioToolbox、AudioToolboxCore、caulk、AVFAudio、CoreHaptics、GameController、PHASE、AudioDSPGraph、VoiceProcessor、
+ *   SampleAnalysis): ホストの時刻と秒を、__TEXT,__const の double の 24e6 と 1/24e6 で換える (AVAudioTime の hostTime と秒、AudioQueue、MIDI のクロック、
+ *   eventlink の期限など。読む所は image ごとに数十)。読む命令ではなく定数そのものを 1e9 と 1e-9 に替える
+ * - CoreAudio の AudioConvertHostTimeToNanos (×125÷3) と AudioConvertNanosToHostTime (×3÷125): 頭を ret にして素通し (x0 のまま返す)。
+ *   AudioGetHostClockFrequency は上の 24e6 を読むだけなので、定数を替えれば 1e9 を返す
+ * - AudioToolbox の AQMEDevice::IO_DefaultDeviceChanged と AudioToolboxCore の CAShouldEmitRateLimitedRTErrorLog: 今 + 24,000,000 (1 秒のつもり) を 1e9 に
+ * - CoreMIDI の SysexSender::RunTask: 送る間隔のナノ秒を ×3÷125 して今に足す所を、そのまま足して後ろへ飛ぶ
+ * - 調べ方と、直していない候補 (サーバー側の CoreAudio など) は internal/todo/decisions-2026-12-17.md の 10 章。道具は tools/dsc/tbscan.py、tbscan2.py、dscxref.py
+ * 番地は 25G342 の arm64e のキャッシュの中のもの (slide を足す)。元の中身が old と合う時だけ書く (別の版のキャッシュでは何もしない)。
+ * 写しは mach_vm_protect の VM_PROT_COPY で、ページごとに 1 回作り、書いた後は読みだけにする (変換するので実行の権限は要らない。書きと実行を
+ * 同時に求めないので、署名の厳しいプロセスでも断られない)。fork の子は写しを受け継ぐ。環境変数 YDK_A64_TBFIX=0 で切る
+ */
+struct tb_fix {
+	uint64_t va;     /* old[0] の番地 (slide の前) */
+	uint32_t n;      /* 語の数 (4 バイト) */
+	uint32_t old[4]; /* va からの元の中身 */
+	uint32_t put[4]; /* va から書く中身 (変えない語は old と同じ) */
+	const char *what;
+};
+#define TB_24E6 {0x00000000, 0x4176e360}  /* double 24e6 → 1e9 */
+#define TB_1E9 {0x00000000, 0x41cdcd65}
+#define TB_R24E6 {0x80f29212, 0x3e665e9f} /* double 1/24e6 → 1e-9 */
+#define TB_R1E9 {0xe826d695, 0x3e112e0b}
+#define TB_RET {0xd503237f, 0xa9bf7bfd}   /* pacibsp; stp x29, x30, [sp, #-16]! → ret */
+static const struct tb_fix tb_fixes[] = { /* 番地の順 (同じページのものを続けて書く) */
+	{0x1831b9c58ull, 2, {0x5286c00a, 0x72a02dca}, {0x5299400a, 0x72a7734a}, "CAShouldEmitRateLimitedRTErrorLog"}, /* mov w10, #1e9 */
+	{0x183394c60ull, 2, TB_24E6, TB_1E9, "AudioToolboxCore 24e6"},
+	{0x1833950f0ull, 2, TB_R24E6, TB_R1E9, "AudioToolboxCore 1/24e6"},
+	{0x183a09f28ull, 2, TB_RET, {0xd65f03c0, 0xa9bf7bfd}, "AudioConvertHostTimeToNanos"},
+	{0x183a09f58ull, 2, TB_RET, {0xd65f03c0, 0xa9bf7bfd}, "AudioConvertNanosToHostTime"},
+	{0x183c7e200ull, 2, TB_24E6, TB_1E9, "CoreAudio 24e6"},
+	{0x183c7e240ull, 2, TB_R24E6, TB_R1E9, "CoreAudio 1/24e6"},
+	{0x18ce80670ull, 2, TB_24E6, TB_1E9, "caulk 24e6"},
+	{0x194458904ull, 2, {0x5286c008, 0x72a02dc8}, {0x52994008, 0x72a77348}, "AQMEDevice::IO_DefaultDeviceChanged"}, /* mov w8, #1e9 */
+	{0x194497b38ull, 2, TB_24E6, TB_1E9, "AudioToolbox 24e6"},
+	{0x194497bb0ull, 2, TB_R24E6, TB_R1E9, "AudioToolbox 1/24e6"},
+	{0x19ae85e20ull, 2, TB_R24E6, TB_R1E9, "CoreHaptics 1/24e6"},
+	{0x19d1b4828ull, 2, TB_R24E6, TB_R1E9, "GameController 1/24e6"},
+	/* add x8, x8, x8, lsl #1; mov x9, #0xbe77 → add x1, x0, x8; b 0x19fc2d5d8 (add x1, x0, x8, lsr #6 の次) */
+	{0x19fc2d5b4ull, 2, {0x8b080508, 0xd297cee9}, {0x8b080001, 0x14000008}, "SysexSender::RunTask"},
+	{0x1c24230f0ull, 2, TB_24E6, TB_1E9, "SampleAnalysis 24e6"},
+	{0x2268d47f8ull, 2, TB_R24E6, TB_R1E9, "AVFAudio 1/24e6"},
+	{0x2268d4800ull, 2, TB_24E6, TB_1E9, "AVFAudio 24e6"},
+	{0x22c275528ull, 2, TB_R24E6, TB_R1E9, "PHASE 1/24e6"},
+	{0x22c2755a0ull, 2, TB_24E6, TB_1E9, "PHASE 24e6"},
+	{0x235dc5de8ull, 2, TB_24E6, TB_1E9, "AudioDSPGraph 24e6"},
+	{0x27b882d30ull, 2, TB_R24E6, TB_R1E9, "VoiceProcessor 1/24e6"},
+	{0x27b882ed0ull, 2, TB_24E6, TB_1E9, "VoiceProcessor 24e6"},
+	/* 0x2859709a0: b.hi; mov x9, #0x5555555555555555; cmp x8, x9; b.lo → b.hi; mov x21, x8; b 0x2859708b0 (cmp w5, #3。÷125 の後の合流) */
+	{0x2859709a0ull, 4, {0x54fff928, 0xb200f3e9, 0xeb09011f, 0x540006a3}, {0x54fff928, 0xaa0803f5, 0x17ffffc2, 0x540006a3}, "swift_dispatchEnqueueWithDeadline"},
+	{0x289245d98ull, 2, TB_R24E6, TB_R1E9, "GameController 1/24e6 (2)"},
+};
+static uint64_t dsc_base; /* shared_region_check_np の答え (このプロセスの共有キャッシュの頭) */
+static int tb_on = -1;
+
+static void tb_fix(int idx, struct a64_cpu *c)
+{
+	if (tb_on < 0) {
+		const char *e = getenv("YDK_A64_TBFIX");
+		tb_on = !(e && e[0] == '0');
+	}
+	if (!tb_on || !dsc_base)
+		return;
+	const uint8_t *h = (const uint8_t *)(uintptr_t)dsc_base; /* ゲストのメモリ (フォルトすれば XNU が置く) */
+	uint8_t head[0x20];
+	memcpy(head, h, sizeof head);
+	if (memcmp(head, "dyld_v1  arm64e", 16))
+		return;
+	uint32_t moff;
+	uint64_t unslid;
+	memcpy(&moff, head + 0x10, 4);
+	memcpy(&unslid, h + moff, 8); /* 1 つ目の mapping の番地 */
+	uint64_t slide = dsc_base - unslid, task = 0, kr = 0;
+	LARGE_INTEGER q0, q1, qf;
+	QueryPerformanceCounter(&q0);
+	const size_t nf = sizeof tb_fixes / sizeof *tb_fixes;
+	int pages = 0, done = 0;
+	for (size_t i = 0; i < nf;) {
+		/* 同じページの項目を [i, j) にまとめ、元の中身と合うものだけ書く (別の版か、もう直した fork の子は合わない) */
+		uint64_t pg = (tb_fixes[i].va + slide) & ~0xfffull;
+		size_t j = i;
+		uint32_t hit = 0; /* 合った項目の印 (ページに 32 個まで) */
+		for (; j < nf && ((tb_fixes[j].va + slide) & ~0xfffull) == pg; j++) {
+			const struct tb_fix *f = &tb_fixes[j];
+			if (j - i < 32 && !memcmp((const void *)(uintptr_t)(f->va + slide), f->old, f->n * 4)) /* ゲストのメモリ */
+				hit |= 1u << (j - i);
+		}
+		size_t k0 = i;
+		i = j;
+		if (!hit)
+			continue;
+		if (!task && !own_trap(idx, c, 28, (const uint64_t[5]){0}, &task)) /* task_self_trap */
+			return;
+		if (!own_trap(idx, c, 14, (const uint64_t[5]){task, pg, 4096, 0, 0x10 | 2 | 1}, &kr)) /* mach_vm_protect: COPY | WRITE | READ */
+			return;
+		if (kr) {
+			fprintf(stderr, "ydkproc: arm64: %s の timebase を直せない (mach_vm_protect %#llx)\n", tb_fixes[k0].what, (unsigned long long)kr);
+			continue;
+		}
+		for (size_t k = k0; k < j; k++) {
+			if (!(hit >> (k - k0) & 1))
+				continue;
+			volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)(tb_fixes[k].va + slide);
+			for (uint32_t m = 0; m < tb_fixes[k].n; m++)
+				if (tb_fixes[k].put[m] != tb_fixes[k].old[m])
+					w[m] = tb_fixes[k].put[m];
+			done++;
+		}
+		if (!own_trap(idx, c, 14, (const uint64_t[5]){task, pg, 4096, 0, 1}, &kr)) /* 読みだけに戻す */
+			return;
+		a64_jit_inval(pg, 4096);
+		pages++;
+	}
+	if (stat_on && pages) {
+		QueryPerformanceCounter(&q1);
+		QueryPerformanceFrequency(&qf);
+		fprintf(stderr, "a64tbfix: %d か所 (%d ページ) を直した、%.0f µs\n", done, pages, (double)(q1.QuadPart - q0.QuadPart) * 1e6 / (double)qf.QuadPart);
+	}
+}
+
 static void svc(int idx, struct a64_cpu *c)
 {
 	uint64_t next = c->pc; /* もう svc の次 */
@@ -520,8 +670,13 @@ static void svc(int idx, struct a64_cpu *c)
 		if (jit_on)
 			remapped(n, x, c);
 		/* shared_region_check_np: 共有キャッシュの頭の番地が返る (dyld は、ページインの時のつなぎ込みを終える合図に -1 も渡す) */
-		if (n == 294 && !(c->nzcv & A64_C) && x[0] && !(x[0] & 7) && x[0] < (1ull << 47))
-			a64_aot_region(*(const uint64_t *)(uintptr_t)x[0]);
+		if (n == 294 && !(c->nzcv & A64_C) && x[0] && !(x[0] & 7) && x[0] < (1ull << 47)) {
+			dsc_base = *(const uint64_t *)(uintptr_t)x[0];
+			a64_aot_region(dsc_base);
+		}
+		/* bsdthread_register (libpthread の初め。dyld の後で、共有キャッシュのコードはまだほとんど走っていない): timebase の決め打ちを直す */
+		if (n == 366 && !(c->nzcv & A64_C))
+			tb_fix(idx, c);
 	} else if (r.gpr[RSP] == sp && r.rip == next - 2) { /* やり直し (x86 の syscall は 2 バイト): svc からもう一度 */
 		c->pc = next - 4;
 	} else if (!is_signal(&r)) {

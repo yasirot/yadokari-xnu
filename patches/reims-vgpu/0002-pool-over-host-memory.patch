@@ -1,0 +1,786 @@
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index a0ba741de..48a29f41b 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -722,6 +722,14 @@ typedef struct {
+   // The bytes at `region_host_address`: the region's size (RVG_GRAPHICS_REGION_SIZE), or 0
+   // with no address.
+   uint64_t region_length;
++  // (yadokari-xnu's patch) The Shared pool's memory, given by the host, or NULL for the GPU's
++  // own: `pool_physical_length` bytes, 2 MiB aligned, mapped readable and writable in this
++  // process until it exits, which the host mapped into the guest over the whole of the range at
++  // `pool_physical_address`, byte for byte, as it does its RAM. The pool's blocks are then parts
++  // of it that the GPU imports, and pool_add and pool_remove are neither needed nor called. A
++  // host built before this field, whose `struct_size` ends before it, gives none. Refused
++  // (RVG_ERR_INVALID_ARGUMENT): an address given with no pool, or one not 2 MiB aligned.
++  void *pool_host_address;
+ } RvgGraphicsDeviceConfig;
+ 
+ #ifdef __cplusplus
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index ba4b4f92b..a3f5addcd 100644
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -456,6 +456,14 @@ pub struct RvgGraphicsDeviceConfig {
+     /// The bytes at `region_host_address`: the region's size (RVG_GRAPHICS_REGION_SIZE), or 0
+     /// with no address.
+     pub region_length: u64,
++    /// (yadokari-xnu's patch) The Shared pool's memory, given by the host, or NULL for the GPU's
++    /// own: `pool_physical_length` bytes, 2 MiB aligned, mapped readable and writable in this
++    /// process until it exits, which the host mapped into the guest over the whole of the range at
++    /// `pool_physical_address`, byte for byte, as it does its RAM. The pool's blocks are then parts
++    /// of it that the GPU imports, and pool_add and pool_remove are neither needed nor called. A
++    /// host built before this field, whose `struct_size` ends before it, gives none. Refused
++    /// (RVG_ERR_INVALID_ARGUMENT): an address given with no pool, or one not 2 MiB aligned.
++    pub pool_host_address: *mut c_void,
+ }
+ 
+ // SAFETY: repr(C), a u32 first; pointers and u32s.
+@@ -693,6 +701,7 @@ unsafe fn create(
+             },
+             (true, _) => return refuse(RVG_ERR_INVALID_ARGUMENT),
+         },
++        pool_memory: (!c.pool_host_address.is_null()).then_some(c.pool_host_address as usize),
+     };
+     match GraphicsDevice::with_platform(<Plat as reims_vgpu::ApiPlatform>::process(), config) {
+         Ok(d) => {
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 3526e5443..4455d1dd7 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -385,6 +385,14 @@ pub struct GraphicsConfig {
+     /// the process until it exits; `None` for the platform's or the library's own. Given with
+     /// another length, [`Error::InvalidArgument`].
+     pub region_memory: Option<(usize, usize)>,
++    /// (yadokari-xnu's patch) The host address of the Shared pool's memory, given by the host: as
++    /// many bytes as [`Self::pool`]'s range, which the host mapped into the guest over the whole of
++    /// it, byte for byte, 2 MiB aligned, mapped readable and writable in the process until it
++    /// exits. The pool's blocks are then parts of it that the GPU imports, and neither
++    /// [`GraphicsCallbacks::pool_add`] nor `pool_remove` is needed or called. `None` for the GPU's
++    /// own memory, as before. [`Error::InvalidArgument`]: without a pool, unaligned, or on a
++    /// platform that makes no such blocks.
++    pub pool_memory: Option<usize>,
+ }
+ 
+ /// The architecture of the macOS guest a graphics device serves ([`GraphicsConfig::guest_arch`]).
+@@ -491,9 +499,16 @@ fn pool_host(config: &GraphicsConfig) -> Result<Option<(PoolConfig, PoolHost)>,
+     let Some(range) = config.pool else {
+         return Ok(None);
+     };
+-    let (Some(add), Some(remove)) = (&config.callbacks.pool_add, &config.callbacks.pool_remove)
+-    else {
+-        return Err(Error::InvalidArgument);
++    let nothing = PoolHost {
++        add: Arc::new(|_, _, _| {}),
++        remove: Arc::new(|_, _| {}),
++    };
++    let callbacks = (&config.callbacks.pool_add, &config.callbacks.pool_remove);
++    let (add, remove) = match (config.pool_memory, callbacks) {
++        // (yadokari-xnu's patch) The host mapped the whole range already.
++        (Some(_), _) => (&nothing.add, &nothing.remove),
++        (None, (Some(add), Some(remove))) => (add, remove),
++        (None, _) => return Err(Error::InvalidArgument),
+     };
+     let mut ram = (config.memory_map.iter()).flat_map(|m| m.ranges());
+     if !range.is_valid() || ram.any(|r| range.overlaps(r.physical_address, r.physical_length)) {
+@@ -753,6 +768,13 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+             let count = display_count(&config)?;
+             let pool_host = pool_host(&config)?;
+             let pool_host_memory = config.pool_host_memory;
++            let pool_memory = match (config.pool_memory, &pool_host) {
++                (None, _) => None,
++                (Some(base), Some(_)) if base.is_multiple_of(2 << 20) => Some(
++                    std::ptr::NonNull::new(base as *mut u8).ok_or(Error::InvalidArgument)?,
++                ),
++                (Some(_), _) => return Err(Error::InvalidArgument),
++            };
+             let size = usize::try_from(reims_vgpu_graphics::REGION_SIZE)
+                 .map_err(|_| Error::HostResources)?;
+             let region = match config.region_memory {
+@@ -794,6 +816,25 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                     Some(range) => {
+                         let clock = Arc::clone(&platform);
+                         let now = Box::new(move || clock.clock().now_mono());
++                        // SAFETY: the host's contract (`GraphicsConfig::pool_memory`): the range's
++                        // bytes, mapped readable and writable until the process exits; the pool's
++                        // range is at most the one given.
++                        let over = pool_memory.map(|base| unsafe {
++                            let len = range.physical_length;
++                            (platform.host_range_block_source(&gpu_device, base, len))
++                                .map(|source| (base, source))
++                                .ok_or(Error::InvalidArgument)
++                        });
++                        if let Some(over) = over {
++                            let (base, source) = over?;
++                            log::info!(
++                                "pool: {} MiB of guest addresses at {:#x}, over the host's memory \
++                                 at {base:p}, which the GPU imports",
++                                range.physical_length >> 20,
++                                range.physical_address,
++                            );
++                            Some(Pool::over_memory(range, host, now, source, base)?)
++                        } else {
+                         let (source, form) = pool_source(
+                             platform.as_ref(),
+                             &gpu_device,
+@@ -809,6 +850,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                             memory_heaps >> 20
+                         );
+                         Some(Pool::new(range, host, now, source)?)
++                        }
+                     }
+                     None => None,
+                 },
+diff --git a/crates/reims-vgpu/src/platform.rs b/crates/reims-vgpu/src/platform.rs
+index 6590dd23c..c546df8e7 100644
+--- a/crates/reims-vgpu/src/platform.rs
++++ b/crates/reims-vgpu/src/platform.rs
+@@ -155,6 +155,24 @@ pub trait ApiPlatform: Platform {
+         None
+     }
+ 
++    /// (yadokari-xnu's patch) The source of the guest's Shared pool's blocks on `device` where the
++    /// host gives the pool's memory (`GraphicsConfig::pool_memory`): parts of the `len` bytes at
++    /// `base` that the GPU imports (`pool::HostRangeBlocks`). `None` by default, where the platform
++    /// makes none.
++    ///
++    /// # Safety
++    ///
++    /// The bytes are mapped readable and writable, and not mapped anew, until the process exits.
++    unsafe fn host_range_block_source(
++        &self,
++        device: &Self::Device,
++        base: std::ptr::NonNull<u8>,
++        len: u64,
++    ) -> Option<Arc<dyn crate::pool::BlockSource>> {
++        let _ = (device, base, len);
++        None
++    }
++
+     /// What imports a pages block's view as a block the platform knows, on a platform that keeps
+     /// a pin only inside a block it knows ([`ApiPlatform::PINS_IN_BLOCKS`]): a graphics device on
+     /// it answers a pages block's `SURFACE_PAGES` with its view's import's own GPU address
+diff --git a/crates/reims-vgpu/src/platform/rt.rs b/crates/reims-vgpu/src/platform/rt.rs
+index fdc11501d..ff6578687 100644
+--- a/crates/reims-vgpu/src/platform/rt.rs
++++ b/crates/reims-vgpu/src/platform/rt.rs
+@@ -93,6 +93,21 @@ impl ApiPlatform for RtPlatform {
+         host_memory_blocks(device)
+     }
+ 
++    /// (yadokari-xnu's patch) Parts of the host's range imported into `device` by their address
++    /// (`pool::HostRangeBlocks`).
++    unsafe fn host_range_block_source(
++        &self,
++        device: &<Self as Platform>::Device,
++        base: std::ptr::NonNull<u8>,
++        len: u64,
++    ) -> Option<Arc<dyn crate::pool::BlockSource>> {
++        let known = Box::new(device.known_blocks().clone());
++        // SAFETY: the caller's contract.
++        let source =
++            unsafe { crate::pool::HostRangeBlocks::new(device.clone_ref(), known, base, len) };
++        Some(Arc::new(source))
++    }
++
+     /// rt's import of a pages block's view ([`import_view`]).
+     fn view_imports(&self) -> Option<ViewImports<RtPlatform>> {
+         Some(Arc::new(import_view))
+diff --git a/crates/reims-vgpu/src/pool.rs b/crates/reims-vgpu/src/pool.rs
+index 571767022..c463c46a8 100644
+--- a/crates/reims-vgpu/src/pool.rs
++++ b/crates/reims-vgpu/src/pool.rs
+@@ -84,6 +84,7 @@
+ 
+ mod addresses;
+ mod host_blocks;
++mod host_range_blocks;
+ #[cfg(target_os = "linux")]
+ mod host_memory_blocks;
+ mod private_blocks;
+@@ -111,6 +112,7 @@ pub(crate) use addresses::{
+     HOST_BASE, HOST_END, IMPORT_BASE, IMPORT_END, PRIVATE_BASE, PRIVATE_END,
+ };
+ pub(crate) use host_blocks::HostBlocks;
++pub(crate) use host_range_blocks::HostRangeBlocks;
+ #[cfg(target_os = "linux")]
+ pub(crate) use host_memory_blocks::HostMemoryBlocks;
+ pub(crate) use private_blocks::{
+@@ -791,6 +793,10 @@ impl State {
+ struct Shared {
+     range: PoolConfig,
+     host: PoolHost,
++    /// (yadokari-xnu's patch) The host address of the memory the host mapped over the whole range
++    /// itself, byte for byte (`host_range_blocks`): each block goes where its bytes lie, live at
++    /// once, and the host is asked to map and unmap nothing. `None` where the host maps each piece.
++    linear: Option<usize>,
+     /// [`RELEASE_DELAY`], shorter in the tests.
+     release_delay: Duration,
+     /// The platform's monotonic clock.
+@@ -925,6 +931,20 @@ impl Pool {
+         Pool::with_delay(range, host, RELEASE_DELAY, now, source)
+     }
+ 
++    /// (yadokari-xnu's patch) [`Pool::new`] over a range whose memory, from `base`, the host mapped
++    /// into the guest whole, byte for byte: `source`'s blocks are parts of it
++    /// ([`HostRangeBlocks`]), and `host` is asked nothing that matters.
++    pub(crate) fn over_memory(
++        range: PoolConfig,
++        host: PoolHost,
++        now: PoolNow,
++        source: Arc<dyn BlockSource>,
++        base: NonNull<u8>,
++    ) -> Result<Pool, Error> {
++        let linear = Some(base.as_ptr().addr());
++        Pool::made(range, host, RELEASE_DELAY, now, source, linear)
++    }
++
+     /// [`Pool::new`], its pieces given back after `release_delay`.
+     fn with_delay(
+         range: PoolConfig,
+@@ -932,6 +952,18 @@ impl Pool {
+         release_delay: Duration,
+         now: PoolNow,
+         source: Arc<dyn BlockSource>,
++    ) -> Result<Pool, Error> {
++        Pool::made(range, host, release_delay, now, source, None)
++    }
++
++    /// [`Pool::with_delay`], or [`Pool::over_memory`] with `linear`.
++    fn made(
++        range: PoolConfig,
++        host: PoolHost,
++        release_delay: Duration,
++        now: PoolNow,
++        source: Arc<dyn BlockSource>,
++        linear: Option<usize>,
+     ) -> Result<Pool, Error> {
+         if !range.is_valid() {
+             return Err(Error::InvalidArgument);
+@@ -939,6 +971,7 @@ impl Pool {
+         let shared = Arc::new(Shared {
+             range,
+             host,
++            linear,
+             release_delay,
+             now,
+             state: Mutex::new(State {
+@@ -999,30 +1032,7 @@ impl Pool {
+     /// now on. [`Error::InvalidArgument`] for an address the pool asked no add at, or one the host
+     /// said it added already.
+     pub fn added(&self, physical_address: u64) -> Result<(), Error> {
+-        let mut st = self.shared.state.lock();
+-        let p = (st.pieces.get_mut(&physical_address)).ok_or(Error::InvalidArgument)?;
+-        match p.mapped {
+-            Mapped::Adding => p.mapped = Mapped::Live,
+-            // Its give-back came first: the host's remove follows its add.
+-            Mapped::Removing {
+-                asked,
+-                added: false,
+-            } => p.mapped = Mapped::Removing { asked, added: true },
+-            Mapped::Live | Mapped::Removing { added: true, .. } | Mapped::Removed => {
+-                return Err(Error::InvalidArgument);
+-            }
+-        }
+-        log::info!(
+-            "pool: {} MiB at {physical_address:#x} mapped into the guest",
+-            p.block.len >> 20
+-        );
+-        let len = p.block.len;
+-        drop(st);
+-        let piece = trail::Held::over(None, None, [(physical_address, len)]);
+-        trail::record(trail::Kind::PoolMapped, piece);
+-        // A take may wait for it.
+-        self.shared.wake();
+-        Ok(())
++        self.shared.added(physical_address)
+     }
+ 
+     /// The host took the piece at `physical_address` out of the guest's address space, and no
+@@ -1030,12 +1040,7 @@ impl Pool {
+     /// before it releases the device. [`Error::InvalidArgument`] for an address the pool asked
+     /// no add at.
+     pub fn removed(&self, physical_address: u64) -> Result<(), Error> {
+-        let mut st = self.shared.state.lock();
+-        let p = (st.pieces.get_mut(&physical_address)).ok_or(Error::InvalidArgument)?;
+-        p.mapped = Mapped::Removed;
+-        drop(st);
+-        self.shared.wake();
+-        Ok(())
++        self.shared.removed(physical_address)
+     }
+ 
+     /// The guest put something in the piece at `physical_address`, as a context's first block
+@@ -1185,6 +1190,44 @@ impl Shared {
+         self.bell.ring();
+     }
+ 
++    /// [`Pool::added`].
++    fn added(&self, physical_address: u64) -> Result<(), Error> {
++        let mut st = self.state.lock();
++        let p = (st.pieces.get_mut(&physical_address)).ok_or(Error::InvalidArgument)?;
++        match p.mapped {
++            Mapped::Adding => p.mapped = Mapped::Live,
++            // Its give-back came first: the host's remove follows its add.
++            Mapped::Removing {
++                asked,
++                added: false,
++            } => p.mapped = Mapped::Removing { asked, added: true },
++            Mapped::Live | Mapped::Removing { added: true, .. } | Mapped::Removed => {
++                return Err(Error::InvalidArgument);
++            }
++        }
++        log::info!(
++            "pool: {} MiB at {physical_address:#x} mapped into the guest",
++            p.block.len >> 20
++        );
++        let len = p.block.len;
++        drop(st);
++        let piece = trail::Held::over(None, None, [(physical_address, len)]);
++        trail::record(trail::Kind::PoolMapped, piece);
++        // A take may wait for it.
++        self.wake();
++        Ok(())
++    }
++
++    /// [`Pool::removed`].
++    fn removed(&self, physical_address: u64) -> Result<(), Error> {
++        let mut st = self.state.lock();
++        let p = (st.pieces.get_mut(&physical_address)).ok_or(Error::InvalidArgument)?;
++        p.mapped = Mapped::Removed;
++        drop(st);
++        self.wake();
++        Ok(())
++    }
++
+     /// The pool's thread: places each block taken, the take workers' first, and has the host map
+     /// it, making the zeroer where none runs (`takes`, "Zeros ahead"); and gives back the pieces
+     /// that stayed empty past their delay, a step at a time as each comes due, waiting for no
+@@ -1214,7 +1257,12 @@ impl Shared {
+                 continue;
+             }
+             if let Some((at, len)) = st.next_remove() {
+-                MutexGuard::unlocked(&mut st, || (self.host.remove)(at, len));
++                MutexGuard::unlocked(&mut st, || {
++                    (self.host.remove)(at, len);
++                    if self.linear.is_some() {
++                        let _ = self.removed(at);
++                    }
++                });
+                 continue;
+             }
+             if let Some(block) = st.next_back() {
+@@ -1343,6 +1391,9 @@ impl Shared {
+             self.wake();
+             if let Some((at, contents)) = placed {
+                 (self.host.add)(at, contents.as_ptr(), block.len);
++                if self.linear.is_some() {
++                    let _ = self.added(at);
++                }
+             }
+         });
+     }
+@@ -1382,7 +1433,11 @@ impl Shared {
+             back(st);
+             return None;
+         }
+-        let Some(at) = first_fit(self.range, &st.pieces, block.len) else {
++        let fit = match self.linear {
++            Some(base) => host_range_blocks::place(self.range, base, contents, block.len),
++            None => first_fit(self.range, &st.pieces, block.len),
++        };
++        let Some(at) = fit else {
+             if !std::mem::replace(&mut st.full_logged, true) {
+                 log::warn!(
+                     "pool: the range at {:#x} of {} MiB holds no {} MiB more: the block goes back",
+diff --git a/crates/reims-vgpu/src/pool/host_range_blocks.rs b/crates/reims-vgpu/src/pool/host_range_blocks.rs
+new file mode 100644
+index 000000000..59fe32ea1
+--- /dev/null
++++ b/crates/reims-vgpu/src/pool/host_range_blocks.rs
+@@ -0,0 +1,385 @@
++//! (yadokari-xnu's patch) [`HostRangeBlocks`], the guest's Shared pool's [`BlockSource`] where the
++//! host gives the pool's memory itself (`GraphicsConfig::pool_memory`, the C API's
++//! `pool_host_address`): one range of host memory, as long as the pool's range of guest physical
++//! addresses, which the host mapped into the guest whole before it made the device, byte for byte.
++//!
++//! A host whose guest processes are processes of its own maps the guest's memory into each of them
++//! from a section it made, and cannot map the GPU driver's own memory there, which only this
++//! process reaches. So each block is a part of the host's range, imported into the rt device by its
++//! address (rt's `Device::import_host_memory`), as a no-copy buffer's pages are. The pool places a
++//! block at the guest physical address its bytes already have (`Shared::linear`), and asks the host
++//! to map and unmap nothing.
++//!
++//! A block's part of the range starts at a multiple of [`PIECE_ALIGN`] and is kept from its take
++//! until rt freed the import, which it does once nothing of the GPU's uses it: the import's release
++//! gives the part back, so no later block lies over bytes the GPU may still reach. Each block is
++//! one import, one of the device's `maxMemoryAllocationCount` allocations. Its bytes are what the
++//! range's last holder left: the pool zeroes what it hands the guest (`takes`).
++//!
++//! A block is known to the rt platform's device from its take until just before it goes back
++//! (`rt_platform::KnownBlocks`), as [`super::RtBlocks`]' are, so a heap the guest places in it lies
++//! at the address the guest was given. The source makes no Private blocks.
++
++use std::collections::{BTreeMap, HashMap};
++use std::ptr::NonNull;
++use std::sync::Arc;
++
++use metal2vulkan_runtime as rt;
++use parking_lot::Mutex;
++use reims_vgpu_vulkan::core::num::ToU64 as _;
++use reims_vgpu_vulkan::rt_platform::{RtDevice, RtObj};
++
++use super::rt_blocks::Knowing;
++use super::{BlockError, BlockId, BlockInfo, BlockSource, MemoryClass, PIECE_ALIGN};
++
++/// A block's length is a multiple of this: 64 KiB, rt's granule.
++const GRANULE: u64 = 64 << 10;
++
++/// The code whose count is the takes refused: the range holds no such part, or the device did not
++/// import it.
++pub const REFUSED_CODE: &str = "pool-host-range-refused";
++
++/// The parts of the range no block holds, by offset: each a multiple of [`PIECE_ALIGN`] long, none
++/// touching the next.
++#[derive(Debug)]
++struct Free(BTreeMap<u64, u64>);
++
++impl Free {
++    /// A range of `len` bytes, all free.
++    fn new(len: u64) -> Free {
++        Free(BTreeMap::from([(0, len)]))
++    }
++
++    /// The lowest free part that holds `span` bytes, taken: its offset.
++    fn take(&mut self, span: u64) -> Option<u64> {
++        let (&at, &len) = self.0.iter().find(|&(_, &len)| len >= span)?;
++        self.0.remove(&at);
++        if len > span {
++            self.0
++                .insert(at.saturating_add(span), len.saturating_sub(span));
++        }
++        Some(at)
++    }
++
++    /// Gives the `span` bytes at `at` back, joined with the free parts they touch.
++    fn give(&mut self, at: u64, span: u64) {
++        let (mut at, mut span) = (at, span);
++        if let Some((&before, &len)) = self.0.range(..at).next_back()
++            && before.saturating_add(len) == at
++        {
++            self.0.remove(&before);
++            at = before;
++            span = span.saturating_add(len);
++        }
++        if let Some(len) = self.0.remove(&at.saturating_add(span)) {
++            span = span.saturating_add(len);
++        }
++        self.0.insert(at, span);
++    }
++}
++
++/// The pool's blocks, parts of the host's range imported into an rt device, with the handle of
++/// each one handed out (the module's docs).
++pub(crate) struct HostRangeBlocks {
++    /// The platform's handle of the device, which its let-go counts (`RtBlocks`' docs).
++    device: RtObj<RtDevice>,
++    /// The blocks the platform's device knows, where each block handed out is known.
++    known: Box<dyn Knowing>,
++    /// The host address of the range's first byte.
++    base: NonNull<u8>,
++    /// The parts no import holds.
++    free: Arc<Mutex<Free>>,
++    /// The handle of each block handed out, by its number.
++    held: Mutex<HashMap<BlockId, rt::Block>>,
++}
++
++// SAFETY: `base` is an address of memory the host keeps mapped until the process exits; the source
++// only hands it to the driver and the pool, and reads and writes nothing there.
++unsafe impl Send for HostRangeBlocks {}
++// SAFETY: as Send.
++unsafe impl Sync for HostRangeBlocks {}
++
++impl HostRangeBlocks {
++    /// A source of the `len` bytes at `base`, none handed out, each block known in `known` while
++    /// it is; holding `device` until it goes.
++    ///
++    /// # Safety
++    ///
++    /// The bytes are mapped readable and writable, and not mapped anew, until the process exits.
++    pub(crate) unsafe fn new(
++        device: RtObj<RtDevice>,
++        known: Box<dyn Knowing>,
++        base: NonNull<u8>,
++        len: u64,
++    ) -> HostRangeBlocks {
++        HostRangeBlocks {
++            device,
++            known,
++            base,
++            free: Arc::new(Mutex::new(Free::new(len))),
++            held: Mutex::new(HashMap::new()),
++        }
++    }
++
++    /// [`BlockSource::take_block`]'s Shared block of `len` bytes, a multiple of 64 KiB: why none.
++    fn import(&self, len: u64) -> Result<BlockInfo, String> {
++        let span = len
++            .checked_next_multiple_of(PIECE_ALIGN)
++            .ok_or("its length runs past the address space")?;
++        let at = (self.free.lock().take(span)).ok_or("the range has no room for it")?;
++        let give = {
++            let free = Arc::clone(&self.free);
++            move || free.lock().give(at, span)
++        };
++        let Ok(offset) = usize::try_from(at) else {
++            give();
++            return Err("its offset runs past the address space".to_owned());
++        };
++        // SAFETY: the part lies in the range, which is mapped (`new`'s contract).
++        let contents = unsafe { self.base.add(offset) };
++        let release = Box::new(give.clone());
++        // SAFETY: the bytes are mapped readable and writable until the process exits (`new`'s
++        // contract), and no other block's import lies over them until `release` runs.
++        let made = unsafe {
++            (self.device.rt()).import_host_memory(contents, len, Some(release))
++        };
++        let block = match made {
++            Ok((block, _)) => block,
++            Err(error) => {
++                // Nothing was imported, and the release never runs.
++                give();
++                return Err(error.to_string());
++            }
++        };
++        let Some(gpu_address) = block.gpu_address else {
++            let _ = self.device.rt().release_block(block);
++            return Err("metal2vulkan-runtime states no GPU address for it".to_owned());
++        };
++        let info = BlockInfo {
++            id: BlockId(block.id.get()),
++            class: MemoryClass::Shared,
++            len,
++            gpu_address,
++            contents: Some(contents),
++        };
++        self.known.know(block.clone());
++        self.held.lock().insert(info.id, block);
++        Ok(info)
++    }
++}
++
++impl BlockSource for HostRangeBlocks {
++    /// A block of `len` bytes rounded up to 64 KiB, of the lowest free part of the range, imported
++    /// into the device, known from now. Err: [`BlockError::Length`] for a Private block, which the
++    /// source makes none of, and for a length of 0 or past the address space;
++    /// [`BlockError::OutOfMemory`] where the range has no room or the device refuses the import,
++    /// counted ([`REFUSED_CODE`]) and logged.
++    fn take_block(&self, class: MemoryClass, len: u64) -> Result<BlockInfo, BlockError> {
++        if class != MemoryClass::Shared || len == 0 {
++            return Err(BlockError::Length);
++        }
++        let len = len
++            .checked_next_multiple_of(GRANULE)
++            .ok_or(BlockError::Length)?;
++        self.import(len).map_err(|why| {
++            reims_vgpu_vulkan::answer::count_kind(REFUSED_CODE);
++            log::warn!(
++                "pool: no block of {len} bytes of the host's range: {why}; the take is refused, \
++                 counted ({REFUSED_CODE})"
++            );
++            BlockError::OutOfMemory
++        })
++    }
++
++    /// Gives `block`'s handle back to rt, out of the map, forgotten first: rt frees the import once
++    /// nothing of the GPU's holds it, and its part of the range is free then. Err:
++    /// [`BlockError::NotHeld`] for a number the source did not hand out, or gave back already.
++    fn release_block(&self, block: BlockId) -> Result<(), BlockError> {
++        let handle = self.held.lock().remove(&block);
++        let handle = handle.ok_or(BlockError::NotHeld)?;
++        self.known.forget(handle.id);
++        (self.device.rt().release_block(handle)).map_err(|_| BlockError::NotHeld)
++    }
++}
++
++impl Drop for HostRangeBlocks {
++    /// Gives every block still handed out back to rt, each forgotten first, then the device.
++    fn drop(&mut self) {
++        let held: Vec<rt::Block> = self.held.get_mut().drain().map(|(_, b)| b).collect();
++        for block in held {
++            self.known.forget(block.id);
++            let _ = self.device.rt().release_block(block);
++        }
++    }
++}
++
++/// The guest physical address of the bytes at host address `contents`, in a pool of `range` whose
++/// memory the host mapped whole from host address `base`: `None` where the `len` bytes are not all
++/// in it, or do not start at a multiple of [`PIECE_ALIGN`].
++pub(super) fn place(
++    range: super::PoolConfig,
++    base: usize,
++    contents: NonNull<u8>,
++    len: u64,
++) -> Option<u64> {
++    let offset = contents.as_ptr().addr().checked_sub(base)?.to_u64();
++    let end = offset.checked_add(len)?;
++    (offset.is_multiple_of(PIECE_ALIGN) && end <= range.physical_length)
++        .then(|| range.physical_address.checked_add(offset))
++        .flatten()
++}
++
++#[cfg(test)]
++mod tests {
++    use std::time::Duration;
++
++    use reims_vgpu_vulkan::core::platform::{Handle as _, Platform as _};
++    use reims_vgpu_vulkan::core::platform::os::clock::Clock as _;
++
++    use super::*;
++    use crate::platform::ApiPlatform as _;
++    use crate::pool::{Pool, PoolConfig, PoolHost};
++
++    const MIB: u64 = 1 << 20;
++
++    /// Parts are taken lowest first and joined as they come back, so a range given back whole is
++    /// one part again.
++    #[test]
++    fn a_range_s_parts_join_as_they_come_back() {
++        let mut free = Free::new(16 * MIB);
++        assert_eq!(free.take(4 * MIB), Some(0));
++        assert_eq!(free.take(2 * MIB), Some(4 * MIB));
++        assert_eq!(free.take(12 * MIB), None);
++        assert_eq!(free.take(10 * MIB), Some(6 * MIB));
++        assert_eq!(free.take(2 * MIB), None);
++        free.give(4 * MIB, 2 * MIB);
++        free.give(6 * MIB, 10 * MIB);
++        assert_eq!(free.take(2 * MIB), Some(4 * MIB), "the lowest part");
++        free.give(4 * MIB, 2 * MIB);
++        free.give(0, 4 * MIB);
++        assert_eq!(free.0, BTreeMap::from([(0, 16 * MIB)]));
++    }
++
++    /// A block lies at the guest address its bytes have in the host's range, and nowhere where it
++    /// is not whole in it.
++    #[test]
++    fn a_block_s_address_is_its_bytes_place_in_the_range() {
++        let range = PoolConfig {
++            physical_address: 20 << 30,
++            physical_length: 64 * MIB,
++        };
++        let base = 1usize << 40;
++        let at = |offset: u64| NonNull::new(std::ptr::without_provenance_mut(base + offset as usize));
++        let placed = |offset, len| place(range, base, at(offset).unwrap(), len);
++        assert_eq!(placed(0, MIB), Some(20 << 30));
++        assert_eq!(placed(48 * MIB, 16 * MIB), Some((20 << 30) + 48 * MIB));
++        assert_eq!(placed(48 * MIB, 17 * MIB), None);
++        assert_eq!(placed(MIB, MIB), None, "no multiple of 2 MiB");
++        let below = NonNull::new(std::ptr::without_provenance_mut(base - 1)).unwrap();
++        assert_eq!(place(range, base, below, 1), None);
++    }
++
++    /// Host memory that lives to the process's exit, as the source's contract asks.
++    fn memory(len: u64) -> NonNull<u8> {
++        let layout = std::alloc::Layout::from_size_align(len as usize, PIECE_ALIGN as usize);
++        // SAFETY: a layout of more than 0 bytes; the memory is never freed.
++        NonNull::new(unsafe { std::alloc::alloc_zeroed(layout.unwrap()) }).expect("memory")
++    }
++
++    /// On the GPU: a pool over the host's range has its headroom's pieces live with no word from
++    /// the host, each at the guest address its bytes have, at a GPU address of its own that the
++    /// device knows; and the GPU writes a block's bytes where the host reads them.
++    #[test]
++    fn on_vulkan_a_pool_over_the_host_s_range_needs_no_map_of_the_host_s() {
++        let platform = crate::rt_test_end::platform();
++        let device = platform.metal_device(None).expect("rt's device on the GPU");
++        println!("rt's device: {}", device.facts().name);
++        let len = 64 * MIB;
++        let base = memory(len);
++        let known = device.known_blocks().clone();
++        // SAFETY: the memory is never freed.
++        let source =
++            Arc::new(unsafe { HostRangeBlocks::new(device.clone_ref(), Box::new(known), base, len) });
++        let block = source.take_block(MemoryClass::Shared, MIB + 1).unwrap();
++        assert_eq!(block.len, MIB + GRANULE);
++        assert_ne!(block.gpu_address, 0);
++        assert_eq!(block.contents, Some(base), "the range's first part");
++        assert_eq!(
++            source.take_block(MemoryClass::Private, MIB).err(),
++            Some(BlockError::Length)
++        );
++        assert_eq!(
++            source.take_block(MemoryClass::Shared, len).err(),
++            Some(BlockError::OutOfMemory),
++            "longer than what is left"
++        );
++        assert_eq!(source.release_block(block.id), Ok(()));
++        assert_eq!(source.release_block(block.id), Err(BlockError::NotHeld));
++
++        // A heap where the guest was told its block lies is there, as are its buffers, so an
++        // address of one the guest hands a shader reaches its bytes. One where the guest picked an
++        // address of its own, as it does with no pool, is not: the shader's read faults.
++        {
++            use reims_vgpu_vulkan::core::host::HostPtr;
++            use reims_vgpu_vulkan::core::platform::HostRange;
++            use reims_vgpu_vulkan::core::platform::values::{HeapDesc, OptionSet};
++            use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
++            use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Heap as _};
++            let block = source.take_block(MemoryClass::Shared, 16 * MIB).unwrap();
++            let heap = |pin: u64| {
++                let first = block.contents.unwrap().as_ptr().wrapping_add(0x1_0000);
++                // SAFETY: the bytes lie in the block, mapped until the process exits.
++                let bytes = unsafe { HostRange::new(HostPtr::from_ptr(first), 0x1_0000) };
++                let desc = HeapDesc {
++                    size: 0x1_0000,
++                    heap_type: 1,
++                    options: vec![OptionSet::ResourceOptions(0)],
++                    pinned_gpu_address: Some(pin),
++                };
++                let made = device.new_heap_over_host_memory(bytes, &desc, None);
++                made.expect("never a raise").heap.expect("a heap")
++            };
++            let unpinned = || crate::platform::counted("rt-gpu-address-unpinned");
++            let before = unpinned();
++            let told = block.gpu_address + 0x1_0000;
++            let kept = heap(told);
++            assert_eq!(kept.gpu_address(), told);
++            let buffer = kept.new_buffer_of_length(256, 0, 0x300).unwrap().unwrap();
++            assert_eq!(buffer.gpu_address(), told + 0x300);
++            assert_eq!(unpinned(), before);
++            let picked = reims_vgpu_graphics::wire::RGFX_CONTEXT_VA_BASE + 0x1_0000;
++            assert_ne!(heap(picked).gpu_address(), picked);
++            assert_eq!(unpinned(), before + 1);
++            drop((buffer, kept));
++            assert_eq!(source.release_block(block.id), Ok(()));
++        }
++        let range = PoolConfig {
++            physical_address: 20 << 30,
++            physical_length: len,
++        };
++        let clock = Arc::clone(&platform);
++        let host = PoolHost {
++            add: Arc::new(|_, _, _| {}),
++            remove: Arc::new(|_, _| {}),
++        };
++        let pool = Pool::over_memory(
++            range,
++            host,
++            Box::new(move || clock.clock().now_mono()),
++            source,
++            base,
++        )
++        .unwrap();
++        pool.grow(16 * MIB);
++        let piece = (0..500).find_map(|_| {
++            std::thread::sleep(Duration::from_millis(10));
++            pool.live().first().copied()
++        });
++        let (at, got) = piece.expect("a piece live with no word from the host");
++        assert_eq!(got, 16 * MIB);
++        let hold = pool.find(at, got).expect("the piece, held");
++        let offset = (at - range.physical_address) as usize;
++        // SAFETY: the piece lies in the range.
++        assert_eq!(hold.host, unsafe { base.add(offset) });
++    }
++}

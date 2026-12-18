@@ -2820,6 +2820,9 @@ int main(int argc, char **argv)
 					_putenv(aot);
 				}
 			}
+			/* Reims の Shared pool (hostgpu.c)。x86_64 だけの起動は前の形のままにするので、ここで入れる */
+			if (!getenv("YDK_GPU_POOL_MB"))
+				_putenv("YDK_GPU_POOL_MB=4096");
 		}
 		else if (!strncmp(argv[i], "--share-name=", 13)) {
 			share_nm = argv[i] + 13;

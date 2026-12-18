@@ -1,0 +1,81 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0055] mmap: 16 KB aligned addresses for arm64 programs
+
+An arm64 program is built for 16 KB pages and expects mmap to return
+addresses aligned to them. The pages of this kernel are 4 KB, so mmap could
+return an address 4 KB past a 16 KB boundary. V8 (Node.js 26, used by
+Raycast 2.0) reserves exactly the size it wants, unmaps the unaligned head
+and then a tail whose size came out negative; munmap failed with EINVAL and
+V8 stopped ("Check failed: 0 == munmap(address, size)").
+
+For an arm64 program, ask Mach VM for a 16 KB aligned place when mmap is
+not MAP_FIXED. The mask argument of mach_vm_map_kernel and
+vm_map_enter_mem_object_control is in kern_mman.c and cannot be set from
+the arch layer.
+
+x86_64 programs and builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-18.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -718,6 +718,19 @@
+ 		goto bad;
+ 	}
+ 
++#if defined(YDK_XNU_USER)
++	/*
++	 * yadokari-xnu (patch 0055): an arm64 program expects the addresses of
++	 * mmap to be aligned to its 16 KB pages, as on a Mac with Apple silicon.
++	 * The pages of this kernel are 4 KB. V8 (Node.js) cuts the unaligned head
++	 * and tail of a reservation and stopped when the tail came out negative.
++	 */
++	extern bool ydk_a64_self(void);
++	vm_map_offset_t ydk_mask = (!(flags & MAP_FIXED) && ydk_a64_self()) ? 0x3fff : 0;
++#else
++	vm_map_offset_t ydk_mask = 0;
++#endif
++
+ 	if (flags & MAP_FIXED) {
+ 		/*
+ 		 * mmap(MAP_FIXED) will replace any existing mappings in the
+@@ -802,7 +815,7 @@
+ 
+ 		result = mach_vm_map_kernel(user_map,
+ 		    vm_sanitize_wrap_addr_ref(&user_addr), user_size,
+-		    0, vmk_flags,
++		    ydk_mask, vmk_flags,
+ 		    IPC_PORT_NULL, 0, FALSE,
+ 		    prot, maxprot,
+ 		    (flags & MAP_SHARED) ?
+@@ -898,7 +911,7 @@
+ 
+ 		result = vm_map_enter_mem_object_control(user_map,
+ 		    vm_sanitize_wrap_addr_ref(&user_addr), user_size,
+-		    0, vmk_flags,
++		    ydk_mask, vmk_flags,
+ 		    control, vm_map_trunc_page(file_pos, user_mask),
+ 		    docow, prot, maxprot,
+ 		    (flags & MAP_SHARED) ?

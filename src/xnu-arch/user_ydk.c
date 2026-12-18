@@ -971,9 +971,22 @@ a64_is_app(struct vnode *vp)
 		return false;
 	}
 	bool cryptex = strnstr(path, "/Cryptexes/App/", sizeof(path)) != NULL;
+	/*
+	 * 利用者のアプリの置き場: /Applications と付属のアプリのほか、ホーム (ダウンロードなど)、外のボリューム (dmg の中)、
+	 * Gatekeeper が隔離の印のあるアプリを動かす写し (/private/var/folders/…/AppTranslocation/) も (2026-12-18。Raycast 2.0 は
+	 * ARM 版だけで、/Applications の外から開くと黙って断っていた)。システムの置き場 (/System/Library など) は入れない
+	 */
 	bool place = cryptex || strncmp(path, "/Applications/", 14) == 0 || strncmp(path, "/System/Applications/", 21) == 0 ||
-	    strncmp(path, "/System/Volumes/Data/Applications/", 34) == 0;
-	if (!place || (strnstr(path, ".app/", sizeof(path)) == NULL && !(cryptex && strnstr(path, "/WebKit.framework/", sizeof(path)) != NULL))) {
+	    strncmp(path, "/System/Volumes/Data/Applications/", 34) == 0 || strncmp(path, "/Users/", 7) == 0 ||
+	    strncmp(path, "/System/Volumes/Data/Users/", 27) == 0 || strncmp(path, "/Volumes/", 9) == 0 ||
+	    (strncmp(path, "/private/var/folders/", 21) == 0 && strnstr(path, "/AppTranslocation/", sizeof(path)) != NULL);
+	bool app = strnstr(path, ".app/", sizeof(path)) != NULL;
+	if (!place || (!app && !(cryptex && strnstr(path, "/WebKit.framework/", sizeof(path)) != NULL))) {
+		static int said;
+		if (app && said < 32) {
+			said++;
+			kprintf("ydk_a64: %s は利用者のアプリの置き場の外なので arm64 で起こさない\n", path);
+		}
 		return false;
 	}
 	if (dir != NULL) {
@@ -985,6 +998,44 @@ a64_is_app(struct vnode *vp)
 		vnode_put(c);
 	}
 	return true;
+}
+/*
+ * @apps の続き: arm64 だけの実行ファイル (x86_64 の中身が無いので、ほかに動かす道が無い) は、.app の外でも、利用者の置き場
+ * (/System、/usr、/bin、/sbin、/Library/Apple、/private/var/db、/Library/Developer の外。/usr/local は利用者の側) にあれば
+ * arm64 で起こす (2026-12-18。Raycast 2.0 の裏方が arm64 だけのプログラムを fork と exec で起こし、EBADARCH で起動に失敗していた)。
+ * 両方入りのファイルは上の決まりのまま。どちらに決めたかを (48 回まで) 出す
+ */
+static bool
+a64_thin_user(struct vnode *vp)
+{
+	extern int vn_getpath(struct vnode *vp, char *pathbuf, int *len);
+	extern int ydk_vnode_read_head(void *vp, void *buf, int len);
+	uint32_t h[2] = { 0, 0 };
+	if (ydk_vnode_read_head(vp, h, sizeof(h)) != 0 || h[0] != 0xfeedfacf || h[1] != CPU_TYPE_ARM64) {
+		return false; /* 両方入り (fat) か、arm64 でない */
+	}
+	char path[1024];
+	int len = sizeof(path);
+	if (vn_getpath(vp, path, &len) != 0) {
+		return false;
+	}
+	static const char *const sys[] = { "/System/", "/usr/", "/bin/", "/sbin/", "/Library/Apple/", "/private/var/db/", "/Library/Developer/" };
+	bool user = strncmp(path, "/System/Volumes/Data/Users/", 27) == 0 || strncmp(path, "/System/Volumes/Data/Applications/", 34) == 0 ||
+	    strncmp(path, "/usr/local/", 11) == 0;
+	if (!user) {
+		user = true;
+		for (size_t i = 0; i < sizeof(sys) / sizeof(sys[0]); i++) {
+			if (strncmp(path, sys[i], strlen(sys[i])) == 0) {
+				user = false;
+			}
+		}
+	}
+	static int said;
+	if (said < 48) {
+		said++;
+		kprintf("ydk_a64: arm64 だけの %s を%s\n", path, user ? " arm64 で起こす (利用者の置き場)" : "起こさない (システムの置き場)");
+	}
+	return user;
 }
 /* ydk_a64_ok=項目,項目: 名前 (そのファイル名を許す)、@apps (上)、-名前 (ほかで許していても除く) */
 bool ydk_a64_exec_ok(struct vnode *vp);
@@ -1016,7 +1067,13 @@ ydk_a64_exec_ok(struct vnode *vp)
 		p = *e != 0 ? e + 1 : e;
 	}
 	vnode_putname(name);
-	return !no && (ok || (apps && a64_is_app(vp)));
+	if (no) {
+		return false;
+	}
+	if (ok || (apps && a64_is_app(vp))) {
+		return true;
+	}
+	return apps && a64_thin_user(vp);
 }
 /* 今のプロセスが arm64 か */
 bool ydk_a64_self(void);
@@ -1051,6 +1108,17 @@ a64_dsc_dir(void)
 #define A64_DSC_NAME "dyld_shared_cache_arm64e"
 #define A64_GPU_DIR "/Library/GPUBundles"
 #define A64_GPU_NAME "/reims-graphics.bundle"
+/*
+ * Rosetta が入っている印 (2026-12-18)。liboah の oah_is_translation_available は、ファイルがあるかだけを見る (std::filesystem::status)。
+ * 見るファイルは版で違う: x86_64 版は libRosettaRuntime (commpage の印が立っている時だけ)、arm64 版は share/rosetta/rosetta。
+ * LaunchServices は、commpage の印 (rosetta_ydk.c) で「Apple Silicon の上の Rosetta の中」と信じた後、x86_64 だけのアプリ (Visual Studio Code
+ * など) を「Rosetta が入っていない」(-10669) と断っていた。この移植では x86_64 はそのまま動くので、ARM の起動の時は、どのプロセスにも両方とも
+ * 「ある」と見せる (必ずあるファイルに読み替える。中身は読まれない)。x86_64 の liboah は "/" にパスをつないで探すので、先頭の / は重なって来る
+ * ("//Library/…")。重なりは 1 つとして比べる
+ */
+#define A64_ROSETTA_MARK "/Library/Apple/usr/share/rosetta/rosetta"
+#define A64_ROSETTA_RUNTIME "/Library/Apple/usr/libexec/oah/libRosettaRuntime"
+#define A64_ROSETTA_AS "/usr/lib/dyld"
 bool ydk_a64_dsc_path(const char *path, char *out, size_t cap);
 bool
 ydk_a64_dsc_path(const char *path, char *out, size_t cap)
@@ -1058,6 +1126,13 @@ ydk_a64_dsc_path(const char *path, char *out, size_t cap)
 	const char *dir;
 	if (!ydk_a64_on() || (dir = a64_dsc_dir()) == NULL) {
 		return false;
+	}
+	const char *rp = path;
+	while (rp[0] == '/' && rp[1] == '/') {
+		rp++;
+	}
+	if (strcmp(rp, A64_ROSETTA_MARK) == 0 || strcmp(rp, A64_ROSETTA_RUNTIME) == 0) {
+		return out == NULL || strlcpy(out, A64_ROSETTA_AS, cap) < cap;
 	}
 	const size_t gd = sizeof(A64_GPU_DIR) - 1, gn = sizeof(A64_GPU_NAME) - 1;
 	if (strncmp(path, A64_GPU_DIR A64_GPU_NAME, gd + gn) == 0 && (path[gd + gn] == 0 || path[gd + gn] == '/')) {
@@ -5657,6 +5732,11 @@ ydk_syscall(x86_saved_state_t *state)
 		} else if (a64_sysctl(ss)) {
 			thread_exception_return();
 		}
+	}
+	if (__improbable(uno == 366)) {
+		/* bsdthread_register (libpthread の初め。dyld の後): 名前を挙げたプロセスに Rosetta の上だと見せる (rosetta_ydk.c) */
+		extern void ydk_rosetta_pthread(void);
+		ydk_rosetta_pthread();
 	}
 	if (__improbable(a64_memlog != 0)) {
 		a64_mem_enter(ut_get(current_thread(), FALSE), ss, cls);

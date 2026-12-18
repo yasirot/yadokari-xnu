@@ -1,0 +1,61 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0056] task: TASK_BASIC_INFO of arm64 programs
+
+The headers for arm64 define TASK_BASIC_INFO as TASK_BASIC_INFO_64_2 (18).
+This kernel is built for x86_64, where task_info knows only
+TASK_BASIC_INFO_64 (5) and answered KERN_INVALID_ARGUMENT. libuv
+(uv_resident_set_memory, darwin.c) asserts on it, so Node.js 26 stopped
+with SIGABRT when Raycast 2.0 started its extension host. The two flavors
+have the same layout; answer 18 as 5 when arm64 programs are on.
+
+The flavor is read in task_info (osfmk/kern/task.c), which the arch layer
+does not replace. x86_64 programs never ask 18, and builds without
+YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-18.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -5306,6 +5306,20 @@
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
++#if defined(YDK_XNU_USER) && !defined(__arm64__)
++	/*
++	 * yadokari-xnu (patch 0056): an arm64 program asks TASK_BASIC_INFO as
++	 * TASK_BASIC_INFO_64_2 (18). This kernel is built for x86_64 and knows
++	 * only TASK_BASIC_INFO_64 (5), whose layout is the same. libuv's
++	 * uv_resident_set_memory asserts on the error, which stopped Node.js.
++	 */
++	if (flavor == 18 /* TASK_BASIC_INFO_64_2 */) {
++		extern bool ydk_a64_on(void);
++		if (ydk_a64_on()) {
++			flavor = TASK_BASIC_INFO_64;
++		}
++	}
++#endif
+ 
+ 	switch (flavor) {
+ 	case TASK_BASIC_INFO_32:

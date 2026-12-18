@@ -18,6 +18,7 @@
  */
 #include <windows.h>
 #include <psapi.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -96,8 +97,9 @@ struct rvg_config {
 	uint64_t pool_physical_address, pool_physical_length; /* 0, 0: Shared pool を出さない */
 	uint32_t pool_host_memory;
 	uint16_t headless_mode_width, headless_mode_height;
-	void *region_host_address; /* パッチの欄 */
+	void *region_host_address; /* パッチ 0001 の欄 */
 	uint64_t region_length;
+	void *pool_host_address; /* パッチ 0002 の欄。プールを出す時だけ struct_size に入れる (前の DLL と同じ形のまま) */
 };
 
 static const char *(*p_status_message)(rvg_status);
@@ -533,6 +535,22 @@ static DWORD WINAPI display_main(LPVOID arg)
 	}
 	return 0;
 }
+/*
+ * Reims の Shared pool (YDK_GPU_POOL_MB、0 で出さない。main.c が --a64 の時だけ既定で入れる)。
+ * - 要る訳: プールが無いと、ゲストの bundle は小さいバッファーの gpuAddress を自分で選ぶ。Vulkan では番地を選べないので
+ *   ホストは別の所に作り、その番地をシェーダーに渡すもの (WebGL2 の uniform block の表など) が何も無い所を読んで、
+ *   GPU ごと落ちる (raycast.com、decisions-2026-12-17.md の 7)。プールがあれば、ホストが本当の番地を教える
+ * - 形: region と同じく、RAM の後ろの物理番地に続いた 1 つのセクションを置く。カーネルにも ydkproc にも RAM と同じ道で
+ *   写るので、ブロックの出し入れのたびに写し直すことが無い。ライブラリはその中を切り分けて GPU に取り込む (パッチ 0002)
+ * - 大きさ: 足りなくなるとバッファーが作れない (region には戻らない)。コミットだけ取り、触った分だけ RAM を使う
+ */
+static uint64_t pool_size(void)
+{
+	const char *e = getenv("YDK_GPU_POOL_MB");
+	uint64_t mb = e ? strtoull(e, NULL, 10) : 0;
+	return mb > 65536 ? 0 : (mb & ~1ull) << 20; /* 2 MB の倍数 */
+}
+
 int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 {
 	/* ライブラリの既定の置き場は C: の利用者のフォルダ。DLL の隣にする (C: に置かない) */
@@ -549,6 +567,18 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 	if (!getenv("REIMS_VGPU_MEMORY_BUDGET_MB")) {
 		SetEnvironmentVariableA("REIMS_VGPU_MEMORY_BUDGET_MB", "1024");
 		_putenv_s("REIMS_VGPU_MEMORY_BUDGET_MB", "1024");
+	}
+	/*
+	 * プールを出す時は、この exe の横の reims_vgpu_c.dll (パッチ 0002 入り。tools/install-arm.ps1 が置く) があればそちらを読む。
+	 * --gpu の DLL は x86_64 だけの起動と同じものなので、替えない。キャッシュの置き場 (上) は同じ
+	 */
+	char own[MAX_PATH + 32];
+	DWORD ol = pool_size() ? GetModuleFileNameA(NULL, own, MAX_PATH) : 0;
+	char *os = ol && ol < MAX_PATH ? strrchr(own, '\\') : NULL;
+	if (os) {
+		strcpy(os + 1, "reims_vgpu_c.dll");
+		if (GetFileAttributesA(own) != INVALID_FILE_ATTRIBUTES)
+			dll = own;
 	}
 	double c0 = commit_mb();
 	HMODULE lib = LoadLibraryExA(dll, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -581,6 +611,11 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 		snprintf(err, errlen, "BAR 0 (物理番地 %#llx) を置けない", (unsigned long long)bars.bar0_pa);
 		return -1;
 	}
+	/* Shared pool: BAR 0 の後ろの次の 1 GiB の境目から */
+	uint64_t pool_len = pool_size(), pool_pa = bars.bar0_pa + REGION_SIZE;
+	void *pool = pool_len ? physmem_add_device(pool_pa, pool_len) : NULL;
+	if (pool_len && !pool)
+		eprintf("ydkd-xnu: GPU: Shared pool (%llu MB) を置けないので、出さずに続ける\n", (unsigned long long)(pool_len >> 20));
 	cfg_reset();
 
 	/* ゲストの RAM の表: 区画ごとに physmap のビューとセクション */
@@ -607,7 +642,7 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 	cb.cursor_show = on_cursor_show;
 	cb.cursor_move = on_cursor_move;
 	static struct rvg_config c;
-	c.struct_size = sizeof c;
+	c.struct_size = pool ? sizeof c : offsetof(struct rvg_config, pool_host_address);
 	c.callbacks = &cb;
 	c.memory_map = &map;
 	c.memory_files = mf;
@@ -656,10 +691,24 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 	}
 	c.region_host_address = region;
 	c.region_length = REGION_SIZE;
+	if (pool) {
+		c.pool_physical_address = pool_pa;
+		c.pool_physical_length = pool_len;
+		c.pool_host_address = pool;
+	}
 	LARGE_INTEGER f, t0, t1;
 	QueryPerformanceFrequency(&f);
 	QueryPerformanceCounter(&t0);
 	rvg_status st = p_create(&c, &dev);
+	if (st != 0 && pool) {
+		/* パッチ 0002 の無い DLL は断る (プールの callback が無い)。プール無しで作り直す */
+		eprintf("ydkd-xnu: GPU: Shared pool 付きでは装置を作れない: %d (%s)。出さずに作り直す\n", st, p_status_message(st));
+		pool = NULL;
+		c.struct_size = offsetof(struct rvg_config, pool_host_address);
+		c.pool_physical_address = c.pool_physical_length = 0;
+		c.pool_host_address = NULL;
+		st = p_create(&c, &dev);
+	}
 	QueryPerformanceCounter(&t1);
 	if (st != 0) {
 		snprintf(err, errlen, "装置を作れない: %d (%s)", st, p_status_message(st));
@@ -678,6 +727,9 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 		snprintf(err, errlen, "ライブラリが region を自分で取った (パッチの当たっていない DLL)");
 		return -1;
 	}
+	if (pool)
+		eprintf("ydkd-xnu: GPU: Shared pool %llu MB、物理番地 %#llx、%p\n", (unsigned long long)(pool_len >> 20),
+			(unsigned long long)pool_pa, pool);
 	if (hostfb_enabled())
 		CloseHandle(CreateThread(NULL, 0, display_main, NULL, 0, NULL));
 	return 0;

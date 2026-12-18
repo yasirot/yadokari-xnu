@@ -14,6 +14,9 @@
 #include <mach/machine.h>
 #include <mach/mach_types.h>
 #include <sys/user.h>
+#include <sys/vnode.h>
+#include <sys/uio.h>
+#include <sys/kauth.h>
 
 /*
  * exec したプロセスか (p_flag の P_EXEC。kern_exec.c が exec で立て、fork の子は受け継がない。kern_fork.c の forkproc)。
@@ -26,6 +29,18 @@ ydk_proc_did_exec(void *p)
 	return p != NULL && (((struct proc *)p)->p_flag & P_EXEC) != 0;
 }
 
+/*
+ * ファイルの頭 len バイト (user_ydk.c の ydk_a64_exec_ok が、arm64 だけの実行ファイルか見分けるため)。読めれば 0
+ */
+int ydk_vnode_read_head(void *vp, void *buf, int len);
+int
+ydk_vnode_read_head(void *vp, void *buf, int len)
+{
+	int resid = 0;
+	int e = vn_rdwr(UIO_READ, (struct vnode *)vp, (caddr_t)buf, len, 0, UIO_SYSSPACE, 0, vfs_context_ucred(vfs_context_current()),
+	    &resid, current_proc());
+	return e == 0 && resid == 0 ? 0 : -1;
+}
 /* 親の pid (p_ppid。replay_ydk.c の fork の子の先置きの鍵) */
 int ydk_proc_ppid(void *p);
 int
