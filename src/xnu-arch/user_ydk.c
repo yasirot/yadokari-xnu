@@ -1049,6 +1049,37 @@ a64_thin_user(struct vnode *vp)
  * amfid を x86_64 にしても、amfid が起動の途中で notifyd に聞き (os_log_create → notify_register_check)、arm64 の notifyd は同じ所で amfid を
  * 待つので輪になる。これだけでは足りない (ubc_subr.c の上の amfid を通さない道を作る。internal/design/arm64.md の段 6)
  */
+/* 今の exec が pid 1 (init、launchd) のものか */
+static bool
+a64_init_exec(void)
+{
+	extern int proc_pid(struct proc *p);
+	struct proc *p = get_bsdtask_info(current_task());
+	return p != NULL && proc_pid(p) == 1;
+}
+
+static const char *a64_dsc_dir(void);
+/* arm64e の共有キャッシュが見えるか (ydk_a64_dsc が無ければ、ふつうの置き場 (小さな環境の --hostdir) にあるとみなす) */
+static bool
+a64_dsc_visible(void)
+{
+	extern int vnode_lookup(const char *path, int flags, struct vnode **vpp, void *ctx);
+	extern int vnode_put(struct vnode *vp);
+	extern void *vfs_context_kernel(void);
+	const char *dir = a64_dsc_dir();
+	if (dir == NULL) {
+		return true;
+	}
+	char path[300];
+	struct vnode *c = NULL;
+	if ((size_t)snprintf(path, sizeof(path), "%s/dyld_shared_cache_arm64e", dir) >= sizeof(path) ||
+	    vnode_lookup(path, 0, &c, vfs_context_kernel()) != 0) {
+		kprintf("ydk_a64: %s が見えないので、pid 1 を x86_64 で起こす\n", path);
+		return false;
+	}
+	vnode_put(c);
+	return true;
+}
 static bool
 a64_is_sys(struct vnode *vp, bool agents, bool daemons)
 {
@@ -1180,9 +1211,22 @@ ydk_a64_exec_ok(struct vnode *vp)
 		p = *e != 0 ? e + 1 : e;
 	}
 	bool amfid = strcmp(name, "amfid") == 0;
+	/*
+	 * apfs_boot_util も @daemons に入れない: arm64 の版は起動の mount-phase-1 で Apple silicon にしかない xART のボリュームを付けに
+	 * 行き、無いと abort する (launchd の boot task が落ちて panic。2026-12-19)。arm64 の launchd の下でも、共有キャッシュは pid 1 の
+	 * 前から見えるので、名指しで外さないと arm64 になる
+	 */
+	bool hwboot = strcmp(name, "apfs_boot_util") == 0;
 	vnode_putname(name);
 	if (no) {
 		return false;
+	}
+	if (ok && a64_init_exec()) {
+		/*
+		 * launchd (pid 1、2026-12-18): 名指しでも、arm64e の共有キャッシュが見えない時は x86_64 のまま (pid 1 の dyld が
+		 * キャッシュを使えないと、起動が panic で止まる)。置き場は起動の前に付ける (hostfs_ydk.c の ydk_hostfs_a64_boot)
+		 */
+		return a64_dsc_visible();
 	}
 	if (ok || (apps && a64_is_app(vp))) {
 		return true;
@@ -1190,7 +1234,54 @@ ydk_a64_exec_ok(struct vnode *vp)
 	if (apps && a64_thin_user(vp)) {
 		return true;
 	}
-	return (agents || daemons) && !amfid && a64_is_sys(vp, agents, daemons);
+	return (agents || daemons) && !amfid && !hwboot && a64_is_sys(vp, agents, daemons);
+}
+/*
+ * パッチ 0058 (kern_exec.c の posix_spawn の binpref) から: arm64 のプロセス (launchd など) が子に arm64 を頼んでも、ydk_a64_ok で
+ * arm64 にすると決まっていないプログラムには、この機械の型 (x86_64) を頼んだことにする。名指しのものは、その前に arm64 を取る
+ * (パッチ 0050)。これが無いと、arm64 の launchd の子は、名指しに関わらず両方入りなら全部 arm64 になり (パッチ 0048 は頼まれた
+ * arm64 を取る)、x86_64 だけのもの (displaypolicyd など) は EBADARCH で起きない
+ */
+void ydk_a64_binpref(int *pref, int *subpref, struct vnode *vp);
+void
+ydk_a64_binpref(int *pref, int *subpref, struct vnode *vp)
+{
+	if (*pref != CPU_TYPE_ARM64 || !ydk_a64_on() || ydk_a64_exec_ok(vp)) {
+		return;
+	}
+	static int said;
+	if (said < 8) {
+		said++;
+		extern int proc_pid(struct proc *p);
+		struct proc *p = get_bsdtask_info(current_task());
+		const char *name = vp ? vnode_getname(vp) : NULL;
+		kprintf("ydk_a64: pid %d の arm64 の binpref を x86_64 に読み替えた (%s)\n", p ? proc_pid(p) : -1, name ? name : "?");
+		if (name) {
+			vnode_putname(name);
+		}
+	}
+	*pref = CPU_TYPE_X86_64;
+	*subpref = CPU_SUBTYPE_ANY;
+}
+/*
+ * パッチ 0058 (mac_base.c の __mac_syscall) から: arm64 のプロセスの __mac_syscall に、方針より先に答える。答えたら 1。
+ *   AMFI 101: trust cache を読み込む (libignition の amfi_load_trust_cache。launchd の dyld が OS の cryptex を graft する前に呼ぶ)。
+ *   Apple silicon の AMFI にだけあり、Intel の AMFI は ENOSYS で、x86_64 の libignition は呼ばずに graft する。この機械の
+ *   cryptex のコードの署名は、x86_64 の時と同じく AMFI が確かめるので、読み込んだことにして 0 を返す
+ */
+bool ydk_a64_self(void);
+int ydk_a64_mac_syscall(struct proc *p, const char *policy, int call, uint64_t arg, int *err);
+int
+ydk_a64_mac_syscall(struct proc *p, const char *policy, int call, uint64_t arg, int *err)
+{
+	(void)arg;
+	if (!ydk_a64_on() || strcmp(policy, "AMFI") != 0 || call != 101 || !ydk_a64_self()) {
+		return 0;
+	}
+	extern int proc_pid(struct proc *p);
+	kprintf("ydk_a64: pid %d の AMFI 101 (trust cache の読み込み) に、読み込んだと答えた (Intel の AMFI には無い)\n", proc_pid(p));
+	*err = 0;
+	return 1;
 }
 /* 今のプロセスが arm64 か */
 bool ydk_a64_self(void);
@@ -1222,6 +1313,13 @@ a64_dsc_dir(void)
 	}
 	return got > 0 ? dir : NULL;
 }
+/* hostfs_ydk.c から (起動の前に置き場を付ける) */
+const char *ydk_a64_dsc_dir(void);
+const char *
+ydk_a64_dsc_dir(void)
+{
+	return ydk_a64_on() ? a64_dsc_dir() : NULL;
+}
 #define A64_DSC_NAME "dyld_shared_cache_arm64e"
 #define A64_GPU_DIR "/Library/GPUBundles"
 #define A64_GPU_NAME "/reims-graphics.bundle"
@@ -1250,6 +1348,43 @@ ydk_a64_dsc_path(const char *path, char *out, size_t cap)
 	}
 	if (strcmp(rp, A64_ROSETTA_MARK) == 0 || strcmp(rp, A64_ROSETTA_RUNTIME) == 0) {
 		return out == NULL || strlcpy(out, A64_ROSETTA_AS, cap) < cap;
+	}
+	{
+		/*
+		 * launchd (pid 1) の arm64 の dyld の libignition は、OS の cryptex の manifest を、Apple silicon の形の名前
+		 * apticket.<target>.<nonce の slot (16 進)>.im4m で探す。この機械の target (x86legacyap) には slot が無く、Preboot に
+		 * あるのは x86_64 の libignition が探す apticket.<target>.im4m だけ。無いと「global の manifest が無い」で止まる
+		 * (secure boot level 3 は arm64 の版では "bogus")。arm64 のプロセスには、slot の付いた名前を付かない名前に読み替える
+		 */
+		const char *b = rp;
+		for (const char *p = rp; *p != 0; p++) {
+			if (*p == '/') {
+				b = p + 1;
+			}
+		}
+		size_t bl = strlen(b);
+		if (bl > 14 && strncmp(b, "apticket.", 9) == 0 && strcmp(b + bl - 5, ".im4m") == 0) {
+			const char *e = b + bl - 5, *d = e;
+			while (d > b + 9 && d[-1] != '.') {
+				d--;
+			}
+			bool hex = d < e && d > b + 10;
+			for (const char *p = d; p < e && hex; p++) {
+				hex = (*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'F') || (*p >= 'a' && *p <= 'f');
+			}
+			if (hex && ydk_a64_self()) {
+				if (out == NULL) {
+					return true;
+				}
+				size_t head = (size_t)(d - 1 - rp); /* "." の前まで (target の終わり) */
+				if (head + 6 > cap) {
+					return false;
+				}
+				memcpy(out, rp, head);
+				strlcpy(out + head, ".im4m", cap - head);
+				return true;
+			}
+		}
 	}
 	const size_t gd = sizeof(A64_GPU_DIR) - 1, gn = sizeof(A64_GPU_NAME) - 1;
 	if (strncmp(path, A64_GPU_DIR A64_GPU_NAME, gd + gn) == 0 && (path[gd + gn] == 0 || path[gd + gn] == '/')) {

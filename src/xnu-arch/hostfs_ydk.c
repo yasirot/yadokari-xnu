@@ -2419,6 +2419,61 @@ ydk_hostfs_a64_early(void)
 }
 
 /*
+ * launchd を arm64 で起こす時 (internal/design/arm64.md の段 6): arm64e の共有キャッシュの置き場 (--a64 の共有) を、pid 1 の exec の
+ * 前に付ける (パッチ 0058 が bsd_init の load_init_program の直前に呼ぶ)。付け場所は起動の引数 ydk_a64_dsc のフォルダ。/Volumes の下
+ * (Data のフォルダ。まだ付いていない) なら何もせず、今までどおり Data が付いた直後に付ける (ydk_hostfs_a64_early)。そのほかは
+ * 封印したシステムのボリュームにもともとある空のフォルダ (Intel の macOS では何も付かない /System/Volumes/FieldServiceDiagnostic
+ * など) を使う。読むだけのボリュームなので作らない。付けたら後の /Volumes への付け直しはしない
+ */
+void ydk_hostfs_a64_boot(void);
+void
+ydk_hostfs_a64_boot(void)
+{
+	extern const char *ydk_a64_dsc_dir(void);
+	const char *dir = ydk_a64_dsc_dir();
+	if (!hfs_registered || dir == NULL || strncmp(dir, "/Volumes/", 9) == 0) {
+		return;
+	}
+	uint32_t count = hfs_share_count(), i;
+	for (i = 0; i < count; i++) {
+		if (strcmp(ydk_host->share_names[i], YDK_A64_SHARE) == 0) {
+			break;
+		}
+	}
+	if (i == count) {
+		kprintf("hostfs: --a64 の共有が無いので %s に付けない\n", dir);
+		return;
+	}
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t vp;
+	int err = vnode_lookup(dir, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
+	if (err == 0) {
+		if (!vnode_isdir(vp) || vnode_isvroot(vp) || vnode_mountedhere(vp) != NULL) {
+			err = EBUSY;
+		} else if (!hfs_dir_empty(vp, ctx)) {
+			err = ENOTEMPTY;
+		}
+		vnode_put(vp);
+	}
+	if (err == ENOENT) {
+		err = hfs_kmkdir(dir, ctx); /* 小さな環境の RAM ディスクなど、書けるボリューム */
+	}
+	if (err == 0) {
+		lck_mtx_lock(&hfs_mount_mtx);
+		hfs_mount_share = i;
+		hfs_mount_local = 1;
+		err = kernel_mount("ydkhost", NULLVP, NULLVP, dir, NULL, 0,
+		    MNT_RDONLY | MNT_NOEXEC | MNT_NOSUID | MNT_NODEV | MNT_IGNORE_OWNERSHIP | MNT_DONTBROWSE,
+		    KERNEL_MOUNT_NOAUTH | KERNEL_MOUNT_PERMIT_UNMOUNT, ctx);
+		if (err == 0) {
+			OSBitOrAtomic(1u << i, &hfs_early_mask);
+		}
+		lck_mtx_unlock(&hfs_mount_mtx);
+	}
+	kprintf("hostfs: --a64 の共有を pid 1 の前に %s に付けた → %d%s\n", dir, err,
+	    err == EBUSY ? " (もう何かが付いている)" : err == ENOTEMPTY ? " (空でないフォルダ。被せない)" : "");
+}
+/*
  * macf_ydk.c から: loginwindow の exec のたびに呼ばれる。共有があって、まだ付けていなければ、3 秒後に付ける
  * (Data のボリュームと /Volumes ができた後。check_signature の中では付けない)
  */

@@ -106,10 +106,16 @@ ydk_code_page_patch(uint32_t pn, uint64_t fileoff, uint64_t filesize, struct vno
 	if (ydk_host->page_patch == NULL) {
 		return;
 	}
+	/*
+	 * 今のプロセスが arm64 でも、x86_64 のコードのページは書き換える。arm64 の launchd が posix_spawn で起こす x86_64 の子の
+	 * exec の中では、子の dyld のページが親 (arm64) の名で確かめられる。前はここで飛ばしていたので、そのページが書き換えの
+	 * ないまま置かれ、子の syscall (dyld の pread) が Windows へ行った (2026-12-18、internal/design/arm64.md の launchd の段)。
+	 * 書き換えの表はホストが x86_64 のコードを読んで作ったもので、中身 (ハッシュ) の合うページにしか当たらない。arm64 の
+	 * コードのページ (fat の arm64 の部分を含む) は表に無いので、今までどおり書き換わらない (同じ 16 KB のほかのページの署名を
+	 * 守る。パッチ 0049)。表に無い syscall の形の知らせは、arm64 のプロセスの時は出さない (arm64 の命令の並びに偶然ある)
+	 */
 	extern bool ydk_a64_self(void);
-	if (ydk_a64_self()) {
-		return; /* arm64 のコードに書き換える命令は無い。書き換えると、同じ 16 KB のほかのページの署名が合わなくなる (パッチ 0049) */
-	}
+	bool a64 = ydk_a64_self();
 	if (vp != NULL && ydk_hostfs_vnode(vp)) {
 		return; /* hostFS のファイルは書き換えない (Windows のファイルに書き戻されうる。macf_ydk.c が実行の形の写しを断る) */
 	}
@@ -124,7 +130,7 @@ ydk_code_page_patch(uint32_t pn, uint64_t fileoff, uint64_t filesize, struct vno
 			ydk_band_rewritten((uint64_t)pn << 12); /* band_ydk.c: このページは書き換え済み (実行してよい中身) */
 		}
 	}
-	if (r == -2 && vp) {
+	if (r == -2 && vp && !a64) {
 		uint64_t key = filesize ^ (fileoff << 20);
 		for (unsigned i = 0; i < ydk_nmiss && i < YDK_MISS_LOG; i++) {
 			if (ydk_miss_seen[i] == key) {
