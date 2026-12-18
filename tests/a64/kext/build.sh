@@ -28,7 +28,10 @@ VT=$R/build/a64/vtables.json
 if [ ! -s "$VT" ]; then
 	K=$R/download/work/kdk-kernels/System/Library/Kernels
 	python3 -I "$R/tools/a64vtables.py" "$K/kernel.release.t8103" "$K/kernel.release.t8103.dSYM/Contents/Resources/DWARF/kernel.release.t8103" \
-		/root/yx/build/xnu.dylib --kext "$R/build/play-a64/gfx-kexts/IOSurface.kext/Contents/MacOS/IOSurface" -o "$VT"
+		/root/yx/build/xnu.dylib --kext "$R/build/play-a64/gfx-kexts/IOSurface.kext/Contents/MacOS/IOSurface" \
+		--kext "$R/build/play-a64/gfx-kexts/IOGraphicsFamily.kext/IOGraphicsFamily" \
+		--kext "$R/download/work/kdk-armdisp/System/Library/Extensions/IOPCIFamily.kext/Contents/MacOS/IOPCIFamily" \
+		--kext "$R/download/work/kdk-armdisp/System/Library/Extensions/IOHIDFamily.kext/Contents/MacOS/IOHIDFamily" -o "$VT"
 fi
 python3 -I "$R/tools/a64kext.py" -o "$OUT/YdkA64K3.kext" -O "$OUT/obj/k3.o" -p "$R/tests/a64/kext/k3.plist" -s k3_start -t k3_stop --vt "$VT"
 # K3b: K3 (別の arm64 の kext) のクラスを継ぐ

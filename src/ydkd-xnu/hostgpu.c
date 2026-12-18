@@ -646,7 +646,16 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 	c.callbacks = &cb;
 	c.memory_map = &map;
 	c.memory_files = mf;
-	c.guest_arch = 0;
+	/*
+	 * YDK_GPU_GUEST_ARCH=arm64: 装置に arm64 のゲストとして答えさせる (RVG_GUEST_ARCH_ARM64)。ARM の WindowServer (ydk_a64 と
+	 * arm64e の ReimsGraphics の起動) で使う。arm64 の CoreAnimation は framebuffer fetch を自分の shader に組み込み、装置が
+	 * isFramebufferReadSupported を NO と答えると、メニューバーや vibrancy の所を黒く描く (reims の device_info.rs の lane_flags)。
+	 * arm64 のゲストには、Windows のホストでは Shared pool を出さない (reims の graphics.rs)。既定は x86-64 のまま
+	 */
+	const char *ga = getenv("YDK_GPU_GUEST_ARCH");
+	c.guest_arch = (ga && strcmp(ga, "arm64") == 0) ? 1 : 0;
+	if (c.guest_arch)
+		eprintf("ydkd-xnu: GPU: 装置は arm64 のゲストとして答える (YDK_GPU_GUEST_ARCH=arm64)\n");
 	uint64_t fpa;
 	uint32_t frb;
 	hostfb_info(&fpa, &disp_w, &disp_h, &frb);

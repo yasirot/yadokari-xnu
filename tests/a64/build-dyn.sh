@@ -21,9 +21,15 @@ for p in ${A64_DYN:-tstate cpuid recyc ttime tfsenum taudio}; do
 clang -target arm64-apple-macos13 -O1 -fno-stack-protector -fno-builtin -Wall -c tests/a64/$p.c -o $O/$p.o
 all=$(llvm-nm -u $O/$p.o | sed 's/^ *U *//; s/ *$//' | tr -d '\r')
 cf=$(echo "$all" | grep -E '^_k?CF' | tr '\n' ',' | sed 's/,$//; s/,/, /g' || true)
-sys=$(echo "$all" | grep -vE '^_k?CF' | tr '\n' ',' | sed 's/,$//; s/,/, /g' || true)
+mfb=$(echo "$all" | grep -E '^_k?IOMobileFramebuffer' | tr '\n' ',' | sed 's/,$//; s/,/, /g' || true)
+srf=$(echo "$all" | grep -E '^_k?IOSurface' | tr '\n' ',' | sed 's/,$//; s/,/, /g' || true)
+iok=$(echo "$all" | grep -E '^_IO(Service|Object|Connect|Registry|Iterator|MasterPort|MainPort)' | tr '\n' ',' | sed 's/,$//; s/,/, /g' || true)
+sys=$(echo "$all" | grep -vE '^_k?CF|^_k?IOMobileFramebuffer|^_k?IOSurface|^_IO(Service|Object|Connect|Registry|Iterator|MasterPort|MainPort)' | tr '\n' ',' | sed 's/,$//; s/,/, /g' || true)
 tbd $O/tbd/libSystem.tbd /usr/lib/libSystem.B.dylib "dyld_stub_binder${sys:+, $sys}"
 libs=$O/tbd/libSystem.tbd
+if [ -n "$iok" ]; then tbd $O/tbd/IOKit.tbd /System/Library/Frameworks/IOKit.framework/Versions/A/IOKit "$iok"; libs="$libs $O/tbd/IOKit.tbd"; fi
+if [ -n "$srf" ]; then tbd $O/tbd/IOSurface.tbd /System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface "$srf"; libs="$libs $O/tbd/IOSurface.tbd"; fi
+if [ -n "$mfb" ]; then tbd $O/tbd/IOMobileFramebuffer.tbd /System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/Versions/A/IOMobileFramebuffer "$mfb"; libs="$libs $O/tbd/IOMobileFramebuffer.tbd"; fi
 if [ -n "$cf" ]; then tbd $O/tbd/CoreFoundation.tbd /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation "$cf"; libs="$libs $O/tbd/CoreFoundation.tbd"; fi
 ld64.lld -arch arm64 -platform_version macos 13.0 13.0 $O/$p.o $libs -o $B/$p
 ls -l $B/$p

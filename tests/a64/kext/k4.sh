@@ -25,3 +25,17 @@ for i in range(struct.unpack_from('>I', b, 4)[0]):
         open(p, 'wb').write(b[fo:fo + sz])
 print('IOSurface.kext (x86_64 だけ) を', dst, 'に置いた')
 PY
+
+# reims の画面の本体の試し (ydkfb.cpp): family の IOMobileFramebuffer を継ぐ。仮の見出しと枠の名前の表は fbgen.py が作る
+D=$R/download/work/kdk-armdisp/System/Library/Extensions/IOMobileGraphicsFamily-DCP.kext/Contents/MacOS/IOMobileGraphicsFamily-DCP
+python3 -I "$R/tests/a64/kext/fbgen.py" "$K/Contents/MacOS/IOMobileGraphicsFamily" "$D" "$OUT/obj"
+L=/usr/lib/llvm-21/bin
+KF=/root/yx/build/xnu-dst/System/Library/Frameworks/Kernel.framework/Versions/A
+X=/root/yx/xnu
+"$L/clang" -xc++ -target arm64e-apple-macos26 -mkernel -fapple-kext -fptrauth-intrinsics -fptrauth-vtable-pointer-address-discrimination \
+	-fno-rtti -fno-exceptions -std=gnu++17 -O2 -g0 -Wall -Werror -Wno-framework-include-private-from-public -Wno-overloaded-virtual \
+	-DKERNEL -D__PTRAUTH_INTRINSICS__=1 -nostdinc -I"$OUT/obj" -I$KF/Headers -I$KF/PrivateHeaders -idirafter $X/osfmk -idirafter $X/bsd \
+	-idirafter $X/libkern -idirafter $X/EXTERNAL_HEADERS -idirafter /root/yx/host-inc \
+	-c "$R/tests/a64/kext/ydkfb.cpp" -o "$OUT/obj/ydkfb.o"
+python3 -I "$R/tools/a64kext.py" -o "$OUT/YdkReimsFB.kext" -O "$OUT/obj/ydkfb.o" -p "$R/tests/a64/kext/ydkfb.plist" -s ydkfb_start -t ydkfb_stop \
+	--vt "$R/build/a64/vtables.json" --arm-dep "$OUT/IOMobileGraphicsFamily.kext" | sed 's/)、/)\n  /g'

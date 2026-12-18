@@ -29,7 +29,7 @@ CPU_X86_64 = 0x01000007
 MH_OBJECT, MH_KEXT_BUNDLE = 1, 11
 LC_SEGMENT_64, LC_SYMTAB, LC_DYSYMTAB, LC_BUILD_VERSION = 0x19, 0x2, 0xB, 0x32
 LC_DYLD_CHAINED_FIXUPS = 0x80000034
-FIX_REBASE, FIX_BIND = 0, 1
+FIX_REBASE, FIX_BIND, FIX_BIND_ALT = 0, 1, 2  # FIX_BIND_ALT: 候補の取り込みを順に試し、無ければ kext の中の代わり (Graft の取り込み)
 DESC_MAGIC = 0x4B343641  # 'A64K'
 DESC_VERSION = 2
 DESC_SIZE = 192
@@ -57,6 +57,13 @@ class Image:
         self.start = None
         self.stop = None
         self.syms = []  # (image の中の位置, 名前): 定義した記号 (vtable の枠の名前に使う)
+        self.alts = []  # FIX_BIND_ALT の候補: (取り込みの番号の並び, 代わりの image の中の位置 か None)
+        self.graft = None  # Graft の manifest (__DATA,__graft) を読んだもの
+        self.graft_libs = []
+        self.code = []  # 命令のセクション (番地, 大きさ)
+        self.stubs = []  # 取り込みの関数への飛び石のセクション (__auth_stubs など。番地, 大きさ)
+        self.sret = set()  # 構造体を x8 で返す取り込み (呼ぶ所から見つけたもの。find_sret)
+        self.divs = {}  # 署名付きの直しの位置 → 区別の値 (vtable の枠の印。別の kext が名前の無い枠を探すのに使う)
         self.exports = []  # (image の中の位置, 名前): 外に見える記号 (別の arm64 の kext が取り込む。外枠は _a64k. を付けて書き出す)
 
     def imp(self, name):
@@ -165,6 +172,8 @@ def from_kext_bundle(m):
             while True:
                 v = struct.unpack_from("<Q", m, vm2file(a))[0]
                 auth, bind = v >> 63, (v >> 62) & 1
+                if auth:
+                    img.divs[a] = (v >> 32) & 0xFFFF
                 if bind:
                     add = 0 if auth else ((v >> 32) & 0x7FFFF)
                     if add & 0x40000:
@@ -188,7 +197,9 @@ def from_kext_bundle(m):
                 (img.inits if t == 9 else img.terms).append(rebase_at[a])
     allsyms = symbols_of(m, cmds)
     img.syms = [(x["value"], x["name"]) for x in allsyms if x["type"] & 0x0E == 0x0E and not x["type"] & 0xE0]
-    img.exports = [(x["value"], x["name"]) for x in allsyms if x["type"] & 0x0F == 0x0F and not x["type"] & 0xE0 and not x["type"] & 0x10]
+    # 外に見える記号と、C++ の名前のローカルの記号 (vtable の枠の関数。別の kext のクラスが親の枠として結ぶ)
+    img.exports = [(x["value"], x["name"]) for x in allsyms if x["type"] & 0x0E == 0x0E and not x["type"] & 0xE0
+                   and ((x["type"] & 0x01 and not x["type"] & 0x10) or x["name"].startswith("__Z"))]
     km = [x for x in allsyms if x["name"] == "_kmod_info" and x["type"] & 0x0E == 0x0E]
     if not km:
         die("_kmod_info が無い")
@@ -196,8 +207,272 @@ def from_kext_bundle(m):
     img.start, img.stop = rebase_at.get(k + KMOD_START), rebase_at.get(k + KMOD_STOP)
     if img.start is None:
         die("kmod_info の start が無い")
+    for s in sects:
+        if s["flags"] & 0xFF == 8 or s["sect"] in ("__auth_stubs", "__stubs"):
+            img.stubs.append((s["addr"], s["size"]))
+        elif s["flags"] & 0x80000000:
+            img.code.append((s["addr"], s["size"]))
+    for s in sects:
+        if s["seg"] == "__DATA" and s["sect"] == "__graft":
+            img.graft = read_graft(bytes(img.data[s["addr"]:s["addr"] + s["size"]]))
     return img
 
+
+def find_sret(img):
+    """
+    構造体を返す取り込みの関数を、呼ぶ所から見つける。arm64 は大きい構造体の戻り値の置き場所を x8 で渡し (呼ぶ側が直前に
+    x8 をスタックの番地にする)、x86_64 は隠れた第 1 引数で渡すので、実行時に引数をずらす (a64k の sret)。型は kext の
+    dSYM にしか無く、KDK にも無い kext がある (IOSurface など) ので、呼ぶ所の形で決める: 取り込みの飛び石を bl で呼ぶ所の
+    うち半分を超える所で、直前 (8 命令以内) に x8 を sp か x29 からの番地にして、その後 x8 を読み書きしていないもの
+    """
+    fixat = {f[0]: f for f in img.fix}
+
+    def u32(a):
+        return struct.unpack_from("<I", img.data, a)[0]
+
+    def adrp(w, pc):
+        imm = ((w >> 29) & 3) | (((w >> 5) & 0x7FFFF) << 2)
+        if imm & 0x100000:
+            imm -= 0x200000
+        return (pc & ~0xFFF) + (imm << 12)
+
+    stub_imps = {}
+    for a0, sz in img.stubs:
+        for a in range(a0, a0 + sz - 12, 4):
+            w0, w1, w2 = u32(a), u32(a + 4), u32(a + 8)
+            if w0 & 0x9F00001F != 0x90000011 or w1 & 0xFFC003FF != 0x91000231:  # adrp x17; add x17, x17, #off
+                continue
+            got = adrp(w0, a) + ((w1 >> 10) & 0xFFF)
+            f = fixat.get(got)
+            if not f:
+                continue
+            if f[1] == FIX_BIND:
+                stub_imps[a] = [img.imports[f[2]]]
+            elif f[1] == FIX_BIND_ALT:
+                stub_imps[a] = [img.imports[i] for i in img.alts[f[2]][0]]
+    votes = {}
+    for a0, sz in img.code:
+        for a in range(a0, a0 + sz, 4):
+            w = u32(a)
+            if w & 0xFC000000 != 0x94000000:
+                continue
+            off = w & 0x3FFFFFF
+            tgt = a + ((off - (1 << 26)) if off & (1 << 25) else off) * 4
+            if tgt not in stub_imps:
+                continue
+            hit = False
+            for k in range(1, 9):
+                p = a - 4 * k
+                if p < a0:
+                    break
+                v = u32(p)
+                if v & 0xFF8003FF in (0x910003E8, 0x910003A8, 0xD10003A8):  # add x8, sp|x29, #i / sub x8, x29, #i
+                    hit = True
+                    break
+                if v & 0xFC000000 in (0x94000000, 0x14000000) or v & 0xFFFFFC1F == 0xD63F0000 or \
+                        (v & 31) == 8 or ((v >> 5) & 31) == 8 or ((v >> 16) & 31) == 8:
+                    break  # 呼び出しか飛び先、または x8 を使う命令: そこで見るのをやめる
+            for n in stub_imps[tgt]:
+                h, c = votes.get(n, (0, 0))
+                votes[n] = (h + hit, c + 1)
+    img.sret = {n for n, (h, c) in votes.items() if h * 2 > c}
+    if img.sret:
+        print("a64kext: 構造体を x8 で返す取り込み (呼ぶ所の形から) %d: %s" % (len(img.sret), " ".join(sorted(img.sret)[:8])))
+
+
+# ---------- Graft の consumer (ref/reims-vgpu/guest/graft/docs/manifest.md の版 5) ----------
+# Graft は arm64 のゲストで、kext (consumer) が __DATA,__graft の manifest に書いた取り込みを実行時に結ぶ kext。この道具は同じ
+# manifest を読んで、Graft の代わりに読み込みの時に結ぶ (kxld と変換器が解く)。どの consumer にも同じに効く:
+#   - sites: consumer の中で取り込みを指す場所 (ビルドは manifest の後ろの placeholder を指させている)。候補の名前を順に試し
+#     (FIX_BIND_ALT)、どれも無ければ consumer の中の代わり (fallback)
+#   - vtables と fills: システムの kext のクラスを継ぐ consumer のクラスの vtable のうち、上書きしない枠。親の本物の関数を結ぶ
+#   - libraries: 依存に足す (OSBundleLibraries)
+#   - synthClasses (親の vtable が版で変わるクラスを実行時に組む): まだ扱わない (名前を出す)
+GRAFT_TABLES = ["strings", "libraries", "imports", "candidates", "sites", "classes", "slots", "vtables", "overrides", "segments",
+                "fills", "selectors", "synthOverrides", "synthClasses"]
+
+
+def read_graft(m):
+    magic, ver, size, hs = struct.unpack_from("<IIII", m, 0)
+    if magic != 0x54465247 or ver != 5:
+        die("Graft の manifest の形 %#x 版 %d は知らない (arm64e の版 5 だけ)" % (magic, ver))
+    t = {n: struct.unpack_from("<II", m, 16 + 8 * i) for i, n in enumerate(GRAFT_TABLES)}
+    so = t["strings"][0]
+
+    def st(x):
+        return m[so + x:m.index(b"\0", so + x)].decode() if x else ""
+
+    def rows(name, fmt):
+        o, c = t[name]
+        sz = struct.calcsize(fmt)
+        return [struct.unpack_from(fmt, m, o + sz * i) for i in range(c)]
+
+    g = {"libs": [st(r[0]) for r in rows("libraries", "<II")],
+         "imports": rows("imports", "<IIIIQ"),
+         "cands": [st(r[0]) for r in rows("candidates", "<I")],
+         "sites": rows("sites", "<QQqIBBH"),
+         "classes": [(st(r[0]), st(r[1]), r[2], r[3], r[4]) for r in rows("classes", "<IIIIIII")],
+         "vtables": rows("vtables", "<QIIIIII"),
+         "overrides": [r[0] for r in rows("overrides", "<I")],
+         "fills": [r[0] for r in rows("fills", "<IHBB")],
+         "synth": [(st(r[1]), st(r[2])) for r in rows("synthClasses", "<QIIIIIIII")],
+         "synthc": [(r[0], st(r[1]), st(r[2]), st(r[3]), r[5], r[7], r[8]) for r in rows("synthClasses", "<QIIIIIIII")],
+         "synthov": rows("synthOverrides", "<QIIHBBI"),
+         "sels": [st(r[0]) for r in rows("selectors", "<I")],
+         "gate": st(struct.unpack_from("<I", m, 16 + 8 * len(GRAFT_TABLES))[0])}
+    return g
+
+
+def vcall_discs(code, base=0):
+    """
+    arm64e のコードの仮想関数の呼び出しから、vtable の枠のずれ → 署名の区別の値 (diversity) の組を拾う。呼び出しは
+    「x16 = 枠の番地 (ldr xN, [x16, #ずれ]! か、mov x17, #ずれ; add x16, x16, x17)、movk x16, #区別, lsl #48、blraa」の形
+    """
+    out = {}
+    pend = None
+    regs = {16}
+    for i in range(0, len(code) - 4, 4):
+        w = struct.unpack_from("<I", code, i)[0]
+        if pend is None:
+            regs = {16}
+        if w & 0xFFE00C00 == 0xF8400C00 and (w >> 5) & 31 == 16:  # ldr xN, [x16, #imm]!
+            imm = (w >> 12) & 0x1FF
+            pend = (imm - 512 if imm & 0x100 else imm, i)
+        elif w & 0xFF8003FF == 0x91000210:  # add x16, x16, #imm (lsl 12 も)
+            pend = (((w >> 10) & 0xFFF) << (12 if w & 0x400000 else 0), i)
+        elif w & 0xFFE0001F == 0xD2800011:  # movz x17, #imm
+            m17 = ((w >> 5) & 0xFFFF) << (16 * ((w >> 21) & 3))
+            w2 = struct.unpack_from("<I", code, i + 4)[0]
+            if w2 == 0x8B110210:  # add x16, x16, x17
+                pend = (m17, i)
+        elif w & 0xFFFFFFE0 == 0xAA1003E0 and pend:  # mov xM, x16 (枠の番地を別のレジスタに写す)
+            regs.add(w & 31)
+        elif w & 0xFFE00000 == 0xF2E00000 and pend and (w & 31) in regs and i - pend[1] <= 32:  # movk xR, #d, lsl #48
+            off = pend[0]
+            if off % 8 == 0 and off >= 0:
+                out.setdefault(off // 8, set()).add((w >> 5) & 0xFFFF)
+            pend = None
+    return out
+
+
+def method_key(name):
+    """マングルした名前からクラスを除いた残り (const の印、関数の名前と引数)。入れ子の名前でなければ None"""
+    if not name.startswith("__ZN"):
+        return None
+    i, k = 4, ""
+    while i < len(name) and name[i] in "KVr":
+        k += name[i]
+        i += 1
+    j = i
+    while j < len(name) and name[j].isdigit():
+        j += 1
+    if j == i:
+        return None
+    n = int(name[i:j])
+    return k + name[j + n:]
+
+
+def apply_graft(img, kern, deps):
+    """Graft の manifest どおりに、sites を取り込みに、vtable の上書きしない枠を親の本物の関数に結ぶ"""
+    g = img.graft
+    fixidx = {f[0]: i for i, f in enumerate(img.fix)}
+    nsite = 0
+    for off, ph, add, ii, width, opc, div in g["sites"]:
+        lib, first, cnt, flags, fb = g["imports"][ii]
+        names = g["cands"][first:first + cnt]
+        alt = ([img.imp(n) for n in names], None if fb == 0xFFFFFFFFFFFFFFFF else fb)
+        img.alts.append(alt)
+        rec = (off, FIX_BIND_ALT, len(img.alts) - 1, add)
+        if off in fixidx:
+            img.fix[fixidx[off]] = rec
+        else:
+            img.fix.append(rec)
+            fixidx[off] = len(img.fix) - 1
+        nsite += 1
+    # 親のクラスの arm64 の並び (依存の arm64 の kext のクラスか、カーネルのクラスの表)
+    depnames = {n2: names2 for _, _, cl, _, _ in deps for n2, names2, b2 in cl}
+    depdivs = {n2: dv for d in deps for n2, dv in d[4].items()}
+    nfill, miss = 0, []
+    fills, ovr = g["fills"], g["overrides"]
+    for ap, ci, slotcount, fo, oc, ff, fc in g["vtables"]:
+        cname, vsym, lib, isize, pslots = g["classes"][ci]
+        parent = depnames.get(vsym) or (kern.get(vsym[5:], {}) or {}).get("arm")
+        if not parent:
+            miss.append(cname)
+            continue
+        for k in fills[ff:ff + fc]:
+            if k >= len(parent) or parent[k].startswith("?"):
+                miss.append("%s[%d]" % (cname, k))
+                continue
+            p = ap + 8 * k
+            rec = (p, FIX_BIND, img.imp(parent[k]), 0)
+            if p in fixidx:
+                img.fix[fixidx[p]] = rec
+            else:
+                img.fix.append(rec)
+                fixidx[p] = len(img.fix) - 1
+            nfill += 1
+    # 合成クラス: 親の本物の並び (依存の arm64 の kext のクラス) を写し、上書きを名前 (selectors) で置く。名前の無い枠
+    # (親の純粋仮想) は、上書きの区別の値 (diversity) と、親の kext のコードの仮想関数の呼び出しから拾った枠ごとの区別の値で置く
+    discs = {}
+    for _, _, _, code, _ in deps:
+        if code:
+            for k, v in vcall_discs(code).items():
+                discs.setdefault(k, set()).update(v)
+    nsyn = []
+    for vto, cname, pname, sib, cap, fo, oc in g["synthc"]:
+        pv = depnames.get("__ZTV%d%s" % (len(pname), pname))
+        if not pv:
+            miss.append("%s(親 %s が無い)" % (cname, pname))
+            continue
+        if 2 + len(pv) > cap:
+            die("合成クラス %s: 親 %s の枠 %d が、%s の vtable の長さ %d に入らない" % (cname, pname, len(pv), cname, cap - 2))
+        lay = [("imp", n) for n in pv]
+        pkeys = {}
+        for k, n in enumerate(pv):
+            mk = method_key(n)
+            if mk:
+                pkeys.setdefault(mk, []).append(k)
+        placed, unplaced = 0, []
+        for impl, fs, sc, div, opc, fl, _ in g["synthov"][fo:fo + oc]:
+            sels = g["sels"][fs:fs + sc]
+            ks = [k for s in sels for k in pkeys.get(method_key(s) or "", [])]
+            pd = depdivs.get("__ZTV%d%s" % (len(pname), pname)) or []
+            if not ks:  # 名前の無い枠 (純粋仮想): 親の vtable の枠の区別の値で
+                ks = [k for k in range(len(pv)) if pv[k] == "___cxa_pure_virtual" and k < len(pd) and pd[k] == div]
+            if not ks:  # 親の kext のコードの仮想関数の呼び出しから拾った区別の値で
+                ks = [k for k, ds in discs.items() if div in ds and k < len(pv) and pv[k] == "___cxa_pure_virtual"]
+            if ks:
+                lay[ks[0]] = ("arm", impl)
+                placed += 1
+            elif fl & 1:
+                unplaced.append(sels[0])
+        for k in range(len(pv)):
+            if lay[k][0] == "imp" and lay[k][1] == "___cxa_pure_virtual":
+                unplaced.append("純粋仮想の枠 %d" % k)
+        if unplaced:
+            miss.append("%s の上書き %s を置けない" % (cname, " ".join(unplaced[:6])))
+        ap = vto + 16
+        for k in range(cap - 2):
+            p = ap + 8 * k
+            if k < len(lay):
+                rec = (p, FIX_BIND, img.imp(lay[k][1]), 0) if lay[k][0] == "imp" else (p, FIX_REBASE, 0, lay[k][1])
+                if p in fixidx:
+                    img.fix[fixidx[p]] = rec
+                else:
+                    img.fix.append(rec)
+                    fixidx[p] = len(img.fix) - 1
+            elif p in fixidx:
+                img.fix[fixidx[p]] = None  # 親の並びの後ろ: 枠でなくなる
+        nsyn.append("%s (親 %s の %d 枠、上書き %d)" % (cname, pname, len(pv), placed))
+    img.fix = [f for f in img.fix if f is not None]
+    g["synth"] = []
+    img.graft_libs = [l for l in g["libs"]]
+    if nsyn:
+        print("a64kext: Graft の合成クラス: " + "、".join(nsyn))
+    print("a64kext: Graft の manifest: 取り込みの場所 %d、親から埋めた vtable の枠 %d%s%s" % (
+        nsite, nfill, ("、埋められない " + " ".join(miss[:8])) if miss else "",
+        ("、まだ組まない合成クラス " + " ".join("%s(親 %s)" % s for s in g["synth"])) if g["synth"] else ""))
 
 # ---------- 入口 2: 自作の試験 kext (arm64e の MH_OBJECT) ----------
 
@@ -517,6 +792,10 @@ def build_vt(img, vt, deps=()):
             if f[1] == FIX_REBASE:
                 names.append(symat.get(f[3], "?"))
                 vals.append(("arm", f[3]))
+            elif f[1] == FIX_BIND_ALT:
+                ii = img.alts[f[2]][0][0]
+                names.append(img.imports[ii])
+                vals.append(("imp", ii))
             else:
                 names.append(img.imports[f[2]])
                 vals.append(("imp", f[2]))
@@ -545,7 +824,22 @@ def build_vt(img, vt, deps=()):
     # 3. 前から合う、いちばん長いカーネルのクラス (推定。純粋仮想の枠に新しい仮想関数が重なると誤ることがある)
     # どれも無ければ、kext の中だけの C++ のクラス (x86_64 は使わない)。写しを作らない
     base, how = {}, {}
+    depnames = {n2: names2 for n2, names2, b2 in deps}
+    for n2, names2, b2 in deps:
+        base.setdefault(n2, b2)
+    # 依存の kext のクラスの gMetaClass を取り込んでいる (OSDefineMetaClassAndStructors で親に渡している) なら、それが親
     for vtoff, n, names, vals in vts:
+        if n in how or n.endswith("9MetaClassE"):
+            continue
+        best = None
+        for n2, names2 in depnames.items():
+            if "__ZN%s10gMetaClassE" % n2[5:] in imps and len(names2) <= len(names) and (best is None or len(names2) > best[1]):
+                best = (n2, len(names2))
+        if best:
+            base[n], how[n] = base[best[0]], "依存の " + best[0][5:]
+    for vtoff, n, names, vals in vts:
+        if n in how:
+            continue
         best = None
         for key, c in kern.items():
             a = c["arm"]
@@ -558,10 +852,6 @@ def build_vt(img, vt, deps=()):
                 best = (key, len(a))
         if best:
             base[n], how[n] = best[0], "gMetaClass"
-    # 依存する arm64 の kext のクラス (--arm-dep): (名前, arm64 の枠の名前, 親のカーネルのクラス)
-    for n2, names2, b2 in deps:
-        base.setdefault(n2, b2)
-    depnames = {n2: names2 for n2, names2, b2 in deps}
     for _ in range(4):
         for vtoff, n, names, vals in vts:
             if n in base and how.get(n) is not None:
@@ -588,6 +878,30 @@ def build_vt(img, vt, deps=()):
                 best = (key, (len(a), h))
         if best:
             base[n], how[n] = best[0], "推定"
+    # 依存の kext のクラスの子: 上書きしていない枠 (取り込みの bind) は、親の本物の枠の関数に付け替える。仮の宣言 (非公開の
+    # 見出しの代わりに枠の数だけ合わせたもの) で書いた子クラスでも、親が上書きした関数 (start など) が正しく入るように
+    for vtoff, n, names, vals in vts:
+        h = how.get(n) or ""
+        if not h.startswith("依存の "):
+            continue
+        pn = "__ZTV" + h[len("依存の "):]
+        pnames = depnames.get(pn)
+        if not pnames:
+            continue
+        nfix = 0
+        for k in range(min(len(pnames), len(names))):
+            if vals[k][0] != "imp" or names[k] == pnames[k] or pnames[k].startswith("?"):
+                continue
+            p = vtoff + 8 * k
+            f = fixat[p]
+            idx = img.imp(pnames[k])
+            img.fix[img.fix.index(f)] = (f[0], f[1], idx, f[3])
+            fixat[p] = img.fix[img.fix.index((f[0], f[1], idx, f[3]))]
+            names[k] = pnames[k]
+            vals[k] = ("imp", idx)
+            nfix += 1
+        if nfix:
+            print("a64kext: %s の枠 %d を親 %s の本物の関数に付け替えた" % (n[5:], nfix, pn[5:]))
     kx = []  # (vtable の番地点, 親のキー, arm64 の枠の名前, x86_64 の作り方, 名前, 決め方)
     internal = []
     for vtoff, n, names, vals in vts:
@@ -608,7 +922,9 @@ def build_vt(img, vt, deps=()):
         want |= class_keys_in(n)
         if n.startswith("__ZTV"):
             want.add(n[5:])
-    kc = sorted(k for k in want if k in kern)
+    # 表に載せるのは、カーネルのクラス全部と、取り込みに出てくる kext のクラス (x86_64 のオブジェクトの実際のクラスは、取り込みに
+    # 出てこないこともある: IOService::getPlatform() の IOPlatformExpert など。祖先の並びで見せると、その子の仮想関数の枠が無い)
+    kc = sorted(k for k in kern if k in want or not kern[k].get("kext"))
     for k in kc:
         img.imp("__ZTV" + k)  # x86_64 の本物の vtable の番地 (kxld が埋める)
     getmeta = [j for j, n in enumerate(kern["8OSObject"]["x86"]) if n.endswith("12getMetaClassEv")]
@@ -646,7 +962,8 @@ def build_vt(img, vt, deps=()):
     # 取り込む関数の印 (1 バイトずつ): 1 = this を返す (arm64 の Apple の ABI のコンストラクタ C1/C2 とデストラクタ D1/D2。
     # x86_64 は何も返さないので、変換器が呼んだ後で x0 を this に戻す)
     flags_off = strs_off + len(strs)
-    flags = bytes((1 if method_token(n) in ("C1", "C2", "D1", "D2") else 0) | (RET_KIND.get(rk.get(n), 0) << 4) for n in img.imports)
+    flags = bytes((1 if method_token(n) in ("C1", "C2", "D1", "D2") else 0) |
+                  (RET_KIND.get(rk.get(n) or ("sret" if n in img.sret else None), 0) << 4) for n in img.imports)
     body = struct.pack("<IIIIII", 0x31305456, len(kc), len(kx), getmeta[0], strs_off, flags_off) + kc_ent + kx_ent + arrays + strs + flags
     unpaired = sum(1 for k in kc for v in pair_slots(kern[k]["arm"], kern[k]["x86"]) if v < 0)
     info = ["%s (親 %s [%s]、arm64 %d 枠 → x86_64 %d 枠)" % (n[5:], b, h, len(names), len(recipe)) for _, b, names, recipe, n, h in kx]
@@ -658,7 +975,10 @@ def build_vt(img, vt, deps=()):
 # ---------- 外枠 (x86_64 の MH_OBJECT) ----------
 
 def write_wrapper(img, bid, ver, out_exe, vtblob=b""):
-    exps = sorted(set(img.exports))
+    # kext ごとに必ずある記号 (kmod_info と libkmod の入口) は書き出さない (二つ目の arm64 の kext で重なる)
+    boiler = {"_kmod_info", "__realmain", "__antimain", "__kext_apple_cc", "__start", "__stop", "___dso_handle"}
+    exps = sorted({n: o for o, n in img.exports if n not in boiler}.items(), key=lambda x: x[0])
+    exps = [(o, n) for n, o in exps]
     und0 = 1 + len(exps)  # 記号の表: 0 番が _kmod_info、続いて書き出す記号、その後が未定義
     names = []  # x86_64 の未定義の記号
     ydk = ["_ydk_a64k_start", "_ydk_a64k_stop", "_ydk_a64k_init", "_ydk_a64k_fini"]
@@ -672,12 +992,20 @@ def write_wrapper(img, bid, ver, out_exe, vtblob=b""):
         reg = 0x15 if target in ydk[:2] else 0x3D  # lea rdx (start と stop の 3 つ目の引数) か lea rdi
         text += bytes([0x48, 0x8D, reg]) + b"\0" * 4 + bytes([0xE9]) + b"\0" * 4
         text += b"\xCC" * 4
+    # 候補の表 (FIX_BIND_ALT。初期化と後始末の並びの後ろ): [数, 取り込みの番号..., 代わりの位置の下 32 ビット, 上 32 ビット] を u32 で
+    altw, altpos = [], []
+    for ims, fb in img.alts:
+        altpos.append(len(altw))
+        v = 0xFFFFFFFFFFFFFFFF if fb is None else fb
+        altw += [len(ims)] + ims + [v & 0xFFFFFFFF, v >> 32]
     fix = bytearray()
     for off, kind, idx, val in img.fix:
-        fix += struct.pack("<IIIIq", off, kind, idx, 0, val)
+        dv = img.divs.get(off)
+        fix += struct.pack("<IIIIq", off, kind, altpos[idx] if kind == FIX_BIND_ALT else idx, 0 if dv is None else 0x10000 | dv, val)
     ent_off = len(fix)
     for v in img.inits + img.terms:
         fix += struct.pack("<Q", v)
+    fix += struct.pack("<%dI" % len(altw), *altw)
     strs = b"".join(n.encode() + b"\0" for n in img.imports)
     secs = [  # (seg, sect, 中身, align, flags)
         ("__TEXT", "__text", text, 4, 0x80000400),
@@ -825,7 +1153,28 @@ def load_arm_dep(path):
             vt_off, kc, n, recipe, narm, name, names_off = struct.unpack_from("<IIIIIII", v, 24 + 20 * nkc + 28 * i)
             names = [st(x) for x in struct.unpack_from("<%dI" % narm, v, names_off)]
             classes.append((st(name), names, keys[kc]))
-    return pl["CFBundleIdentifier"], exports, classes
+    s = sects.get("__a64k_img")
+    code = b[s["off"]:s["off"] + s["size"]] if s else b""
+    # 直しの表の区別の値 (署名付きの枠)。クラスごとに、枠の番号 → 区別の値
+    divs = {}
+    fs = sects.get("__a64k_fix")
+    dsec = sects.get("__data")
+    if fs and dsec:
+        nfix = struct.unpack_from("<I", b, dsec["off"] + 200 + 60)[0]
+        for i in range(nfix):
+            off, kind, idx, pad, val = struct.unpack_from("<IIIIq", b, fs["off"] + 24 * i)
+            if pad & 0x10000:
+                divs[off] = pad & 0xFFFF
+    cdivs = {}
+    if s2 := sects.get("__a64k_vt"):
+        v = b[s2["off"]:s2["off"] + s2["size"]]
+        if v:
+            magic, nkc, nkx, getmeta, strs, flags = struct.unpack_from("<IIIIII", v, 0)
+            for i in range(nkx):
+                vt_off, kc, n, recipe, narm, name, names_off = struct.unpack_from("<IIIIIII", v, 24 + 20 * nkc + 28 * i)
+                nm = v[strs + name:v.index(b"\0", strs + name)].decode()
+                cdivs[nm] = [divs.get(vt_off + 8 * k) for k in range(narm)]
+    return pl["CFBundleIdentifier"], exports, classes, code, cdivs
 
 
 def main():
@@ -838,6 +1187,7 @@ def main():
     ap.add_argument("--vt", help="tools/a64vtables.py の表 (C++ の kext の時に要る)")
     ap.add_argument("--drop-lib", action="append", default=[], help="OSBundleLibraries から外す依存 (x86_64 に無い kext。何度でも)")
     ap.add_argument("--arm-dep", action="append", default=[], help="依存する arm64 の kext の外枠 (この道具が作ったもの。何度でも)")
+    ap.add_argument("--add-lib", action="append", default=[], help="OSBundleLibraries に足す依存 (bundle id=版。Graft などが実行時に結んでいた kext を、kxld に解かせる)")
     ap.add_argument("kext", nargs="?")
     a = ap.parse_args()
     if a.O:
@@ -867,25 +1217,52 @@ def main():
     if os.path.isdir(a.o):
         shutil.rmtree(a.o)
     os.makedirs(os.path.join(a.o, "Contents", "MacOS"))
+    deps = [load_arm_dep(p) for p in a.arm_dep]
+    if img.graft:
+        if not a.vt:
+            die("Graft の consumer には --vt (tools/a64vtables.py の表) が要る")
+        with open(a.vt) as f:
+            apply_graft(img, json.load(f)["classes"], deps)
+        for lib in img.graft_libs:
+            if lib not in pl.setdefault("OSBundleLibraries", {}):
+                pl["OSBundleLibraries"][lib] = "1.0"
+                print("a64kext: Graft の manifest のライブラリ %s を依存に足した" % lib)
     libs = pl.get("OSBundleLibraries", {})
     for lib in a.drop_lib:
         if libs.pop(lib, None) is not None:
             print("a64kext: 依存 %s を外した (その記号は解けないまま。呼べば止まる)" % lib)
+    for lib in a.add_lib:
+        k, _, v = lib.partition("=")
+        libs[k] = v or "1.0"
+        print("a64kext: 依存 %s (%s) を足した" % (k, libs[k]))
+    pl["OSBundleLibraries"] = libs
+    # Graft (arm64 のゲストで kext の記号を実行時に結ぶ kext) の起動の門: 結び終えると装置に <bundle id>.graft-bound を置き、
+    # personality は IOPropertyMatch でそれを待つ。この外枠では kxld と変換器が読み込みの時に結び終えているので、門を外す
+    for pn, pv in (pl.get("IOKitPersonalities") or {}).items():
+        pm = pv.get("IOPropertyMatch")
+        if isinstance(pm, dict):
+            gone = [k for k in pm if k.endswith(".graft-bound")]
+            for k in gone:
+                del pm[k]
+            if gone:
+                print("a64kext: personality %s の Graft の門 (%s) を外した" % (pn, ", ".join(gone)))
+            if not pm:
+                del pv["IOPropertyMatch"]
     pl["CFBundleExecutable"] = exe
     pl["YDKA64Wrapped"] = True
     with open(os.path.join(a.o, "Contents", "Info.plist"), "wb") as f:
         plistlib.dump(pl, f)
-    deps = [load_arm_dep(p) for p in a.arm_dep]
+    find_sret(img)
     vtblob, info = b"", []
     if any(n.startswith("__ZTV") for _, n in img.syms) or any(n.startswith("__ZTV") for n in img.imports):
         if not a.vt:
             die("C++ の kext には --vt (tools/a64vtables.py の表) が要る")
         with open(a.vt) as f:
-            vtblob, info, nkc, unp = build_vt(img, json.load(f), [c for _, _, cl in deps for c in cl])
+            vtblob, info, nkc, unp = build_vt(img, json.load(f), [c for _, _, cl, _, _ in deps for c in cl])
         print("a64kext: C++ のクラス %d (%s)。カーネルのクラスの表 %d (arm64 にしか無い枠 %d)" % (len(info), "、".join(info), nkc, unp))
     # 依存する arm64 の kext が書き出した記号は、_a64k. を付けた名前で取り込む (kxld がその kext の外枠から解く)
     ren = 0
-    for depid, exports, _ in deps:
+    for depid, exports, _, _, _ in deps:
         for i, n in enumerate(img.imports):
             if n in exports:
                 img.imports[i] = "_a64k." + n

@@ -512,7 +512,11 @@ ydk_devtree_build(uint32_t *len)
 	 * 足す (下。表が無ければ今までどおり子は 4 つ)
 	 */
 	uint64_t smbios_pa = ydk_host->smbios_kv != NULL ? smbios_place() : 0;
-	dt_node(7 + (serial_len != 0), 4 + (smbios_pa != 0));
+	/* arm64 のプロセスと kext を動かす時 (ydk_a64=1) だけ置く節 (下の /arm-io) */
+	uint32_t a64n = 0;
+	const char *a64v = cmd_arg("ydk_a64=", &a64n);
+	int a64 = a64v != NULL && a64n == 1 && a64v[0] == '1';
+	dt_node(7 + (serial_len != 0), 4 + (smbios_pa != 0) + (a64 ? 1 : 0));
 	dt_prop_str("name", "device-tree");
 	dt_prop("compatible", compat, compat_len);
 	dt_prop_str("model", model);
@@ -735,6 +739,17 @@ ydk_devtree_build(uint32_t *len)
 		}
 	}
 
+	/*
+	 * /arm-io (ydk_a64=1 の時だけ。子は置かない。x86_64 の Mac には無い): arm64 の画面の kext (IOMobileFramebuffer の子) は、ここに
+	 * device_type が display-subsystem の自分の節を付ける (reims の arm64e の ReimsGraphics、tests/a64/kext/ydkfb.cpp)。arm64 の
+	 * IOMobileFramebuffer.framework はその数だけ画面があると数え、その数の IOMobileFramebuffer のサービスを待つ
+	 * (iomfb_populate_all_display_infos)。画面の kext を載せなければ数は 0 で、何も待たない
+	 */
+	if (a64) {
+		dt_node(2, 0);                  /* /arm-io */
+		dt_prop_str("name", "arm-io");
+		dt_prop_str("device_type", "arm-io");
+	}
 	if (dt_overflow) {
 		return NULL;
 	}

@@ -36,6 +36,7 @@ extern void ydk_pmap_sync(pmap_t pmap, vm_map_offset_t start, vm_map_offset_t en
 #define A64K_VERSION 2u
 #define A64K_FIX_REBASE 0u
 #define A64K_FIX_BIND 1u
+#define A64K_FIX_BIND_ALT 2u
 #define A64K_NONE (~0ull)
 #define A64K_RET 4ull           /* arm64 から戻る印 (lr に置く。arm64 のコードにも x86_64 のコードにも無い番地) */
 #define A64K_STACK (64u * 1024)
@@ -230,6 +231,11 @@ static uint64_t a64k_pac(struct a64_cpu *c, unsigned op, uint64_t v, uint64_t mo
 
 /* CPU ごとの、いま動かしている arm64 の状態 (0 の近くに触った時に名指しする) */
 static struct a64_cpu *a64k_cur[64];
+/* 割り込みの中などで使う arm64 のスタックの控え (確保できない所のため。読み込みの時に作る) */
+#define A64K_POOL 16
+#define A64K_RUNSZ (sizeof(struct a64_cpu) + A64K_STACK)
+static uint8_t *a64k_pool[A64K_POOL];
+static uint32_t a64k_pool_used;
 /*
  * 解けなかった取り込み (x86_64 のカーネルにも依存の kext にも無い記号) には、記号ごとに別の「無い印」の番地を結ぶ:
  * 4 GB + (image の番号 << 16) + 取り込みの番号 * 4。呼ばれたり読み書きされたりしたら、その記号の名前を言って止める
@@ -268,14 +274,32 @@ a64k_bad_addr(uint64_t va)
 static bool
 a64k_run2(uint64_t pc, const uint64_t *args, int nargs, const uint64_t *stk, int nstk, uint64_t *ret, uint64_t *ret1)
 {
-	size_t sz = sizeof(struct a64_cpu) + A64K_STACK;
-	/* 割り込みの中や先取りを止めた所 (タイマーなどのコールバック) からも来るので、その時は待たずに取る */
+	size_t sz = A64K_RUNSZ;
+	/*
+	 * 割り込みの中や先取りを止めた所 (割り込みの filter、タイマーなどのコールバック) からも来る。そこでは確保できないので、
+	 * 読み込みの時に用意した控えから取る
+	 */
 	bool wait = ml_get_interrupts_enabled() && get_preemption_level() == 0;
-	uint8_t *mem = kalloc_data(sz, (wait ? Z_WAITOK : Z_NOWAIT) | Z_ZERO);
+	int slot = -1;
+	uint8_t *mem = NULL;
+	if (wait)
+		mem = kalloc_data(sz, Z_WAITOK | Z_ZERO);
+	else {
+		for (int i = 0; i < A64K_POOL && mem == NULL; i++) {
+			uint32_t old = __atomic_load_n(&a64k_pool_used, __ATOMIC_RELAXED);
+			if ((old & (1u << i)) == 0 && a64k_pool[i] != NULL &&
+			    __atomic_compare_exchange_n(&a64k_pool_used, &old, old | (1u << i), false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+				slot = i;
+				mem = a64k_pool[i];
+				memset(mem, 0, sizeof(struct a64_cpu));
+			}
+		}
+	}
 	if (mem == NULL) {
-		kprintf("ydk_a64k: arm64 のスタックを取れない (%s)\n", wait ? "待って" : "待たずに");
+		kprintf("ydk_a64k: arm64 のスタックを取れない (%s)\n", wait ? "待って" : "待たずに。控えが全部使われている");
 		return false;
 	}
+	struct a64_cpu *prev = a64k_cur[cpu_number() & 63];
 	struct a64_cpu *c = (struct a64_cpu *)(void *)mem;
 	a64_init(c);
 	c->pac_hook = a64k_pac;
@@ -293,6 +317,12 @@ a64k_run2(uint64_t pc, const uint64_t *args, int nargs, const uint64_t *stk, int
 	for (;;) {
 		if (c->pc == A64K_RET)
 			break;
+		if (c->pc < 0x10000) {
+			struct a64k_desc *ld = NULL;
+			(void)a64k_in_arm(c->x[30], &ld);
+			panic("ydk_a64k: arm64 のコードが番地 %#llx を呼んだ (lr %#llx = %s の image+%#llx)", c->pc, c->x[30], ld ? ld->name : "?",
+			    ld ? c->x[30] - ld->img : 0ull);
+		}
 		if (c->pc >= A64K_MISS_BASE && c->pc < A64K_MISS_END)
 			a64k_missing(c->pc, "呼んだ");
 		if (!a64k_in_arm(c->pc, NULL)) {
@@ -312,7 +342,11 @@ a64k_run2(uint64_t pc, const uint64_t *args, int nargs, const uint64_t *stk, int
 	*ret = c->x[0];
 	if (ret1)
 		*ret1 = c->x[1];
-	kfree_data(mem, sz);
+	a64k_cur[cpu_number() & 63] = prev;
+	if (slot >= 0)
+		__atomic_fetch_and(&a64k_pool_used, ~(1u << slot), __ATOMIC_RELEASE);
+	else
+		kfree_data(mem, sz);
 	return ok;
 }
 
@@ -609,6 +643,10 @@ a64k_cxa_atexit(uint64_t fn, uint64_t arg, uint64_t dso)
 	return ok ? 0 : -1;
 }
 
+/* どのオブジェクトも属さない metaclass (OSString の。kext の provider や IOService の子は OSString ではない) を指す変数 */
+extern char a64k_osstring_meta[] __asm__("__ZN8OSString10gMetaClassE");
+static uint64_t a64k_never_meta;
+
 /* arm64 にしか無い記号の代わり (a64k_shims が名前で結ぶ) */
 static const int a64k_page_shift = 12; /* PAGE_SHIFT_CONST: arm64 の kext はページの大きさをこれで決める。x86_64 は 4 KB */
 
@@ -629,6 +667,16 @@ a64k_ptmf2ptf(uint64_t self, uint64_t ptr, uint64_t adj)
 	return *(const uint64_t *)(uintptr_t)(avt + ptr);
 }
 
+/*
+ * AppleARMFunction::withProvider(provider, name) (AppleARMPlatform): デバイスツリーの「function-名前」の性質から、SoC の機能の
+ * 呼び口を作る。x86_64 の機械にその機能は無いので、性質の無い時と同じに NULL を返す (呼んだ側は機能の無い機械として進む)
+ */
+static uint64_t
+a64k_no_armfunction(void)
+{
+	return 0;
+}
+
 static void
 a64k_shims(struct a64k_desc *d)
 {
@@ -646,6 +694,8 @@ a64k_shims(struct a64k_desc *d)
 			d->imp[i] = A64K_VA(&a64k_page_shift);
 		else if (strcmp(n, "__ZN15OSMetaClassBase9_ptmf2ptfEPKS_MS_FvvE") == 0)
 			d->imp[i] = A64K_VA(a64k_ptmf2ptf);
+		else if (strncmp(n, "__ZN16AppleARMFunction12withProvider", 36) == 0)
+			d->imp[i] = A64K_VA(a64k_no_armfunction);
 	}
 }
 
@@ -663,6 +713,10 @@ ydk_a64k_init(struct a64k_desc *d)
 	}
 	/* image の番号を先に取る (解けなかった記号の印の番地に入れる)。範囲もここで登録する */
 	lck_mtx_lock(&a64k_mtx);
+	for (int i = 0; i < A64K_POOL; i++) {
+		if (a64k_pool[i] == NULL)
+			a64k_pool[i] = kalloc_data(A64K_RUNSZ, Z_WAITOK | Z_ZERO);
+	}
 	int slot = -1;
 	for (int i = 0; i < A64K_IMAGES && slot < 0; i++) {
 		if (a64k_imgs[i].d == NULL)
@@ -706,7 +760,7 @@ ydk_a64k_init(struct a64k_desc *d)
 		kcimp = kalloc_data((size_t)d->nimp * sizeof(*kcimp), Z_WAITOK | Z_ZERO);
 		kcof = kalloc_data((size_t)(vh->nkc + 1) * sizeof(*kcof), Z_WAITOK | Z_ZERO);
 		const struct a64k_vt_kc *kc = (const struct a64k_vt_kc *)(const void *)(d->vt + sizeof(*vh));
-		unsigned nok = 0;
+		unsigned nok = 0, nnovt = 0;
 		lck_mtx_lock(&a64k_mtx);
 		a64k_getmeta_slot = vh->getmeta;
 		for (uint32_t i = 0; i < vh->nkc; i++) {
@@ -718,21 +772,61 @@ ydk_a64k_init(struct a64k_desc *d)
 				nok++;
 				kcimp[kc[i].imp] = k;
 			} else {
-				kprintf("ydk_a64k: %s: カーネルのクラス %s の vtable が無い (__ZTV%s の番地 %#llx)\n", d->name, key, key, sym);
+				nnovt++; /* カーネルの中だけのクラス (vtable を書き出していない。kext からは使えない) */
 			}
 		}
 		lck_mtx_unlock(&a64k_mtx);
-		kprintf("ydk_a64k: %s: カーネルのクラス %u のうち %u を arm64 の並びで見せる\n", d->name, vh->nkc, nok);
+		kprintf("ydk_a64k: %s: カーネルのクラス %u のうち %u を arm64 の並びで見せる (vtable を書き出していないもの %u)\n", d->name, vh->nkc, nok, nnovt);
 	}
-	/* 解けなかった記号には、記号ごとの「無い印」の番地を結ぶ (使われたら名前を言って止める) */
+	/*
+	 * 解けなかった記号には、記号ごとの「無い印」の番地を結ぶ (使われたら名前を言って止める)。ただし x86_64 に無いクラスの
+	 * metaClass (OSDynamicCast で「このクラスか」を確かめるための、metaclass を指す変数。AppleARMIODevice など arm64 の SoC の
+	 * クラス) は、どのオブジェクトも属さない metaclass を指す変数にする: 確かめは「違う」になって、そのクラスの無い機械と同じに進む
+	 */
+	unsigned never = 0;
 	for (uint32_t i = 0; i < d->nimp; i++) {
-		if (unres && d->imp[i] == unres && i != d->unres)
-			d->imp[i] = A64K_MISS_BASE + ((uint64_t)slot << 16) + (uint64_t)i * 4;
+		if (!unres || d->imp[i] != unres || i == d->unres)
+			continue;
+		const char *n = a64k_import_name(d, i);
+		size_t nl = strlen(n);
+		if (nl > 11 && strcmp(n + nl - 11, "9metaClassE") == 0) {
+			a64k_never_meta = A64K_VA(a64k_osstring_meta);
+			d->imp[i] = A64K_VA(&a64k_never_meta);
+			never++;
+			continue;
+		}
+		/*
+		 * 同じく gMetaClass (metaclass そのもの。親のクラスの印として、kext のクラスの metaclass が親を指す。postModLoad が
+		 * 親をたどる): どのオブジェクトも属さない metaclass そのものにする。そのクラスのオブジェクトを作れば、親の
+		 * コンストラクタ (解けない) で名前を言って止まる
+		 */
+		if (nl > 13 && strcmp(n + nl - 13, "10gMetaClassE") == 0) {
+			d->imp[i] = A64K_VA(a64k_osstring_meta);
+			never++;
+			continue;
+		}
+		d->imp[i] = A64K_MISS_BASE + ((uint64_t)slot << 16) + (uint64_t)i * 4;
 	}
+	if (never)
+		kprintf("ydk_a64k: %s: x86_64 に無いクラスの metaClass と gMetaClass %u を、どのオブジェクトも属さない metaclass にした\n", d->name, never);
+	/* 候補の表 (FIX_BIND_ALT。Graft の取り込み。初期化と後始末の並びの後ろ): [数, 取り込みの番号..., 代わりの位置 (下、上)] */
+	const uint32_t *alts = (const uint32_t *)(const void *)(d->ent + d->ninit + d->nterm);
 	for (uint32_t i = 0; i < d->nfix; i++) {
 		const struct a64k_fix *f = &d->fix[i];
 		uint64_t *p = (uint64_t *)(void *)(img + f->off);
-		if (f->kind == A64K_FIX_REBASE)
+		if (f->kind == A64K_FIX_BIND_ALT) {
+			const uint32_t *a = alts + f->idx;
+			uint64_t v = 0;
+			for (uint32_t j = 0; j < a[0] && v == 0; j++) {
+				uint64_t c = d->imp[a[1 + j]];
+				if (c != 0 && !(c >= A64K_MISS_BASE && c < A64K_MISS_END))
+					v = (kcimp != NULL && kcimp[a[1 + j]] != NULL) ? A64K_VA(kcimp[a[1 + j]]->armsh) : c;
+			}
+			uint64_t fb = (uint64_t)a[1 + a[0]] | ((uint64_t)a[2 + a[0]] << 32);
+			if (v == 0)
+				v = fb != A64K_NONE ? d->img + fb : d->imp[a[1]];
+			*p = v + (uint64_t)f->val;
+		} else if (f->kind == A64K_FIX_REBASE)
 			*p = d->img + (uint64_t)f->val;
 		else if (kcimp != NULL && kcimp[f->idx] != NULL)
 			*p = A64K_VA(kcimp[f->idx]->armsh) + (uint64_t)f->val;

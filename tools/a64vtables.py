@@ -281,15 +281,17 @@ def main():
     a = ap.parse_args()
     arm = Img(a.arm, a.armsym).vtables()
     x86 = Img(a.x86).vtables()
+    fromkext = set()
     for kp in a.kext:
         kv = kext_vtables(kp)
         n0 = len(arm)
         arm.update(kv.get("arm", {}))
         x86.update(kv.get("x86", {}))
+        fromkext |= set(kv.get("x86", {}))
         print("a64vtables: %s から arm64 %d、x86_64 %d クラス" % (kp, len(kv.get("arm", {})), len(kv.get("x86", {}))))
     both = sorted(set(arm) & set(x86))
     ret = return_kinds(a.armsym)
-    out = {"classes": {k: {"arm": arm[k], "x86": x86[k]} for k in both}, "ret": ret}
+    out = {"classes": {k: dict({"arm": arm[k], "x86": x86[k]}, **({"kext": True} if k in fromkext else {})) for k in both}, "ret": ret}
     import collections
     print("a64vtables: 戻り値の渡し方が違う関数 %d (%s)" % (len(ret), dict(collections.Counter(ret.values()))))
     with open(a.o, "w") as f:

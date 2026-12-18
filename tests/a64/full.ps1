@@ -11,8 +11,11 @@
 #   download\arm64\reims-graphics.bundle があれば、ARM のアプリに見せる (Metal。tests/a64/gpu-build.sh で作る)
 #   -X86: 比べるため、同じ版で、アプリを今までどおり x86_64 で動かす。-Real: 本物の AMFI と Sandbox (既定は代役)
 #   -Daily: ランチャーの「アプリを ARM で動かす」と同じ形で起こす (build\play-a64 の一式、--a64 の共有、影と band もふだんのまま)
+#   -ArmGpu: reims の画面の kext を arm64e の一式にする (build\a64\kexts-gpu-arm: YdkPCI と IOAcceleratorFamily2 は x86_64 のまま、
+#     IOMobileGraphicsFamily、IOAVFamily、ReimsGraphics は a64k の外枠。tests/a64/kext/k4.sh と reims.sh が作る)。ARM の WindowServer 向け。
+#     装置も arm64 のゲストとして答える (YDK_GPU_GUEST_ARCH=arm64)
 param([string]$App = 'Calculator', [switch]$X86, [switch]$Real, [string]$BootArgs = '', [string[]]$Keys = @(),
-	[int]$Stay = 60, [int]$MaxWait = 600, [string]$After = '', [string[]]$EnvVars = @(), [string]$Ok = '', [string]$Tour = '', [int]$TourWait = 12, [string]$Put = '', [int]$Limit = 120, [switch]$Daily)
+	[int]$Stay = 60, [int]$MaxWait = 600, [string]$After = '', [string[]]$EnvVars = @(), [string]$Ok = '', [string]$Tour = '', [int]$TourWait = 12, [string]$Put = '', [int]$Limit = 120, [switch]$Daily, [switch]$ArmGpu)
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path; Set-Location $repo
 if (Get-Process ydkd-xnu -ErrorAction SilentlyContinue) { throw 'ydkd-xnu がもう動いている' }
@@ -53,6 +56,13 @@ foreach ($l in $o) {
 	elseif ("$l" -match '^\S+\\ydkd-xnu\.exe (.*)$') { $line = $Matches[1] }
 }
 if (-not $line) { throw "起こす行が読めない: $($o -join ' / ')" }
+if ($ArmGpu) {
+	$kg = "--kextdir=$repo\download\reims\kexts-gpu"
+	if ($line -notmatch [regex]::Escape($kg)) { throw "起こす行に $kg が無い" }
+	$line = $line.Replace($kg, "--kextdir=$repo\build\a64\kexts-gpu-arm")
+	# 装置に arm64 のゲストとして答えさせる (arm64 の CoreAnimation は framebuffer fetch を使う。hostgpu.c)
+	$env:YDK_GPU_GUEST_ARCH = 'arm64'
+}
 if (-not $Daily) { $line = $line.Replace("$repo\build\play-s3", $run)
 $line = [regex]::Replace($line, ' --shadowdir=\S+', ''); $env:YDK_DSCVIEW = '0' }
 if ($line -match [regex]::Escape("$repo\build\play-s3") -or $line -notmatch [regex]::Escape("--disk=$img")) { throw "起こす行がおかしい: $line" }
@@ -69,6 +79,7 @@ public static class FW {
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
+  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out R r);
   [StructLayout(LayoutKind.Sequential)] public struct R { public int L, T, Ri, B; }
 }
@@ -78,6 +89,8 @@ function Save-Shot([string]$name) {
 	[FW]::EnumWindows({ param($w, $l) $q = 0; [void][FW]::GetWindowThreadProcessId($w, [ref]$q); $sb = New-Object System.Text.StringBuilder 256; [void][FW]::GetWindowText($w, $sb, 256)
 			if ($q -eq $p.Id -and [FW]::IsWindowVisible($w) -and $sb.ToString() -match '^Reims vGPU') { $script:hw = $w }; $true }, [IntPtr]::Zero) | Out-Null
 	if ($script:hw -eq [IntPtr]::Zero) { return }
+	# 窓は DPI に合わせて描く (150% なら 1280x800 の窓が 1920x1200 の画素)。DPI を知らないままだと左上だけを写す
+	[void][FW]::SetThreadDpiAwarenessContext([IntPtr]-4)
 	$r = New-Object FW+R; [void][FW]::GetClientRect($script:hw, [ref]$r); if ($r.Ri -le 0) { return }
 	$b = New-Object System.Drawing.Bitmap $r.Ri, $r.B; $g = [System.Drawing.Graphics]::FromImage($b); $dc = $g.GetHdc(); [void][FW]::PrintWindow($script:hw, $dc, 3); $g.ReleaseHdc($dc); $g.Dispose()
 	$b.Save("$log\shot-$name.png"); $b.Dispose()
