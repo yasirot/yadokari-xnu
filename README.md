@@ -57,6 +57,36 @@ Apple とは関係がありません。このリポジトリには Apple のバ�
 
 細かいことは [docs/architecture.md の「守りの仕組み」](docs/architecture.md#守りの仕組み-本物の-mac-と違う所) にあります。
 
+## ARM64 (試験中)
+
+**試験中の機能です。** 既定では使いません。x86_64 だけで動かす時より不安定で、遅くなります。
+
+カーネルは x86_64 の XNU のまま、macOS のユーザーランドを arm64e で動かす試みです。macOS 26 の付属のプログラムの
+ほとんどは x86_64 と arm64e の両方が入っていて、その arm64e の方を ydkproc の中の変換器 (インタプリタと JIT) で
+動かします。arm64e の共有キャッシュは Intel 用の macOS に無いので、Apple のカタログの同じ版の `InstallAssistant.pkg`
+の中の Apple Silicon 用から、利用者が取り出したものを使います。
+
+![Silicon Info が Finder を「arm64 • Apple Silicon」と表示している](assets/ss_05.png)
+
+2026-12 の時点で、次のことが動いています。
+
+- launchd (pid 1) から WindowServer、loginwindow、Finder、Dock、デーモン、アプリまでを arm64 で起こし、デスクトップまで
+  起動して、システム終了もできます (起動から終了までに arm64 で起きたプロセスは 800 個ほど)
+- 画面は、arm64e の kext (reims-vgpu の ReimsGraphics と、Apple の IOMobileGraphicsFamily と IOAVFamily) を x86_64 の
+  カーネルの上で読み込んで出します。arm64e の kext を x86_64 の kext に包み、中のコードを同じ変換器で動かします
+- arm64 のプロセスには、CPU を Apple Silicon と名乗ります (上の Silicon Info の表示)
+
+速さは、計算の重い処理で x86_64 の約 1.5 倍の時間、プロセスを作る操作 (fork、posix_spawn) で 2.4〜4 倍、描画の一部で
+4〜10 倍です。
+
+まだ x86_64 のもの、足りないもの:
+
+- カーネル、amfid、SecurityAgent、apfs_boot_util、x86_64 しか無いプログラム (displaypolicyd など)
+- いくつかのデーモン (cloudd、cryptexd、mobileassetd など) が落ちて起き直し続けます
+- ARM のプロセスのログ (os_log) を、ゲストの `log show` で読めません
+- ランチャーの「アプリを ARM で動かす」が arm64 にするのは、開くアプリだけです。launchd まで arm64 にする起動は、
+  まだ試験の台本 (`tests/a64/full.ps1`) でしかできません
+
 ## 未対応
 
 - 音、USB、ホストの日本語入力からゲストへの文字の受け渡し
