@@ -100,6 +100,9 @@ static int cur_cpu(void)
 }
 /* カーネルのページフォルトの受け渡し (src/xnu-arch/trap_ydk.c。CPU ごと) */
 static struct ydk_trap_regs *trap_regs;
+/* arm64 の kext の image の範囲 ([lo, hi) の組。arch 層の ydk_a64k_ranges。src/xnu-arch/a64k_ydk.c) */
+#define YDK_A64K_RANGES 32
+static volatile const uint64_t *a64k_ranges;
 static uint64_t trap_entry;
 /* XNU のスタックの上で例外の処理が始まったときの、残りのスタックのいちばん小さい値 */
 static uint64_t min_headroom = ~0ull;
@@ -757,7 +760,17 @@ static LONG veh_body(EXCEPTION_POINTERS *ep)
 		uint64_t a = er->ExceptionInformation[1];
 		const uint8_t *ip = (const uint8_t *)c->Rip;
 		const uint8_t *sp = (const uint8_t *)c->Rsp;
-		if (in_xnu_code(ip) && !(sp >= hc->stack && sp < hc->stack + HOST_STACK_SIZE) &&
+		/*
+		 * arm64 の kext (src/xnu-arch/a64k_ydk.c): x86_64 のコードが arm64 の image の中の関数を呼んだ (コールバック、vtable)。
+		 * image は実行できないページなので、飛んだ所で実行のフォルトになる。arch 層が登録した範囲の中だけを、ページフォルトとして
+		 * 渡す (arch 層が arm64 の入口へ回す)。範囲は arm64 の kext を読み込んだ時 (ydk_a64=1 の時だけ) にしか無い
+		 */
+		int a64x = 0;
+		if (a64k_ranges && er->ExceptionInformation[0] == 8 && a == c->Rip) {
+			for (int i = 0; i < YDK_A64K_RANGES; i++)
+				a64x |= a >= a64k_ranges[2 * i] && a < a64k_ranges[2 * i + 1];
+		}
+		if ((in_xnu_code(ip) || a64x) && !(sp >= hc->stack && sp < hc->stack + HOST_STACK_SIZE) &&
 		    a >= YDK_KERNEL_WINDOW_BASE && a < YDK_KERNEL_WINDOW_BASE + YDK_KERNEL_WINDOW_SIZE &&
 		    !(a >= (uint64_t)img.base && a < (uint64_t)img.base + img.size)) {
 			uint64_t off = 0;
@@ -768,7 +781,8 @@ static LONG veh_body(EXCEPTION_POINTERS *ep)
 				print_callers(c);
 				host_exit(4);
 			}
-			hc->repeats = (c->Rip == hc->last_rip && a == hc->last_addr) ? hc->repeats + 1 : 0;
+			/* arm64 の関数の呼び出し (a64x) は、同じ関数を続けて呼ぶたびに同じ所と番地になるので数えない */
+			hc->repeats = (!a64x && c->Rip == hc->last_rip && a == hc->last_addr) ? hc->repeats + 1 : 0;
 			hc->last_rip = c->Rip;
 			hc->last_addr = a;
 			/*
@@ -1838,6 +1852,13 @@ static int64_t YDK_SYSV host_clip_call(uint32_t op, char *buf, uint64_t len, uin
 static int32_t YDK_SYSV host_ugetregs(int32_t upid, int32_t utid, struct ydk_uregs *regs)
 {
 	return (int32_t)host_call(HC_UGETREGS, (uint64_t)(uint32_t)upid, (uint64_t)(uint32_t)utid, (uint64_t)(uintptr_t)regs, 0);
+}
+
+/* 版 48: arm64 の kext の浮動小数点と NEON の命令 (src/xnu-arch/a64k_interp.c が呼ぶ。ydkproc と同じ src/a64/simd.c) */
+#include "../a64/a64.h"
+static int32_t YDK_SYSV host_a64_simd(void *cpu, uint32_t insn)
+{
+	return (int32_t)a64_simd((struct a64_cpu *)cpu, insn);
 }
 
 static int32_t YDK_SYSV host_ua64(int32_t upid, int32_t utid, struct ydk_a64_regs *regs, uint32_t write)
@@ -3028,6 +3049,7 @@ int main(int argc, char **argv)
 	fatal_trap = (ydk_xnu_fatal_trap_fn)kload_sym(&img, "_ydk_xnu_fatal_trap");
 	trap_regs = (struct ydk_trap_regs *)kload_sym(&img, "_ydk_trap_regs");
 	trap_entry = (uint64_t)(uintptr_t)kload_sym(&img, "_ydk_trap_entry");
+	a64k_ranges = (volatile const uint64_t *)kload_sym(&img, "_ydk_a64k_ranges");
 	poison_functions(argv[i]);
 	if (kload_slide_header(&img) < 0) {
 		log_line("Mach-O のヘッダの番地を直せない");
@@ -3168,6 +3190,7 @@ int main(int argc, char **argv)
 		.smc_io = smc_present ? host_smc_io : NULL,
 		.ugetregs = host_ugetregs,
 		.ua64 = host_ua64,
+		.a64_simd = host_a64_simd,
 		.smbios_kv = smbios_kv,
 		.share_names = hostshare_names(),
 		.share_count = hostshare_count(),

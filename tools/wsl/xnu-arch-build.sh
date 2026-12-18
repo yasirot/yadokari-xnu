@@ -36,6 +36,7 @@ declare -A FLAGS_FROM=(
 	[dscfill_ydk.c]=bsd/$XNU_CONFIG/ubc_subr.o
 	[threadname_ydk.c]=bsd/$XNU_CONFIG/ubc_subr.o
 	[clip_ydk.c]=bsd/$XNU_CONFIG/ubc_subr.o
+	[a64k_sysctl_ydk.c]=bsd/$XNU_CONFIG/ubc_subr.o
 	[nvram_ydk.cpp]=iokit/$XNU_CONFIG/IOPlatformExpert.cpo
 )
 

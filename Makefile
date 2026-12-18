@@ -50,7 +50,7 @@ endif
 
 build/ydkd-xnu.exe: $(YDKD_XNU_SRC) $(YDKD_XNU_HDR) build/ydkproc.exe | $(NET_DLLS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(NET_CFLAGS) -o $@ $(YDKD_XNU_SRC) -lgdi32 -luser32 -lws2_32 -lpsapi -lnormaliz -lntdll
+	$(CC) $(CFLAGS) $(NET_CFLAGS) -o $@ $(YDKD_XNU_SRC) build/a64-interp.o build/a64-simd.o -lgdi32 -luser32 -lws2_32 -lpsapi -lnormaliz -lntdll
 
 $(NET_DLLS): build/%: $(SLIRP_PREFIX)/bin/%
 	@mkdir -p build

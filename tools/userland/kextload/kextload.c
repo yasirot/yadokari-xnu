@@ -44,6 +44,7 @@ kern_return_t kext_request(mach_port_t host_priv, uint32_t user_log_flags, vm_of
     mach_msg_type_number_t request_dataCnt, vm_offset_t *response_data, mach_msg_type_number_t *response_dataCnt,
     vm_offset_t *log_data, mach_msg_type_number_t *log_dataCnt, kern_return_t *op_result);
 kern_return_t vm_deallocate(mach_port_t task, vm_address_t addr, vm_size_t size);
+int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 
 #define MKEXT_MAGIC 0x4D4B5854 /* 'MKXT' */
 #define MKEXT_SIGN 0x4D4F5358  /* 'MOSX' */
@@ -119,6 +120,46 @@ static uint32_t adler32(const uint8_t *p, size_t n)
 	return (b << 16) | a;
 }
 
+/* -u: 外す (Unload の頼み。mkext ではなく XML の plist をそのまま渡す)。IOKit のサービスも終わらせる */
+static int unload(const char *id, int verbose)
+{
+	char x[1024];
+	int n = snprintf(x, sizeof x,
+	    "<dict><key>Kext Request Predicate</key><string>Unload</string>"
+	    "<key>Kext Request Arguments</key><dict><key>CFBundleIdentifier</key><string>%s</string>"
+	    "<key>Terminate IOServices</key><true/></dict></dict>", id);
+	if (n <= 0 || (size_t)n >= sizeof x)
+		return 2;
+	vm_offset_t resp = 0, log = 0;
+	mach_msg_type_number_t resplen = 0, loglen = 0;
+	kern_return_t op = 0;
+	kern_return_t kr = kext_request(mach_host_self(), verbose ? 0xff2u : 0, (vm_offset_t)(uintptr_t)x, (uint32_t)n + 1, &resp,
+	    &resplen, &log, &loglen, &op);
+	if (log && loglen) {
+		if (verbose)
+			printf("%.*s\n", (int)loglen, (const char *)(uintptr_t)log);
+		vm_deallocate(mach_task_self_, log, loglen);
+	}
+	if (resp && resplen)
+		vm_deallocate(mach_task_self_, resp, resplen);
+	if (kr == 0 && op == (kern_return_t)0xdc008009) {
+		/*
+		 * kOSKextReturnUnsupported: Unload は kernelmanagerd が要る (yadokari-xnu では無い扱い)。arm64 の kext なら
+		 * arch 層の口 kern.ydk_a64k_unload で外す (src/xnu-arch/a64k_sysctl_ydk.c。ydk_a64=1 の時だけある)
+		 */
+		if (sysctlbyname("kern.ydk_a64k_unload", NULL, NULL, (void *)id, strlen(id) + 1) == 0) {
+			printf("kextload: %s を外した (kern.ydk_a64k_unload)\n", id);
+			return 0;
+		}
+	}
+	if (kr != 0 || op != 0) {
+		printf("kextload: %s を外せなかった (kext_request 0x%x、結果 0x%x)\n", id, kr, op);
+		return 1;
+	}
+	printf("kextload: %s を外した\n", id);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int verbose = 0, ai = 1;
@@ -126,8 +167,10 @@ int main(int argc, char **argv)
 		verbose = 1;
 		ai = 2;
 	}
+	if (argc == ai + 2 && !strcmp(argv[ai], "-u"))
+		return unload(argv[ai + 1], verbose);
 	if (argc != ai + 1) {
-		printf("使い方: kextload [-v] <X.kext>\n");
+		printf("使い方: kextload [-v] <X.kext> | kextload [-v] -u <bundle id>\n");
 		return 2;
 	}
 	const char *kext = argv[ai];

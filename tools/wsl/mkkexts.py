@@ -69,6 +69,8 @@ def main():
         f.write("_thread_call_cancel_wait\n")
         # GPU (--gpu。src/xnu-arch/gpu_ydk.c) の口: yadokari-xnu の PCI の kext (src/kexts/ydkpci) が呼ぶ
         f.write("_ydk_gpu_present\n_ydk_gpu_bars\n_ydk_gpu_cfg_read\n_ydk_gpu_cfg_write\n_ydk_gpu_set_handler\n")
+        # arm64 の kext の外枠 (tools/a64kext.py) の入口が飛ぶ先 (src/xnu-arch/a64k_ydk.c)
+        f.write("_ydk_a64k_init\n_ydk_a64k_start\n_ydk_a64k_stop\n_ydk_a64k_fini\n")
     # Apple の出来合いの kext (KDK) が com.apple.kpi.unsupported から引くのに、公開の config/*.exports に無い記号。
     # 本物の Mac のカーネルは書き出している (AppleEFINVRAM.kext が使う。apfs.kext が x86_64 で依存する)
     ydkunsup = os.path.join(work, "YDK-Unsupported.exports")

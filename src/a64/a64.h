@@ -33,6 +33,11 @@ struct a64_cpu {
 	uint64_t counter_freq;     /* CNTFRQ_EL0 */
 	/* IC IVAU: [va, va + 64) のコードが変わった (JIT が捨てる)。NULL でよい */
 	void (*icache_inval)(struct a64_cpu *cpu, uint64_t va);
+	/*
+	 * PACDA (op 2) と AUTDA (op 6) の値を差し替える。NULL なら値はそのまま (ユーザーモード)。カーネルの arm64 の kext が
+	 * C++ のオブジェクトの vtable のポインタを署名する所 (src/xnu-arch/a64k_ydk.c が x86_64 の並びの vtable と取り替える)
+	 */
+	uint64_t (*pac_hook)(struct a64_cpu *cpu, unsigned op, uint64_t value, uint64_t modifier);
 };
 
 enum a64_stop {

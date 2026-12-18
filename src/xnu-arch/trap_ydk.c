@@ -44,6 +44,8 @@ static uint32_t ydk_oos_logged;
 static uint64_t ydk_stuck_addr[YDK_MAX_CPUS];
 static uint32_t ydk_stuck_n[YDK_MAX_CPUS];
 extern void ydk_kfault_stuck(uint64_t va, uint64_t rip, uint64_t err);
+extern bool ydk_a64k_is_arm(uint64_t pc);
+extern void ydk_a64k_x86_entry(void);
 
 /* ホストが書く (CPU ごと。フォルトしたスレッドが受け持つ CPU の番号で引く) */
 __attribute__((visibility("default"), used))
@@ -104,8 +106,16 @@ ydk_trap_c(struct ydk_resume *res)
 	 * ページの表がこの使い方を既に許しているのにフォルトしたなら、ホストのビューがページの表とずれている
 	 * (pmap_sync の漏れ)。vm_fault に回すと何も変わらずに同じフォルトを繰り返すので、ここで名指しする
 	 */
-	int resynced = 0;
-	if (YDK_KADDR_IN_HOST_KERNEL(r.addr) && ydk_trap_test_hook == NULL) {
+	int resynced = 0, a64k = 0;
+	/*
+	 * x86_64 のコードが arm64 の kext の関数を呼んだ (コールバック、vtable。a64k_ydk.c)。ホストは arm64 の image の中の
+	 * 実行のフォルトだけをここへ渡す。arm64 の入口 (呼ばれた時と同じレジスタとスタックで) へ回し、r11 に呼ばれた番地を置く
+	 */
+	if ((r.err & T_PF_EXECUTE) && r.addr == r.rip && ydk_a64k_is_arm(r.rip)) {
+		ss->r11 = r.rip;
+		ss->isf.rip = ydk_xnu_addr((uint64_t)(uintptr_t)ydk_a64k_x86_entry);
+		a64k = 1;
+	} else if (YDK_KADDR_IN_HOST_KERNEL(r.addr) && ydk_trap_test_hook == NULL) {
 		pt_entry_t *ptep = pmap_pte(kernel_pmap, ss->cr2);
 		if (ptep != PT_ENTRY_NULL && (*ptep & INTEL_PTE_VALID) &&
 		    (!(r.err & T_PF_WRITE) || (*ptep & INTEL_PTE_WRITE)) &&
@@ -138,8 +148,8 @@ ydk_trap_c(struct ydk_resume *res)
 		}
 	}
 
-	if (resynced) {
-		/* そのままやり直す (レジスタは変えない) */
+	if (resynced || a64k) {
+		/* そのままやり直す (レジスタは変えない)。arm64 の入口へ回す時は上で rip と r11 を変えた */
 	} else if (ydk_trap_test_hook) {
 		ydk_trap_test_hook(ss);
 	} else {

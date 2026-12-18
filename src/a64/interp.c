@@ -7,7 +7,12 @@
  */
 #include "a64.h"
 #include <string.h>
+#ifdef A64_KERNEL
+/* カーネル (src/xnu-arch/a64k_interp.c が arm64 の kext のために取り込む)。XNU は標準の見出しを使えない (-nostdinc) */
+#define __rdtsc() __builtin_ia32_rdtsc()
+#else
 #include <x86intrin.h>
+#endif
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -255,8 +260,11 @@ static enum a64_stop dp_1src(struct a64_cpu *c, u32 i)
 	u64 v = w(rx(c, rn), sf), r = 0;
 	if (BITS(i, 20, 16) == 1 && sf) {
 		/* PACIA 〜 AUTDB (0〜7)、Z の付く形 (8〜15)、XPACI (16)、XPACD (17) */
-		if (op < 8)
+		if (op < 8) {
+			if (c->pac_hook && (op == 2 || op == 6))
+				wx(c, rd, c->pac_hook(c, op, rx(c, rd), rsp_(c, rn)));
 			return A64_OK;
+		}
 		if (op < 18 && rn == 31) {
 			if (op >= 16) {
 				/* 署名のビットを番地のビット 55 で埋める。データの番地は上の 1 バイトを残す (TBI) */
@@ -661,7 +669,24 @@ static enum a64_stop branch(struct a64_cpu *c, u32 i, u64 *next)
  * データの番地の上の 8 ビットは目印に使ってよく、読み書きでは見ない (TBI。macOS のユーザーモードは有効。libobjc はメソッドの表の番地のビット 63 に印を
  * 付けたまま書き込む)。書き戻しと LDXR の覚えには、印の付いたままの値を使う
  */
+#ifdef A64_KERNEL
+/*
+ * カーネル: 番地は窓の形 (下 44 ビット。src/xnu-arch/include/ydk_xnu/window.h)。arm64 の kext は案 A のパスを通っていない
+ * ので、本物の形 (上位 20 ビットが 1) の番地をここで窓の形にする。PAC の印は付けないので、それを外すことは要らない
+ */
+extern void a64k_bad_addr(u64 va);
+static inline u64 a64k_ua(u64 va)
+{
+	va &= 0x00000FFFFFFFFFFFull;
+	/* 0 の近くと、解けなかった記号の印の番地 (4 GB から 16 MB。a64k_ydk.c): arm64 の pc や記号の名前を名指しして止める */
+	if (__builtin_expect(va < 0x4000 || (va >= 0x100000000ull && va < 0x101000000ull), 0))
+		a64k_bad_addr(va);
+	return va;
+}
+#define UA(va) ((uintptr_t)a64k_ua((u64)(va)))
+#else
 #define UA(va) ((uintptr_t)((i64)((u64)(va) << 8) >> 8))
+#endif
 static inline u64 ld(u64 va, unsigned sz)
 {
 	const volatile void *p = (const volatile void *)UA(va);

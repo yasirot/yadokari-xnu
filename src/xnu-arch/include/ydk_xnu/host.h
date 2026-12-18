@@ -18,7 +18,7 @@
 
 #define YDK_SYSV __attribute__((sysv_abi))
 
-#define YDK_HOST_OPS_VERSION 47
+#define YDK_HOST_OPS_VERSION 48
 
 /* CPU の数の上限 (XNU の x86 の MAX_CPUS と同じ) */
 #define YDK_MAX_CPUS 64
@@ -425,6 +425,12 @@ struct ydk_host_ops {
 	 * カーネルの PCB には pc と sp しか無い。0、-1 (まだ一度も走っていない)、-2 (走っている。止まるように頼んだので、少し後でもう一度)
 	 */
 	int32_t (YDK_SYSV *ua64)(int32_t upid, int32_t utid, struct ydk_a64_regs *regs, uint32_t write);
+	/*
+	 * 版 48 (2026-12-18): arm64 の kext の浮動小数点と NEON のデータ処理の命令を 1 つ動かす (src/a64/simd.c の a64_simd)。カーネルは
+	 * -msoft-float でコンパイルし、切り替えで XMM を保存しないので、ホストで動かす (呼んだスレッドで、その間だけ XMM を使う)。
+	 * cpu は struct a64_cpu (src/a64/a64.h。両側で同じ並び)。返り値は enum a64_stop
+	 */
+	int32_t (YDK_SYSV *a64_simd)(void *cpu, uint32_t insn);
 };
 
 /* 版 41: umap_batch の 1 項目 */
