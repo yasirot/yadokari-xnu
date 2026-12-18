@@ -3,7 +3,7 @@
 # 共有キャッシュの image の記号 (外に見えるもの) で番地を引く: dscsym.py <cache> <image の番地(16進)> <番地(16進、slide を引いたもの)>...
 import struct, sys, glob
 cache = sys.argv[1]; img = int(sys.argv[2], 16); targets = [int(x, 16) for x in sys.argv[3:]]
-files = [cache] + sorted(glob.glob(cache + '.[0-9][0-9]'))
+files = [cache] + sorted(glob.glob(cache + '.[0-9][0-9]*'))  # .04.dyldlinkedit なども (記号の表はそこにある)
 maps = []
 for p in files:
     f = open(p, 'rb'); h = f.read(0x200); moff, mcnt = struct.unpack_from('<II', h, 0x10); f.seek(moff)

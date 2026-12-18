@@ -47,6 +47,7 @@
 #include <kern/locks.h>
 #include <kern/kalloc.h>
 #include <kern/thread_call.h>
+#include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <mach/memory_object_types.h>
 #include <ydk_xnu/host.h>
@@ -2330,17 +2331,29 @@ hfs_load_icon(vfs_context_t ctx)
 }
 
 static thread_call_t hfs_mount_call;static volatile uint32_t hfs_kicked;
+static volatile uint32_t hfs_early_mask; /* 先に付けた共有 (ydk_hostfs_a64_early。下の hfs_do_mount は飛ばす) */
 
+/*
+ * p0 が NULL なら全部 (ログインの合図)、そうでなければ --a64 の共有だけ (ydk_hostfs_a64_early)。付けるのは 1 度に 1 本だけ
+ * (hfs_mount_share を hfs_mount が読む) なので、両方とも hfs_mount_mtx の中で
+ */
+static LCK_GRP_DECLARE(hfs_mount_grp, "ydk_hostfs_mount");
+static LCK_MTX_DECLARE(hfs_mount_mtx, &hfs_mount_grp);
 static void
 hfs_do_mount(thread_call_param_t p0, thread_call_param_t p1)
 {
-	(void)p0;
 	(void)p1;
+	bool a64_only = p0 != NULL;
 	vfs_context_t ctx = vfs_context_kernel();
 	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
+	lck_mtx_lock(&hfs_mount_mtx);
 	hfs_load_icon(ctx);
 	uint32_t count = hfs_share_count();
 	for (uint32_t i = 0; i < count; i++) {
+		bool a64 = strcmp(ydk_host->share_names[i], YDK_A64_SHARE) == 0;
+		if ((a64_only && !a64) || (hfs_early_mask & (1u << i)) != 0) {
+			continue;
+		}
 		snprintf(path, MAXPATHLEN, "/Volumes/%s", ydk_host->share_names[i]);
 		/* 書けるかはホストが決める (--share-write、--share-drives-write)。ホストも書く操作を自分で断る */
 		struct ydk_share_req r;
@@ -2358,10 +2371,51 @@ hfs_do_mount(thread_call_param_t p0, thread_call_param_t p1)
 			    (got && (r.flags & YDK_SHARE_F_HIDDEN) != 0 ? MNT_DONTBROWSE : 0),
 			    KERNEL_MOUNT_NOAUTH | KERNEL_MOUNT_PERMIT_UNMOUNT, ctx);
 		}
-		kprintf("hostfs: %s を付けた (%s%s) → %d%s\n", path, writable ? "読み書き" : "読むだけ", local ? "、ローカル" : "", err,
+		kprintf("hostfs: %s を付けた (%s%s%s) → %d%s\n", path, writable ? "読み書き" : "読むだけ", local ? "、ローカル" : "",
+		    a64_only ? "、Data が付いた直後" : "", err,
 		    err == EBUSY ? " (もう何かが付いている)" : err == ENOTEMPTY ? " (空でないフォルダがある。被せない)" : "");
+		if (a64_only && err == 0) {
+			OSBitOrAtomic(1u << i, &hfs_early_mask);
+		}
 	}
+	lck_mtx_unlock(&hfs_mount_mtx);
 	kfree_data(path, MAXPATHLEN);
+	if (a64_only) {
+		thread_wakeup((event_t)&hfs_early_mask);
+	}
+}
+
+/*
+ * ARM のユーザーランド (internal/design/arm64.md): arm64e の共有キャッシュの置き場 (--a64 の共有、/Volumes/.ydk-arm64) を、ログインを
+ * 待たずに Data のボリュームが付いた直後に付ける。デーモンは loginwindow より先に起きるので、ログインの合図では間に合わない。
+ * macf_ydk.c から、起動の引数 ydk_a64=1 の時、apfs_boot_util が終わるたびに呼ばれる (launchd はその終わりを待ってから先へ進む)。
+ * Data がまだ付いていなければ何もしない (/Volumes は Data のフォルダへの firmlink)。付け終わるまで (5 秒まで) 待つ
+ */
+void ydk_hostfs_a64_early(void);
+void
+ydk_hostfs_a64_early(void)
+{
+	static thread_call_t call;
+	static volatile uint32_t tried;
+	if (!hfs_registered || hfs_early_mask != 0 || hfs_share_count() == 0) {
+		return;
+	}
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t dvp;
+	if (vnode_lookup("/System/Volumes/Data", 0, &dvp, ctx) != 0) {
+		return;
+	}
+	bool data = vnode_isvroot(dvp) != 0;
+	vnode_put(dvp);
+	if (!data || !OSCompareAndSwap(0, 1, &tried)) {
+		return;
+	}
+	if (call == NULL) {
+		call = thread_call_allocate(hfs_do_mount, (thread_call_param_t)1);
+	}
+	assert_wait_timeout((event_t)&hfs_early_mask, THREAD_UNINT, 5000, NSEC_PER_MSEC);
+	thread_call_enter(call);
+	(void)thread_block(THREAD_CONTINUE_NULL);
 }
 
 /*

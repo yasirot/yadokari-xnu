@@ -1,0 +1,91 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0057] ubc: let the arch layer answer for the arm64e shared cache's signature
+
+When daemons run as arm64, every arm64 program registers the arm64e shared
+cache's signature (dyld, fcntl F_ADDFILESIGS_RETURN). The cache comes from
+the host share (--a64); its signature is ad hoc and its cdhash is in no
+trust cache here, so AMFI asks amfid. amfid's own start (os_log ->
+notify_register_check) waits on notifyd, and an arm64 notifyd waits on
+amfid in the same place: the boot stopped before the login window.
+
+ubc_cs_blob_add asks the arch layer first (ydk_a64_dsc_sig). For that file
+alone it gives the flags AMFI and amfid gave (CS_SIGNED added, signer type
+unchanged, seen in a boot that recorded both), and AMFI is not called.
+AMFI also makes the signature's OSEntitlements object in its check; a cache
+has no entitlements and the accessors take NULL, so the acceleration of
+entitlement queries is skipped for that blob. Every other file goes to AMFI
+as before, and builds without YDK_XNU_USER are unchanged.
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-18.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -4868,6 +4868,22 @@
+ 	unsigned int cs_flags = tmp_blob.csb_flags;
+ 	unsigned int signer_type = tmp_blob.csb_signer_type;
+ 
++#if defined(YDK_XNU_USER)
++	/*
++	 * yadokari-xnu (patch 0057): the arm64e shared cache that arm64 programs
++	 * map comes from the host share (--a64). Its signature is ad hoc and its
++	 * cdhash is in no trust cache here, so AMFI asks amfid. When daemons run
++	 * as arm64, amfid's own start (os_log -> notifyd) waits on daemons that
++	 * wait on amfid, and the boot stops. The arch layer may answer for that
++	 * file alone (ydk_a64_dsc_sig); phase 1 records what was decided.
++	 */
++	extern int ydk_a64_dsc_sig(struct vnode *vp, int phase, unsigned int *cs_flags, unsigned int *signer_type);
++	bool ydk_dsc_trusted = false;
++	if (ydk_a64_dsc_sig(vp, 0, &cs_flags, &signer_type) == 0) {
++		ydk_dsc_trusted = true;
++		error = 0;
++	} else
++#endif
+ 	error = mac_vnode_check_signature(
+ 		vp,
+ 		&tmp_blob,
+@@ -4876,6 +4892,9 @@
+ 		&signer_type,
+ 		flags,
+ 		platform);
++#if defined(YDK_XNU_USER)
++	(void)ydk_a64_dsc_sig(vp, 1, &cs_flags, &signer_type);
++#endif
+ 
+ 	if (error != 0) {
+ 		printf("validation of code signature failed through MACF policy: %d\n", error);
+@@ -4944,6 +4963,14 @@
+ 	 * that is the last part of signature validation which can shift the code
+ 	 * signature around.
+ 	 */
++#if defined(YDK_XNU_USER)
++	/*
++	 * yadokari-xnu (patch 0057): AMFI makes the OSEntitlements object of a
++	 * signature in its check; for the shared cache answered above there is
++	 * none (a cache has no entitlements), and the accessors take NULL.
++	 */
++	if (!ydk_dsc_trusted)
++#endif
+ 	error = accelerate_entitlement_queries(&tmp_blob);
+ 	if (error != 0) {
+ 		goto out;

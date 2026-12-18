@@ -1037,7 +1037,115 @@ a64_thin_user(struct vnode *vp)
 	}
 	return user;
 }
-/* ydk_a64_ok=項目,項目: 名前 (そのファイル名を許す)、@apps (上)、-名前 (ほかで許していても除く) */
+/*
+ * @agents と @daemons (ARM のユーザーランド、2026-12-18。internal/design/arm64.md): @apps の外の、両方入りのプログラム。@agents は利用者
+ * (uid 501 以上) として起きるもの (Finder、Dock、利用者のエージェントと XPC、ターミナルの中のコマンド)、@daemons はそれ以外 (root と係のユーザー。
+ * WindowServer も入るので、まだ動かさないなら -WindowServer で除く)。launchd (pid 1) は入れない。arm64 だけのもの (Intel の macOS では
+ * 今 EBADARCH で失敗していて、Apple Silicon の機械にしか無いものを相手にしている) も入れない。arm64e の共有キャッシュがまだ見えない間に
+ * 起きたものは x86_64 のまま (Data が付くとすぐに見える。hostfs_ydk.c の ydk_hostfs_a64_early)。
+ * amfid も入れない (呼ぶ側で見る): arm64 のプロセスは、dyld が arm64e の共有キャッシュの署名を登録する所 (fcntl F_ADDFILESIGS_RETURN) で、カーネルの AMFI が
+ * amfid に確かめさせる (キャッシュは信頼の一覧に無く、ad hoc の署名に見える)。amfid 自身が arm64 だと、自分の起動のその所で自分の返事を待つ。
+ * @daemons で試した起動 (2026-12-18) で、arm64 にしたデーモン 57 個が全部、スレッド 1 本のまま dyld のその所で止まり、ログインまで来なかった。
+ * amfid を x86_64 にしても、amfid が起動の途中で notifyd に聞き (os_log_create → notify_register_check)、arm64 の notifyd は同じ所で amfid を
+ * 待つので輪になる。これだけでは足りない (ubc_subr.c の上の amfid を通さない道を作る。internal/design/arm64.md の段 6)
+ */
+static bool
+a64_is_sys(struct vnode *vp, bool agents, bool daemons)
+{
+	extern int vnode_lookup(const char *path, int flags, struct vnode **vpp, void *ctx);
+	extern int vnode_put(struct vnode *vp);
+	extern void *vfs_context_kernel(void);
+	extern int ydk_vnode_read_head(void *vp, void *buf, int len);
+	extern int proc_pid(struct proc *p);
+	extern void *kauth_cred_get(void);
+	extern uint32_t kauth_cred_getuid(void *cred);
+	struct proc *p = get_bsdtask_info(current_task());
+	if (p == NULL || proc_pid(p) == 1) {
+		return false;
+	}
+	bool user = kauth_cred_getuid(kauth_cred_get()) >= 501;
+	if (!(user ? agents : daemons)) {
+		return false;
+	}
+	uint32_t h = 0;
+	if (ydk_vnode_read_head(vp, &h, sizeof(h)) != 0 || h == 0xfeedfacf) {
+		return false;
+	}
+	const char *dir = a64_dsc_dir();
+	if (dir != NULL) {
+		char path[300];
+		struct vnode *c = NULL;
+		if ((size_t)snprintf(path, sizeof(path), "%s/dyld_shared_cache_arm64e", dir) >= sizeof(path) ||
+		    vnode_lookup(path, 0, &c, vfs_context_kernel()) != 0) {
+			static int said;
+			if (said < 8) {
+				said++;
+				kprintf("ydk_a64: arm64e の共有キャッシュがまだ見えないので、%s を x86_64 で起こす\n", user ? "@agents" : "@daemons");
+			}
+			return false;
+		}
+		vnode_put(c);
+	}
+	return true;
+}
+/*
+ * パッチ 0057 (ubc_subr.c の ubc_cs_blob_add) から: arm64e の共有キャッシュ (hostFS の共有にある dyld_shared_cache_arm64e*) の署名を、
+ * AMFI に渡さずに受け付けるか。phase 0 は渡す前 (0 を返すと AMFI を呼ばない)、phase 1 は決まった後 (記録だけ)。ほかのファイルは -1。
+ * 既定 (ydk_a64_dsctrust=1): AMFI に渡さず、AMFI と amfid が付けるのと同じ印にする。@agents の起動 (2026-12-18 15:41、記録だけの形) で見た AMFI と
+ * amfid の答えは、どのファイルも前 0x3 (CS_VALID | CS_ADHOC)、署名者 0 → 後 0x20000003 (CS_SIGNED を足す)、署名者 0 のまま。1 ファイル 5〜40 ms
+ * かかり、その間に起きた arm64 の secd がキャッシュを使えずに止まっていた。ydk_a64_dsctrust=0: 今までどおり AMFI に渡す (前と後の印と時刻を 64 行まで出す)
+ */
+#ifndef CS_SIGNED
+#define CS_SIGNED 0x20000000 /* osfmk/kern/cs_blobs.h */
+#endif
+int ydk_a64_dsc_sig(struct vnode *vp, int phase, unsigned int *cs_flags, unsigned int *signer_type);
+int
+ydk_a64_dsc_sig(struct vnode *vp, int phase, unsigned int *cs_flags, unsigned int *signer_type)
+{
+	extern int ydk_hostfs_vnode(struct vnode *vp);
+	extern int proc_pid(struct proc *p);
+	if (!ydk_a64_on() || vp == NULL || !ydk_hostfs_vnode(vp)) {
+		return -1;
+	}
+	const char *nm = vnode_getname(vp);
+	if (nm == NULL) {
+		return -1;
+	}
+	char name[64];
+	strlcpy(name, nm, sizeof(name));
+	vnode_putname(nm);
+	if (strncmp(name, "dyld_shared_cache_arm64e", 24) != 0) {
+		return -1;
+	}
+	static int trust = -1;
+	if (trust < 0) {
+		int v = 1;
+		(void)PE_parse_boot_argn("ydk_a64_dsctrust", &v, sizeof(v));
+		trust = v != 0;
+	}
+	if (trust) {
+		if (phase != 0) {
+			return -1;
+		}
+		static int said1;
+		if (said1 < 13) {
+			said1++;
+			kprintf("ydk_a64_dsc: %s を AMFI に渡さずに受け付ける (印 %#x → %#x)\n", name, *cs_flags, *cs_flags | CS_SIGNED);
+		}
+		*cs_flags |= CS_SIGNED;
+		return 0;
+	}
+	static int said;
+	if (said < 64) {
+		said++;
+		struct proc *p = get_bsdtask_info(current_task());
+		kprintf("ydk_a64_dsc: %s %s flags %#x signer %u pid %d 時刻 %llu\n", name, phase == 0 ? "前" : "後", *cs_flags, *signer_type,
+		    p != NULL ? proc_pid(p) : -1, (unsigned long long)mach_absolute_time());
+	}
+	return -1;
+}
+static void a64_dump_arm(void);
+/* ydk_a64_ok=項目,項目: 名前 (そのファイル名を許す)、@apps (上)、@agents、@daemons (上)、-名前 (ほかで許していても除く) */
 bool ydk_a64_exec_ok(struct vnode *vp);
 bool
 ydk_a64_exec_ok(struct vnode *vp)
@@ -1047,11 +1155,12 @@ ydk_a64_exec_ok(struct vnode *vp)
 		return false;
 	}
 	list[sizeof(list) - 1] = 0;
+	a64_dump_arm();
 	const char *name = vnode_getname(vp);
 	if (name == NULL) {
 		return false;
 	}
-	bool ok = false, apps = false, no = false;
+	bool ok = false, apps = false, no = false, agents = false, daemons = false;
 	for (const char *p = list; *name != 0 && *p != 0;) {
 		const char *e = p;
 		while (*e != 0 && *e != ',') {
@@ -1061,11 +1170,16 @@ ydk_a64_exec_ok(struct vnode *vp)
 			no = no || a64_name_is(p + 1, e, name);
 		} else if (a64_name_is(p, e, "@apps")) {
 			apps = true;
+		} else if (a64_name_is(p, e, "@agents")) {
+			agents = true;
+		} else if (a64_name_is(p, e, "@daemons")) {
+			daemons = true;
 		} else {
 			ok = ok || a64_name_is(p, e, name);
 		}
 		p = *e != 0 ? e + 1 : e;
 	}
+	bool amfid = strcmp(name, "amfid") == 0;
 	vnode_putname(name);
 	if (no) {
 		return false;
@@ -1073,7 +1187,10 @@ ydk_a64_exec_ok(struct vnode *vp)
 	if (ok || (apps && a64_is_app(vp))) {
 		return true;
 	}
-	return apps && a64_thin_user(vp);
+	if (apps && a64_thin_user(vp)) {
+		return true;
+	}
+	return (agents || daemons) && !amfid && a64_is_sys(vp, agents, daemons);
 }
 /* 今のプロセスが arm64 か */
 bool ydk_a64_self(void);
@@ -4639,6 +4756,25 @@ ydk_a64_crash_log(int pid)
 		return;
 	}
 	a64_chain_log(pid, -1, current_thread(), &r);
+	/* abort_with_payload (521) で終わった時は、理由の文 (x4。dyld の「Library not loaded」など) も */
+	if (r.x[16] == 521 && r.x[4] != 0) {
+		/* dyld の文は長い (copyinstr は途中で切れると失敗する) ので、頭の 400 バイトを 1 ページの中で読む */
+		char reason[400];
+		size_t len = sizeof(reason) - 1;
+		uint64_t room = 4096 - (r.x[4] & 4095);
+		if (room < len) {
+			len = (size_t)room;
+		}
+		if (copyin((user_addr_t)r.x[4], reason, len) == 0) {
+			reason[len] = 0;
+			for (size_t i = 0; i < len && reason[i] != 0; i++) {
+				if (reason[i] == '\n') {
+					reason[i] = ' ';
+				}
+			}
+			kprintf("ydk_a64_crash: pid %d 理由 (namespace %llu): %s\n", pid, (unsigned long long)r.x[0], reason);
+		}
+	}
 	for (int i = 0; i < 32; i += 8) {
 		uint64_t *x = r.x + i;
 		kprintf("ydk_a64_crash: pid %d x%d: %#llx %#llx %#llx %#llx %#llx %#llx %#llx %#llx\n", pid, i, (unsigned long long)x[0],
@@ -4665,6 +4801,147 @@ ydk_a64_crash_log(int pid)
 			thread_deallocate(list[i]);
 		}
 	}
+}
+
+/*
+ * ydk_a64_dumpat=秒 (調べ。ARM のユーザーランドの段 6): 最初の arm64 の exec から、その秒数の後に 1 回、arm64 のプロセスの全部のスレッドについて、
+ * XNU の中で何を待っているか (状態、block_hint、wait_event) とレジスタ (pc、lr、x16 = システムコールの番号、x0-x2) と呼び出しの鎖を出す。
+ * x86_64 のプロセスは 1 行 (スレッドの数と block_hint の並び)。ログインの前に固まって、シェルから kill -ABRT できない時のため
+ */
+static void
+a64_dump_all(thread_call_param_t p0, thread_call_param_t p1)
+{
+	(void)p0;
+	(void)p1;
+	extern queue_head_t tasks;
+	extern lck_mtx_t tasks_threads_lock;
+	extern const char *proc_best_name(struct proc *p);
+	extern int proc_pid(struct proc *p);
+	extern kern_return_t copyinmap(vm_map_t map, vm_map_offset_t fromaddr, void *todata, vm_size_t length);
+	enum { TMAX = 768, HMAX = 96 };
+	task_t *tl = kalloc_data(sizeof(task_t) * TMAX, Z_WAITOK | Z_ZERO);
+	thread_t *hl = kalloc_data(sizeof(thread_t) * HMAX, Z_WAITOK | Z_ZERO);
+	if (tl == NULL || hl == NULL) {
+		goto out;
+	}
+	int tn = 0;
+	lck_mtx_lock(&tasks_threads_lock);
+	task_t t;
+	queue_iterate(&tasks, t, task_t, tasks) {
+		if (tn < TMAX && t != kernel_task) {
+			task_reference(t);
+			tl[tn++] = t;
+		}
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+	kprintf("ydk_a64_dump: プロセス %d 個\n", tn);
+	for (int i = 0; i < tn; i++) {
+		struct proc *p = get_bsdtask_info(tl[i]);
+		if (p == NULL) {
+			continue;
+		}
+		cpu_type_t ct = 0;
+		cpu_subtype_t cst = 0;
+		proc_archinfo_kdp(p, &ct, &cst);
+		bool arm = ct == CPU_TYPE_ARM64;
+		int pid = proc_pid(p);
+		const char *nm = proc_best_name(p);
+		int hn = 0;
+		thread_t th;
+		task_lock(tl[i]);
+		queue_iterate(&tl[i]->threads, th, thread_t, task_threads) {
+			if (hn < HMAX) {
+				thread_reference(th);
+				hl[hn++] = th;
+			}
+		}
+		task_unlock(tl[i]);
+		if (!arm) {
+			char hints[160];
+			int k = 0;
+			hints[0] = 0;
+			for (int j = 0; j < hn && k < (int)sizeof(hints) - 8; j++) {
+				k += snprintf(hints + k, sizeof(hints) - (size_t)k, " %d%s", (int)hl[j]->block_hint, (hl[j]->state & TH_RUN) ? "r" : "");
+			}
+			kprintf("ydk_a64_dump: x86 pid %d %s スレッド %d 待ち%s\n", pid, nm != NULL ? nm : "?", hn, hints);
+			/* スレッドの少ないもの (起動の途中で止まったもの) は、ユーザーの rip、rax (システムコール)、rdi、rsi と rbp の鎖も */
+			for (int j = 0; j < hn && hn <= 4 && pid != 1; j++) {
+				th = hl[j];
+				if ((th->state & TH_RUN) != 0) {
+					continue;
+				}
+				x86_saved_state64_t *ss = raw_ss(th);
+				char chain[400];
+				int cn = snprintf(chain, sizeof(chain), "%#llx", (unsigned long long)ss->isf.rip);
+				uint64_t fp = ss->rbp;
+				for (int d = 0; d < 16 && fp != 0 && (fp & 7) == 0 && cn < (int)sizeof(chain) - 24; d++) {
+					uint64_t fr[2];
+					if (copyinmap(get_task_map(tl[i]), (vm_map_offset_t)fp, fr, sizeof(fr)) != KERN_SUCCESS) {
+						break;
+					}
+					cn += snprintf(chain + cn, sizeof(chain) - (size_t)cn, " %#llx", (unsigned long long)fr[1]);
+					if (fr[0] <= fp) {
+						break;
+					}
+					fp = fr[0];
+				}
+				kprintf("ydk_a64_dump: x86 pid %d %s スレッド %d hint %d rax %#llx rdi %#llx rsi %#llx 鎖 %s\n", pid, nm != NULL ? nm : "?", j,
+				    (int)th->block_hint, (unsigned long long)ss->rax, (unsigned long long)ss->rdi, (unsigned long long)ss->rsi, chain);
+			}
+		} else {
+			for (int j = 0; j < hn; j++) {
+				th = hl[j];
+				struct ydk_a64_regs r;
+				bool real = (th->state & TH_RUN) == 0 && a64_regs_of(th, &r);
+				char chain[400];
+				int cn = 0;
+				chain[0] = 0;
+				if (real) {
+					cn = snprintf(chain, sizeof(chain), "%#llx %#llx", (unsigned long long)r.pc, (unsigned long long)r.x[30]);
+					uint64_t fp = r.x[29];
+					for (int d = 0; d < 16 && fp != 0 && (fp & 7) == 0 && cn < (int)sizeof(chain) - 24; d++) {
+						uint64_t fr[2];
+						if (copyinmap(get_task_map(tl[i]), (vm_map_offset_t)fp, fr, sizeof(fr)) != KERN_SUCCESS) {
+							break;
+						}
+						cn += snprintf(chain + cn, sizeof(chain) - (size_t)cn, " %#llx", (unsigned long long)fr[1]);
+						if (fr[0] <= fp) {
+							break;
+						}
+						fp = fr[0];
+					}
+				}
+				kprintf("ydk_a64_dump: arm pid %d %s スレッド %d 状態 %#x hint %d ev %#llx x16 %lld x0-2 %#llx %#llx %#llx 鎖 %s\n", pid,
+				    nm != NULL ? nm : "?", j, th->state, (int)th->block_hint, (unsigned long long)th->wait_event, real ? (long long)r.x[16] : 0LL,
+				    real ? (unsigned long long)r.x[0] : 0ULL, real ? (unsigned long long)r.x[1] : 0ULL, real ? (unsigned long long)r.x[2] : 0ULL,
+				    real ? chain : "(走っているか読めない)");
+			}
+		}
+		for (int j = 0; j < hn; j++) {
+			thread_deallocate(hl[j]);
+		}
+		task_deallocate(tl[i]);
+	}
+	kprintf("ydk_a64_dump: 終わり\n");
+out:
+	if (tl != NULL) {
+		kfree_data(tl, sizeof(task_t) * TMAX);
+	}
+	if (hl != NULL) {
+		kfree_data(hl, sizeof(thread_t) * HMAX);
+	}
+}
+static void
+a64_dump_arm(void)
+{
+	static volatile UInt32 armed;
+	uint32_t secs = 0;
+	if (!PE_parse_boot_argn("ydk_a64_dumpat", &secs, sizeof(secs)) || secs == 0 || !OSCompareAndSwap(0, 1, &armed)) {
+		return;
+	}
+	uint64_t deadline;
+	clock_interval_to_deadline(secs, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(thread_call_allocate(a64_dump_all, NULL), deadline);
 }
 
 /*

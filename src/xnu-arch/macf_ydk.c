@@ -703,6 +703,12 @@ ydk_sbx_proc_exit(struct proc *p)
 			}
 		} else {
 			kprintf("ydk_exit: pid %d %s exit %d\n", pid, nm, (st >> 8) & 0xff);
+			/* ARM のユーザーランド: Data が付いたら、デーモンが起きる前に arm64e の共有キャッシュの置き場を付ける (hostfs_ydk.c) */
+			extern bool ydk_a64_on(void);
+			extern void ydk_hostfs_a64_early(void);
+			if (ydk_a64_on() && strcmp(nm, "apfs_boot_util") == 0) {
+				ydk_hostfs_a64_early();
+			}
 		}
 	}
 	lck_spin_lock(&ydk_sbx_lock);
