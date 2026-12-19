@@ -230,6 +230,8 @@ void jit_relink(struct jblk *b, u32 n);
 /* ブロックを 1 つ作って表に入れる。page は pc のページの中身。jit_lock の中で */
 struct jblk *jit_translate(u64 pc, const u32 *page);
 int jit_has(u64 pc); /* pc が入口としてあるか */
+/* フラグの使い方: 1 読む、2 全部書く (jit.c) */
+int jit_fl_class(u32 i);
 /* 変換器を作り直すたびに変わる値 (AOT のファイルの鍵) */
 u64 jit_stamp(void);
 /* つなぐ前の形のコードに戻して写す (AOT に書く時) */

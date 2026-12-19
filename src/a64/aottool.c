@@ -176,7 +176,308 @@ static void st_print(void)
 		       (double)cls[c].bytes / (double)cls[c].n);
 }
 
-/* 入口の印 (run の間だけ)。--overlap でなければ、変換器はページの入口から終わりまでを 1 つのブロックにまとめる (a64_jit_cut、jit_int.h の JIT_MAXP) */
+/*
+ * 呼び出しと戻りの所のフラグ (jit.h の a64_jit_flagq。共有キャッシュの分を作る時だけ。2026-12-19)。ライブラリ 1 つ (code[] の全部) の中の BL を全部調べる:
+ * - N(S): BL の所 S でフラグが要る = 呼ばれる先 T が、フラグを書く前に読むか、書かずに戻って、戻った後 (S + 4 から) で読まれる (A(S))
+ * - R(r): RET の所 r でフラグが要る = r に着く関数を呼ぶ S のどれかで A(S)
+ * 中の BL は N、RET は R を使うので、どれも 0 から始めて変わらなくなるまで繰り返す (増えるだけ)。分からない所 (switch の表の BR、ライブラリの外、
+ * 調べる数の限り) は「要る」。ほかのライブラリへの呼び出し (スタブ)、BLR、x16 / x17 への BR (尾の呼び出し) は、呼び出しの決まり (フラグは呼び出しを
+ * またがない) に従って「要らない」: コンパイラがフラグを受け渡す括り出した関数は、同じライブラリの中から BL で呼ぶものだけ。
+ * BRK / UDF は止まるだけなので道の終わり、SVC は素通り (ydkproc は C のほかを変えない)。R は、呼ばれる関数の範囲 (LC_FUNCTION_STARTS) と、
+ * そこから直に飛ぶ先の関数の範囲の RET を全部 (fl_func_rets)。数 (共有キャッシュの小さな組、54 万の BL): 呼ぶ所で要る 8%、戻った後で読む 10%
+ */
+static u8 *fl_n, *fl_r, *fl_a, *fl_bl; /* ワードごとのビット: N、R、A (調べた A)、BL の所 */
+static u64 fl_lo, fl_hi;
+static struct range stubs[64];
+static int nstubs, noflag; /* noflag: --noflag で調べない (比べる時) */
+static u64 fl_stat[8];
+#define FLB(m, pc) ((m)[((pc) - fl_lo) / 32] >> (((pc) - fl_lo) / 4 & 7) & 1)
+#define FLSET(m, pc) ((m)[((pc) - fl_lo) / 32] |= (u8)(1u << (((pc) - fl_lo) / 4 & 7)))
+static int fl_insn(u64 pc, u32 *i)
+{
+	const u8 *p = in_code(pc) ? at(pc, 4) : NULL;
+	if (!p)
+		return 0;
+	memcpy(i, p, 4);
+	return 1;
+}
+static int is_stub(u64 pc)
+{
+	for (int k = 0; k < nstubs; k++)
+		if (pc - stubs[k].va < stubs[k].size)
+			return 1;
+	return 0;
+}
+#define fl_use jit_fl_class
+#define BITS(v, hi, lo) (((v) >> (lo)) & ((1u << ((hi) - (lo) + 1)) - 1))
+#define BIT(v, n) (((v) >> (n)) & 1u)
+enum { W_READ = 1, W_PASS = 2 };
+/* x30 への RET (retaa、retab も)。ほかのレジスタへの ret (libunwind の `ret x16` など) は関数の戻りではなく、ただの間接の飛び先: flag は「要る」 */
+static int is_ret30(u32 i)
+{
+	return ((i & 0xfffffc1f) == 0xd65f0000 && BITS(i, 9, 5) == 30) || i == 0xd65f0bff || i == 0xd65f0fff;
+}
+/*
+ * pc から先を全部の道でたどる。mode 0 (A): 読む所か、R の立った RET に着けば W_READ。mode 1 (入口): 読む所で W_READ、書かずに RET に着けば W_PASS。
+ * mode 2 (戻る所を集める): フラグは見ずに、着く RET に fn を呼ぶ
+ */
+static int fl_walk(u64 pc, int mode, void (*fn)(u64 r))
+{
+	enum { STACK = 256, HS = 1 << 15 };
+	const int budget = mode == 2 ? 16384 : 512;
+	static u64 st[STACK], seen[HS], gen[HS], cur; /* cur: 調べるたびに 1 足す (64 ビットなので一周しない) */
+	int ns = 0, nseen = 0, out = 0;
+	cur++;
+	st[ns++] = pc;
+	while (ns) {
+		u64 p = st[--ns];
+		for (;;) {
+			u32 h = (u32)((p >> 2) * 0x9e3779b1u) >> 17;
+			while (gen[h] == cur && seen[h] != p)
+				h = (h + 1) & (HS - 1);
+			if (gen[h] == cur)
+				break; /* もう見た */
+			u32 i;
+			if (nseen == budget || !fl_insn(p, &i)) {
+				if (mode == 2)
+					fl_stat[5]++; /* 戻る所を全部は集められなかった */
+				return out | W_READ; /* 分からない: 要るとみなす */
+			}
+			gen[h] = cur, seen[h] = p, nseen++;
+			if ((i & 0xffe0001f) == 0xd4200000 || !(i >> 16))
+				break; /* BRK、UDF: 止まるだけ (戻らない関数を呼んだ後に置く)。フラグは関係ない */
+			if ((i & 0xffe0001f) == 0xd4000001) { /* SVC: ydkproc は C のほかのフラグを変えずに返す (a64run.c)。素通りとして続けて見る */
+				p += 4;
+				continue;
+			}
+			const int c = mode == 2 ? 0 : fl_use(i);
+			if (c & 1)
+				return out | W_READ;
+			if (c & 2)
+				break;
+			if ((i & 0xfc000000) == 0x14000000) { /* B */
+				p += (u64)((i64)((u64)i << 38) >> 36);
+				continue;
+			}
+			if ((i & 0xff000010) == 0x54000000 || (i & 0x7c000000) == 0x34000000) { /* B.cond、CBZ、TBZ など: 両方へ */
+				if (ns == STACK)
+					return out | W_READ;
+				const unsigned lo = (i & 0x7e000000) == 0x36000000 ? 14 : 19;
+				st[ns++] = p + (u64)((i64)((u64)(i >> 5) << (64 - lo)) >> (64 - lo) << 2);
+				p += 4;
+				continue;
+			}
+			if ((i & 0xfc000000) == 0x94000000) { /* BL: 中の呼び出し。要るなら読むのと同じ。戻った後も続けて見る (控えめ) */
+				if (mode != 2 && FLB(fl_n, p))
+					return out | W_READ;
+				p += 4;
+				continue;
+			}
+			if (i >> 25 == 0x6b) {
+				const unsigned op = BITS(i, 22, 21);
+				if (op == 1 && !BIT(i, 23)) { /* BLR: 呼び出しの決まりで、フラグは渡らない */
+					p += 4;
+					continue;
+				}
+				if (op == 2 && !BIT(i, 23) && is_ret30(i)) { /* RET */
+					if (mode == 2)
+						fn(p);
+					else if (mode == 1)
+						out |= W_PASS;
+					else if (p >= fl_lo && p < fl_hi && FLB(fl_r, p))
+						return out | W_READ;
+					break;
+				}
+				if (mode == 2)
+					break; /* BR: 行き先が分からない */
+				if (op == 0 && BITS(i, 9, 5) >= 16 && BITS(i, 9, 5) <= 17 && BIT(i, 11))
+					break; /* x16 / x17 への署名付きの BR (braa、braaz など) は、ほかの関数への尾の呼び出し: 呼び出しの決まりで、フラグは渡らない。署名の無い br は switch の表かもしれないので「要る」 (共有キャッシュの小さな組で 0 件) */
+				return out | W_READ; /* switch の表など */
+			}
+			if (BITS(i, 28, 27) == 0 || i >> 24 == 0xd4)
+				return out | W_READ; /* 割り当てのない形、hvc など */
+			p += 4;
+		}
+	}
+	return out;
+}
+static void fl_mark_ret(u64 r)
+{
+	if (r >= fl_lo && r < fl_hi && !FLB(fl_r, r)) {
+		FLSET(fl_r, r);
+		fl_stat[7] = 1; /* 変わった */
+	}
+}
+/* 関数の頭 (LC_FUNCTION_STARTS。add_macho が読む。小さい順) */
+static u64 *fstarts;
+static size_t nfs, capfs;
+static int fs_cmp(const void *a, const void *b)
+{
+	u64 x = *(const u64 *)a, y = *(const u64 *)b;
+	return x < y ? -1 : x > y;
+}
+/* pc を含む関数の範囲 [*s, *e)。関数の頭が無ければ 0 */
+static int fl_func(u64 pc, u64 *s, u64 *e)
+{
+	size_t lo_ = 0, hi_ = nfs;
+	while (lo_ < hi_) {
+		size_t m = (lo_ + hi_) / 2;
+		if (fstarts[m] <= pc)
+			lo_ = m + 1;
+		else
+			hi_ = m;
+	}
+	if (!lo_)
+		return 0;
+	*s = fstarts[lo_ - 1];
+	*e = lo_ < nfs ? fstarts[lo_] : *s + 4;
+	if (lo_ == nfs) /* 最後の関数: そのコードの範囲の終わりまで */
+		for (int k = 0; k < ncode; k++)
+			if (*s - code[k].va < code[k].size)
+				*e = code[k].va + code[k].size;
+	return 1;
+}
+/*
+ * 関数 t (呼ばれる入口) から呼び元へ戻る RET を全部「要る」に: t を含む関数の範囲の RET と、そこから直に飛ぶ (B、B.cond など) ほかの関数の範囲の
+ * RET (尾の呼び出し、まとめた後始末)。道をたどらないのは、switch の表 (BR) の行き先も関数の範囲の中にあるから。x16 / x17 への BR はほかの関数への
+ * 尾の呼び出しで、呼び出しの決まりに従う。関数の頭が分からなければ、ライブラリの RET を全部
+ */
+static void fl_func_rets(u64 t)
+{
+	/* 見た関数は、関数の頭の番号ごとの印 (呼ぶたびに gen を 1 足す)。たどる数の限りは、ライブラリの関数の数まで */
+	static u64 *todo, gen;
+	static u64 *fgen;
+	static size_t cap;
+	if (cap < nfs + 1) {
+		cap = nfs + 1;
+		todo = realloc(todo, cap * sizeof *todo);
+		fgen = realloc(fgen, cap * sizeof *fgen);
+		memset(fgen, 0, cap * sizeof *fgen);
+	}
+	gen++;
+	size_t nt = 0;
+	todo[nt++] = t;
+	while (nt) {
+		u64 s, e, pc = todo[--nt];
+		if (!fl_func(pc, &s, &e) || e - s > (1u << 20)) {
+			fl_stat[5]++;
+			for (int k = 0; k < ncode; k++)
+				for (u64 p = code[k].va; p + 4 <= code[k].va + code[k].size; p += 4) {
+					u32 i;
+					memcpy(&i, code[k].p + (p - code[k].va), 4);
+					if (i >> 25 == 0x6b && !BIT(i, 23) && BITS(i, 22, 21) == 2)
+						fl_mark_ret(p);
+				}
+			return;
+		}
+		size_t lo_ = 0, hi_ = nfs; /* s の番号 */
+		while (lo_ < hi_) {
+			size_t m = (lo_ + hi_) / 2;
+			if (fstarts[m] < s)
+				lo_ = m + 1;
+			else
+				hi_ = m;
+		}
+		if (fgen[lo_] == gen)
+			continue;
+		fgen[lo_] = gen;
+		u32 last = 0;
+		for (u64 p = s; p < e; p += 4) {
+			u32 i;
+			if (!fl_insn(p, &i))
+				continue;
+			last = i;
+			if (i >> 25 == 0x6b && !BIT(i, 23) && BITS(i, 22, 21) == 2)
+				fl_mark_ret(p);
+			u64 to = 0;
+			if ((i & 0xfc000000) == 0x14000000)
+				to = p + (u64)((i64)((u64)i << 38) >> 36);
+			else if ((i & 0xff000010) == 0x54000000 || (i & 0x7c000000) == 0x34000000) {
+				const unsigned lo2 = (i & 0x7e000000) == 0x36000000 ? 14 : 19;
+				to = p + (u64)((i64)((u64)(i >> 5) << (64 - lo2)) >> (64 - lo2) << 2);
+			}
+			if (to && (to < s || to >= e) && in_code(to) && !is_stub(to) && nt < cap)
+				todo[nt++] = to;
+		}
+		/* 終わりの命令が流れを切らなければ (B、BR、RET、BRK / UDF のほか)、次の関数へ落ちて続く: その範囲も */
+		const int stops = (last & 0xfc000000) == 0x14000000 || (last >> 25 == 0x6b && BITS(last, 22, 21) != 1) || (last & 0xffe0001f) == 0xd4200000 || !(last >> 16);
+		if (!stops && in_code(e) && !is_stub(e) && nt < cap)
+			todo[nt++] = e;
+	}
+}
+static int fl_query(uint64_t pc, uint32_t i)
+{
+	if (pc < fl_lo || pc >= fl_hi || !fl_n)
+		return -1;
+	if ((i & 0xfc000000) == 0x94000000)
+		return FLB(fl_n, pc);
+	if (i >> 25 == 0x6b && !BIT(i, 23)) {
+		const unsigned op = BITS(i, 22, 21);
+		if (op == 1)
+			return 0;
+		if (op == 2)
+			return is_ret30(i) ? FLB(fl_r, pc) : -1;
+		if (op == 0 && BITS(i, 9, 5) >= 16 && BITS(i, 9, 5) <= 17 && BIT(i, 11))
+			return 0; /* ほかの関数への署名付きの尾の呼び出し (fl_walk と同じ) */
+	}
+	return -1;
+}
+/* code[] (ライブラリ 1 つ) の BL を全部調べて N と R を決める */
+static void fl_analyze(void)
+{
+	size_t bytes = (size_t)((fl_hi - fl_lo) / 32 + 8);
+	u8 *m = VirtualAlloc(NULL, 4 * bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	if (!m) {
+		fl_n = NULL;
+		return;
+	}
+	fl_n = m, fl_r = m + bytes, fl_a = m + 2 * bytes, fl_bl = m + 3 * bytes;
+	u64 nbl = 0;
+	for (int k = 0; k < ncode; k++)
+		for (u64 p = code[k].va; p + 4 <= code[k].va + code[k].size; p += 4) {
+			u32 i;
+			memcpy(&i, code[k].p + (p - code[k].va), 4);
+			if ((i & 0xfc000000) == 0x94000000)
+				FLSET(fl_bl, p), nbl++;
+		}
+	int iter = 0;
+	do {
+		fl_stat[7] = 0;
+		for (int k = 0; k < ncode; k++)
+			for (u64 p = code[k].va; p + 4 <= code[k].va + code[k].size; p += 4) {
+				if (!FLB(fl_bl, p))
+					continue;
+				u32 i;
+				memcpy(&i, code[k].p + (p - code[k].va), 4);
+				const u64 t = p + (u64)((i64)((u64)i << 38) >> 36);
+				if (!in_code(t) || is_stub(t))
+					continue; /* ほかのライブラリ (スタブ): 呼び出しの決まりに従う */
+				const int a = (fl_walk(p + 4, 0, NULL) & W_READ) != 0;
+				if (a && !FLB(fl_a, p)) {
+					FLSET(fl_a, p);
+					fl_func_rets(t);
+					fl_stat[7] = 1;
+				}
+				if (!FLB(fl_n, p)) {
+					const int e = fl_walk(t, 1, NULL);
+					if ((e & W_READ) || ((e & W_PASS) && a)) {
+						FLSET(fl_n, p);
+						fl_stat[7] = 1;
+					}
+				}
+			}
+		iter++;
+	} while (fl_stat[7] && iter < 64);
+	if (fl_stat[7]) { /* 変わらなくなる前に打ち切った: 答えが「要る」に足りないかもしれないので、このライブラリは全部「要る」に */
+		memset(fl_n, 0xff, bytes);
+		memset(fl_r, 0xff, bytes);
+		fl_stat[6]++;
+	}
+	u64 nn = 0, na = 0, nr = 0;
+	for (size_t b = 0; b < bytes; b++)
+		nn += (u64)__builtin_popcount(fl_n[b]), na += (u64)__builtin_popcount(fl_a[b]), nr += (u64)__builtin_popcount(fl_r[b]);
+	fl_stat[0] += nbl, fl_stat[1] += nn, fl_stat[2] += na, fl_stat[3] += nr, fl_stat[4] += (u64)iter;
+}
 static u8 *bits, *calls; /* calls: そのうち、BL の先 (呼ばれる入口。jit.h の a64_jit_cut のビット 1)。共有キャッシュの分のファイルを作る時だけ付ける */
 static u64 lo, hi;
 static int overlap;
@@ -210,6 +511,12 @@ static void run(void)
 	a64_jit_cut = overlap ? NULL : cut_at;
 	for (int k = 0; k < ncode; k++)
 		a64_jit_scan(code[k].p, code[k].va, code[k].size, mark, in_code);
+	if (dsc_out && !noflag) { /* 共有キャッシュの分だけ: 呼び出しと戻りの所のフラグを、ライブラリの中を調べて決める */
+		fl_lo = lo, fl_hi = hi + 4;
+		fl_analyze();
+		if (fl_n)
+			a64_jit_flagq = fl_query;
+	}
 	u64 last = ~0ull, t0 = __rdtsc();
 	int batch = 0;
 	static _Alignas(64) u8 page[4096];
@@ -261,6 +568,10 @@ static void run(void)
 	a64_jit_reset();
 	(void)t0;
 	a64_jit_cut = NULL;
+	a64_jit_flagq = NULL;
+	if (fl_n)
+		VirtualFree(fl_n, 0, MEM_RELEASE);
+	fl_n = NULL;
 	VirtualFree(bits, 0, MEM_RELEASE);
 	bits = NULL;
 }
@@ -274,6 +585,44 @@ static int add_macho(const u8 *h, const u8 *file, u64 fsize)
 		return -1;
 	memcpy(&ncmds, h + 16, 4);
 	const u8 *lc = h + 32;
+	/* 関数の頭 (共有キャッシュの分の時だけ。__LINKEDIT はキャッシュのビューで at() から引く) */
+	nfs = 0;
+	if (!file) {
+		u64 text_va = 0, le_va = 0, le_fo = 0;
+		u32 fso = 0, fss = 0;
+		const u8 *q = lc;
+		for (u32 k = 0; k < ncmds; k++) {
+			u32 cmd, sz;
+			memcpy(&cmd, q, 4);
+			memcpy(&sz, q + 4, 4);
+			if (cmd == 0x19 && !strncmp((const char *)q + 8, "__TEXT", 16))
+				memcpy(&text_va, q + 24, 8);
+			if (cmd == 0x19 && !strncmp((const char *)q + 8, "__LINKEDIT", 16))
+				memcpy(&le_va, q + 24, 8), memcpy(&le_fo, q + 40, 8);
+			if (cmd == 0x26)
+				memcpy(&fso, q + 8, 4), memcpy(&fss, q + 12, 4);
+			q += sz;
+		}
+		const u8 *d = fss && le_va && fso >= le_fo ? at(le_va + (fso - le_fo), fss) : NULL;
+		for (u64 a = text_va, j = 0; d && j < fss;) {
+			u64 v = 0;
+			for (int s = 0; j < fss; s += 7) {
+				u8 c = d[j++];
+				v |= (u64)(c & 0x7f) << s;
+				if (!(c & 0x80))
+					break;
+			}
+			if (!v)
+				break;
+			a += v;
+			if (nfs == capfs) {
+				capfs = capfs ? 2 * capfs : 65536;
+				fstarts = realloc(fstarts, capfs * sizeof *fstarts);
+			}
+			fstarts[nfs++] = a;
+		}
+		qsort(fstarts, nfs, sizeof *fstarts, fs_cmp);
+	}
 	for (u32 k = 0; k < ncmds; k++) {
 		u32 cmd, sz, ns;
 		memcpy(&cmd, lc, 4);
@@ -305,6 +654,9 @@ static int add_macho(const u8 *h, const u8 *file, u64 fsize)
 					const u8 *p = at(a, z);
 					if (p)
 						code[ncode++] = (struct range){a, z, p}, n++;
+					/* スタブ (ほかのライブラリへの呼び出しの中継): 呼び出しとフラグの扱い (fl_analyze) で、行き先をライブラリの外とみなす */
+					if (p && nstubs < 64 && (!strncmp((const char *)sec, "__stubs", 16) || !strncmp((const char *)sec, "__auth_stubs", 16)))
+						stubs[nstubs++] = (struct range){a, z, p};
 				}
 			}
 		}
@@ -332,7 +684,7 @@ static void do_macho(const char *path)
 	}
 	u32 cpu;
 	memcpy(&cpu, f + off + 4, 4);
-	nmaps = ncode = 0;
+	nmaps = ncode = nstubs = 0;
 	if (cpu != 0x0100000c || add_macho(f + off, f + off, n - off) <= 0) {
 		fprintf(stderr, "arm64 のコードが無い: %s\n", path);
 		return;
@@ -411,7 +763,7 @@ static void do_dsc(const char *dir, char **pat, int npat)
 		const u8 *mh = hit ? at(a, 4096) : NULL;
 		if (!mh)
 			continue;
-		ncode = 0;
+		ncode = nstubs = 0;
 		if (add_macho(mh, NULL, 0) <= 0)
 			continue;
 		u64 p0 = total_pages;
@@ -435,6 +787,8 @@ int main(int argc, char **argv)
 			overlap = 1; /* 前の形: ブロックを入口で切らない (比べる時) */
 		else if (argc > 1 && !strcmp(argv[1], "--stat"))
 			stat = 1; /* 命令の種類ごとのバイト数を出す */
+		else if (argc > 1 && !strcmp(argv[1], "--noflag"))
+			noflag = 1; /* 呼び出しと戻りの所のフラグを調べない (前の形。比べる時) */
 		else
 			break;
 		argc--;
@@ -505,6 +859,10 @@ int main(int argc, char **argv)
 	       (unsigned long long)a64_jstat.aot_saved);
 	if (stat)
 		st_print();
+	if (fl_stat[0])
+		printf("フラグ: BL %llu、うち呼ぶ所で要る %llu、戻った後で読む %llu、要る RET %llu、繰り返し 計 %llu、関数の範囲が分からず RET を全部 %llu、繰り返しを打ち切って全部 %llu\n",
+		       (unsigned long long)fl_stat[0], (unsigned long long)fl_stat[1], (unsigned long long)fl_stat[2], (unsigned long long)fl_stat[3],
+		       (unsigned long long)fl_stat[4], (unsigned long long)fl_stat[5], (unsigned long long)fl_stat[6]);
 	if (bench && bench_pages)
 		printf("読み込み: 1 ページ %.2f µs (あった %llu、無かった %llu)\n", (double)bench_tsc / 3900 / (double)bench_pages, (unsigned long long)a64_jstat.aot_pages, (unsigned long long)a64_jstat.aot_miss);
 	return 0;

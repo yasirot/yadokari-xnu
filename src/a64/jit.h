@@ -31,6 +31,9 @@ struct a64_jthr {
 	struct {
 		uint64_t pc, host;
 	} jc[A64_JC_N];
+#ifdef A64_FLAGCHECK
+	uint64_t poison_pc; /* 確かめの版: 最後に poison を読んだゲストの pc */
+#endif
 };
 
 /* 変換したコードの置き場を取る。hint は置きたい番地 (0 なら任せる)。取れなければ 0 (インタプリタだけで動く) */
@@ -107,6 +110,12 @@ void a64_aot_region(uint64_t va);
  * 変換器を作り直すとフォルダが替わるので、前のファイルを同じ名前で上書きしない (ydkproc が写していても作れる)。a64_jit_init の後で
  */
 int a64_dsc_vdir(const char *root, char *out, size_t n);
+/*
+ * 先に変換する道具だけ (aottool.c): 呼び出しと戻りの所で、ゲストのフラグが要るか。変換器がフラグの要る所を調べる時 (jit.c の live_at と、
+ * ブロックの後ろからの見積もり) に、pc の命令 i が BL、BLR、BR、RET なら聞く。0: 要らない、1: 要る、-1: 分からない (要るとみなす)。
+ * NULL (実行中の変換) なら、どれも要るとみなす (コンパイラの括り出した関数は、フラグを受け取ったり返したりする)
+ */
+extern int (*a64_jit_flagq)(uint64_t pc, uint32_t i);
 void a64_dsc_dir(const char *dir);
 int a64_dsc_attach(const char *path, uint64_t va, const uint8_t *uuid);
 int a64_dsc_create(const char *path, const uint8_t *uuid, uint64_t base, uint32_t npages);
@@ -128,6 +137,19 @@ extern struct a64_jstat a64_jstat;
 /* 1 なら、インタプリタに渡した命令を種類ごとに数える (a64_jit_print で出す) */
 extern int a64_jit_count;
 void a64_jit_print(void *file);
+/*
+ * 見本取り (a64run.c の YDK_A64_PROF) のため: ホストの番地 rip が何か。1: 変換したブロックの中 (w に、ブロックとその命令)、2: 共通の部分 (w->stub に名前)、0: ほか。
+ * a64_jit_imap: ブロック (頭が bhost) の命令ごとのコードの位置を off[0..n] に (off[n] は終わり)。命令の数。無ければ 0
+ */
+struct a64_where {
+	uint64_t pc, bpc;      /* 命令のゲストの番地、ブロックの頭 */
+	const uint8_t *bhost;  /* ブロックのコードの頭 */
+	uint32_t bsize, n, off; /* ブロックのコードの大きさ、命令の数、rip のブロックの中の位置 */
+	int dsc;               /* 共有キャッシュの分のファイルの範囲のブロック */
+	const char *stub;
+};
+int a64_jit_where(const void *rip, struct a64_where *w);
+uint32_t a64_jit_imap(const uint8_t *bhost, uint32_t *off, uint32_t max);
 /*
  * 不具合の場所を絞る時: ページの中の位置を混ぜた番号 (0〜65535) がこの範囲の外の命令は、分岐のほかは全部インタプリタに渡す
  * (環境変数 YDK_A64_BISECT=<から>-<まで>、a64run.c)

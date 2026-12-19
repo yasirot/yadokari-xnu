@@ -81,6 +81,7 @@ struct a64_thr {
 		uint64_t uctx, mc, mcsize;
 	} rec[SIGREC_N];
 	unsigned nrec;
+	uint32_t poison_seen; /* 確かめの版: 出した毒の回数 */
 };
 static struct a64_thr *thr[YDK_USLOTS];
 static int jit_on = -1, stat_on; /* jit_on: -1 はまだ決めていない */
@@ -416,11 +417,221 @@ static void do_sigreturn(int idx, struct a64_cpu *c, uint64_t next)
 	(void)after(idx, &r, mc.pc); /* 戻る途中で次のシグナルが来ていれば、その上に積む */
 }
 
+/*
+ * 見本取り (YDK_A64_PROF=<フォルダ>。速さを詰める時だけ): 別のスレッドが 1 ms ごとにゲストのスレッドを止めて rip を取る。終わる時 (leaving) に
+ * <フォルダ>\p<pid>-<回>.txt へ、行き先ごとの数と、多いブロックの命令ごとの数とコードを書く。読むのは tools/a64/prof.py
+ */
+static HANDLE prof_th[YDK_USLOTS];
+static char prof_dir[MAX_PATH];
+static uint64_t dsc_base; /* 下の shared_region_check_np の答え */
+#define JIT_IMAP_MAX 2048
+static uint64_t *prof_buf;
+static volatile LONG prof_n, prof_seq;
+#define PROF_MAX (4u << 20)
+static DWORD WINAPI prof_loop(void *arg)
+{
+	(void)arg;
+	HANDLE tm = CreateWaitableTimerExW(NULL, NULL, 2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+	LARGE_INTEGER due = {.QuadPart = -10000};
+	for (;;) {
+		if (tm && SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE))
+			WaitForSingleObject(tm, INFINITE);
+		else
+			Sleep(1);
+		for (int i = 0; i < YDK_USLOTS; i++) {
+			HANDLE h = prof_th[i];
+			if (!h || SuspendThread(h) == (DWORD)-1)
+				continue;
+			CONTEXT x = {.ContextFlags = CONTEXT_CONTROL};
+			const int ok = GetThreadContext(h, &x);
+			ResumeThread(h);
+			LONG k = prof_n;
+			if (ok && k < (LONG)PROF_MAX) {
+				prof_buf[k] = x.Rip;
+				prof_n = k + 1;
+			}
+		}
+	}
+	return 0;
+}
+static void prof_start(void)
+{
+	const char *e = getenv("YDK_A64_PROF");
+	if (!e || !*e || snprintf(prof_dir, sizeof prof_dir, "%s", e) >= (int)sizeof prof_dir)
+		return;
+	prof_buf = VirtualAlloc(NULL, PROF_MAX * sizeof *prof_buf, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	HANDLE h = prof_buf ? CreateThread(NULL, 64 * 1024, prof_loop, NULL, 0, NULL) : NULL;
+	if (h) {
+		SetThreadPriority(h, THREAD_PRIORITY_TIME_CRITICAL);
+		CloseHandle(h);
+	} else {
+		prof_dir[0] = 0;
+	}
+}
+static void prof_add(int idx)
+{
+	if (!prof_dir[0])
+		return;
+	HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, GetCurrentThreadId());
+	HANDLE old = InterlockedExchangePointer(&prof_th[idx], h);
+	if (old)
+		CloseHandle(old);
+}
+static int by_u64(const void *a, const void *b)
+{
+	uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+	return x < y ? -1 : x > y;
+}
+struct prof_blk {
+	const uint8_t *host;
+	uint64_t pc;
+	uint32_t size, n, hits;
+	int dsc;
+	uint32_t first, last; /* 見本の並び (並べ替えた後) の、このブロックの範囲 */
+};
+static int by_hits(const void *a, const void *b)
+{
+	const struct prof_blk *x = a, *y = b;
+	return x->hits < y->hits ? 1 : x->hits > y->hits ? -1 : 0;
+}
+static void prof_flush(void)
+{
+	LONG n = prof_n;
+	if (!prof_dir[0] || n <= 0)
+		return;
+	char path[MAX_PATH + 64];
+	snprintf(path, sizeof path, "%s\\p%lu-%ld.txt", prof_dir, GetCurrentProcessId(), InterlockedIncrement(&prof_seq));
+	FILE *f = fopen(path, "w");
+	/* 見本の写しとブロックの表は、使う時だけ取る (取っておく静的な場所にすると、どの ydkproc にもコミットが付く) */
+	uint64_t *s = VirtualAlloc(NULL, (size_t)n * sizeof *s, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	struct prof_blk *bl = VirtualAlloc(NULL, 65536 * sizeof *bl, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	if (s)
+		memcpy(s, prof_buf, (size_t)n * sizeof *s);
+	prof_n = 0;
+	if (!f || !s || !bl) {
+		if (f)
+			fclose(f);
+		if (s)
+			VirtualFree(s, 0, MEM_RELEASE);
+		if (bl)
+			VirtualFree(bl, 0, MEM_RELEASE);
+		return;
+	}
+	qsort(s, (size_t)n, sizeof *s, by_u64);
+	HMODULE self = GetModuleHandleA(NULL);
+	/* 行き先ごと: jit (ブロックの中。共有キャッシュの分と、ほか)、stub:<名前>、mod:<モジュール>、other */
+	uint32_t nb = 0, jit_d = 0, jit_o = 0, other = 0;
+	static struct {
+		const char *nm;
+		uint32_t c;
+	} cat[64];
+	int nc = 0;
+	for (LONG i = 0; i < n;) {
+		LONG j = i;
+		while (j < n && s[j] == s[i])
+			j++;
+		struct a64_where w;
+		const int r = a64_jit_where((const void *)(uintptr_t)s[i], &w);
+		const char *nm = NULL;
+		char mod[64];
+		if (r == 1) {
+			if (nb && bl[nb - 1].host == w.bhost) {
+				bl[nb - 1].hits += (uint32_t)(j - i);
+				bl[nb - 1].last = (uint32_t)j;
+			} else if (nb < 65536) {
+				bl[nb++] = (struct prof_blk){w.bhost, w.bpc, w.bsize, w.n, (uint32_t)(j - i), w.dsc, (uint32_t)i, (uint32_t)j};
+			}
+			*(w.dsc ? &jit_d : &jit_o) += (uint32_t)(j - i);
+		} else if (r == 2) {
+			nm = w.stub;
+		} else {
+			HMODULE m = NULL;
+			if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(uintptr_t)s[i], &m) && m) {
+				char full[MAX_PATH];
+				DWORD l = GetModuleFileNameA(m, full, sizeof full);
+				const char *b = l ? strrchr(full, '\\') : NULL;
+				snprintf(mod, sizeof mod, "%s", m == self ? "ydkproc" : b ? b + 1 : "?");
+				nm = mod;
+			} else {
+				other += (uint32_t)(j - i);
+			}
+		}
+		if (nm) {
+			int k = 0;
+			while (k < nc && strcmp(cat[k].nm, nm))
+				k++;
+			if (k == nc && nc < 64)
+				cat[nc++].nm = _strdup(nm), cat[k].c = 0;
+			if (k < nc)
+				cat[k].c += (uint32_t)(j - i);
+		}
+		i = j;
+	}
+	fprintf(f, "P pid %lu n %ld jit_dsc %u jit_other %u other %u dsc_base %llx\n", GetCurrentProcessId(), n, jit_d, jit_o, other, (unsigned long long)dsc_base);
+	for (int k = 0; k < nc; k++)
+		fprintf(f, "C %s %u\n", cat[k].nm, cat[k].c);
+	/* ydkproc の中の多い所 (nm で関数を引く) */
+	for (LONG i = 0; i < n;) {
+		LONG j = i;
+		while (j < n && s[j] == s[i])
+			j++;
+		HMODULE m = NULL;
+		if (j - i >= 3 && a64_jit_where((const void *)(uintptr_t)s[i], &(struct a64_where){0}) == 0 &&
+		    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(uintptr_t)s[i], &m) && m == self)
+			fprintf(f, "X %llx %ld\n", (unsigned long long)s[i], j - i);
+		i = j;
+	}
+	qsort(bl, nb, sizeof *bl, by_hits);
+	static uint32_t off[JIT_IMAP_MAX + 1];
+	for (uint32_t b = 0; b < nb && b < 60; b++) {
+		const struct prof_blk *p = &bl[b];
+		fprintf(f, "B %llx %llx %u %u %u %d\n", (unsigned long long)p->pc, (unsigned long long)(uintptr_t)p->host, p->size, p->n, p->hits, p->dsc);
+		const uint32_t ni = a64_jit_imap(p->host, off, JIT_IMAP_MAX);
+		if (!ni)
+			continue;
+		/* 命令ごとの数 (見本は番地の順に並んでいる) */
+		uint32_t q = p->first;
+		for (uint32_t k = 0; k < ni; k++) {
+			uint32_t c = 0;
+			while (q < p->last && s[q] < (uint64_t)(uintptr_t)p->host + off[k + 1])
+				c++, q++;
+			/* 見本のある命令と、その前後 3 つ */
+			int hot = 0;
+			for (int d = -3; d <= 3 && !hot; d++) {
+				int64_t kk = (int64_t)k + d;
+				if (kk < 0 || kk >= ni)
+					continue;
+				uint64_t lo = (uint64_t)(uintptr_t)p->host + off[kk], hi = (uint64_t)(uintptr_t)p->host + off[kk + 1];
+				LONG a = p->first, z = p->last;
+				while (a < z && s[a] < lo)
+					a++;
+				hot = a < z && s[a] < hi;
+			}
+			if (!hot)
+				continue;
+			const uint64_t pc = p->pc + 4ull * k;
+			/* ゲストのメモリは直に触らない (終わる途中では外されていることがあり、フォルトがゲストのシグナルになる) */
+			uint32_t word = 0;
+			SIZE_T got = 0;
+			if (!ReadProcessMemory(GetCurrentProcess(), (const void *)(uintptr_t)pc, &word, 4, &got) || got != 4)
+				word = 0;
+			fprintf(f, "I %llx %08x %u %u %u ", (unsigned long long)pc, word, off[k], off[k + 1] - off[k], c);
+			for (uint32_t z = off[k]; z < off[k + 1]; z++)
+				fprintf(f, "%02x", p->host[z]);
+			fputc('\n', f);
+		}
+	}
+	fclose(f);
+	VirtualFree(s, 0, MEM_RELEASE);
+	VirtualFree(bl, 0, MEM_RELEASE);
+}
+
 /* 終わる前 (exit、exec): 変換したものを取っておき、数を出す */
 static void leaving(void)
 {
 	if (!jit_on)
 		return;
+	prof_flush();
 	a64_aot_save((uint64_t)16 << 20);
 	a64_aot_count();
 	if (stat_on) {
@@ -439,6 +650,11 @@ static void leaving(void)
 		fprintf(stderr, "a64life: 一生 %.2f ms、システムコール %lld 回 %.2f ms、フォルト %lld 回 %.2f ms\n", (double)(c0 - st_born) / ms, st_sys_n, (double)st_sys_tsc / ms,
 			st_fault_n, (double)st_fault_tsc / ms);
 		a64_jit_print(stderr);
+		uint64_t poison = 0; /* 確かめの版 (jit.c の A64_FLAGCHECK): しまうのを省いたフラグを読んだ回数。ふつうの版では 0 */
+		for (int i = 0; i < YDK_USLOTS; i++)
+			poison += thr[i] ? thr[i]->j.pad : 0;
+		if (poison)
+			fprintf(stderr, "a64jit: NG フラグの毒を読んだ %llu 回\n", (unsigned long long)poison);
 		if (thr[1] && thr[1]->j.ras_base) /* 戻り番地を積む所 (jit.c の S_enter が 64 KB の境目にそろえる)。YDK_A64_STACK_TOUCH の内に収まっていること */
 			fprintf(stderr, "a64jit: 戻り番地の置き場: スタックの上端から %llu KB 下\n", (unsigned long long)(ydk_hstack(1) - thr[1]->j.ras_base) >> 10);
 		fprintf(stderr, "a64sys:"); /* 番号の頭: 1 は Mach、2 は BSD、3 は機種ごと */
@@ -711,6 +927,12 @@ static void __attribute__((noreturn)) a64_loop(int idx)
 		enum a64_stop st = jit_on ? a64_jit_run(&t->j) : a64_run(c, A64_CHUNK);
 		__atomic_signal_fence(__ATOMIC_SEQ_CST);
 		t->busy = 1;
+		if (t->j.pad && t->j.pad != t->poison_seen) { /* 確かめの版 (jit.c の A64_FLAGCHECK) だけ: 毒を読んだ。シグナルで終わるプロセスでも分かるよう、その時に出す */
+#ifdef A64_FLAGCHECK
+			fprintf(stderr, "a64jit: NG フラグの毒を読んだ (pid %lu、のべ %u 回、読んだ pc %#llx、今の pc %#llx)\n", GetCurrentProcessId(), t->j.pad, (unsigned long long)t->j.poison_pc, (unsigned long long)c->pc);
+#endif
+			t->poison_seen = t->j.pad;
+		}
 		uint32_t code;
 		switch (st) {
 		case A64_SVC:
@@ -771,6 +993,7 @@ static void __attribute__((noreturn, used)) a64_entry(int idx, int first)
 		c->icache_inval = NULL;
 		if (jit_on)
 			a64_jit_thread(&t->j, &ydk_slot(idx)->a64_stop);
+		prof_add(idx);
 	}
 	a64_loop(idx);
 }
@@ -797,6 +1020,8 @@ void ydk_a64_warm(int idx)
 		e = getenv("YDK_A64_STAT");
 		stat_on = e && *e && *e != '0';
 		a64_jit_count = stat_on && *e == '2';
+		if (on)
+			prof_start();
 		e = getenv("YDK_A64_BISECT");
 		if (e && strchr(e, '-')) {
 			a64_jit_lo = (uint32_t)strtoul(e, NULL, 0);

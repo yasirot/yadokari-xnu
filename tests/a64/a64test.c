@@ -417,6 +417,22 @@ static int diff(uint64_t count)
 				uint64_t v = val();
 				memcpy(m0 + 8 * k, &v, 8);
 			}
+			if (!n) {
+				/*
+				 * 置き場を空にした直後の最初のブロックが BRK で始まる時 (その 1 バイトがコードの置き場のちょうど頭に来る)。前は a64_jit_priv が
+				 * 頭の 2 バイトを断っていて、受けない例外 (0xC0000096) で落ちた (2026-12-19、6 本に 1 本ほど)
+				 */
+				a64_init(&jt.cpu);
+				jt.cpu.pc = (uint64_t)(uintptr_t)code;
+				jt.cpu.sp = (uint64_t)(uintptr_t)dmem + 4096;
+				a64_jit_thread(&jt, NULL);
+				const int rb = guarded_run(1);
+				if (rb != A64_BRK || jt.cpu.pc != (uint64_t)(uintptr_t)code) {
+					printf("NG 置き場の頭の BRK: %d (正しくは %d)、pc %+lld\n", rb, A64_BRK, (long long)(jt.cpu.pc - (uint64_t)(uintptr_t)code));
+					bad++;
+				}
+				a64_jit_reset();
+			}
 		}
 		uint32_t *p = code + at, len = 1 + (uint32_t)(rnd() >> 40) % 10;
 		static struct a64_cpu init;
