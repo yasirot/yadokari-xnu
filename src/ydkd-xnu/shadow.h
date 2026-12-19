@@ -20,6 +20,7 @@ int32_t shadow_same(int32_t sid, uint64_t addr, uint64_t page);
  * 版 26: __DATA_CONST は別のファイル (区画) なので、番地ごとに区画も返す (sec が NULL でなければ)
  */
 HANDLE shadow_section(int32_t sid);
+int shadow_is_a64(int32_t sid); /* arm64e の shared cache の影 (YDK_A64_SHADOW=1) */
 const struct ydk_shadow_desc *shadow_desc(int32_t sid);
 uint64_t shadow_foff(int32_t sid, uint64_t addr, uint32_t *prot);
 uint64_t shadow_locate(int32_t sid, uint64_t addr, uint32_t *prot, HANDLE *sec);

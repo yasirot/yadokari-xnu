@@ -51,6 +51,7 @@
 #include <ydk_xnu/window.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#include "../a64/tbfix.h" /* arm64e の影で、TBFIX のある粒を初めから穴にする (place) */
 
 extern const struct ydk_host_ops *ydk_host;
 extern void kprintf(const char *fmt, ...) __printflike(1, 2);
@@ -139,7 +140,14 @@ static pmap_t volatile shkey[SH_MAX_PM];
 static volatile uint32_t sh_hi;
 #define SH_PM_HASH 2048
 static int16_t sh_hash[SH_PM_HASH];
-static volatile uint64_t sh_glo = UINT64_MAX, sh_ghi; /* どの影の帯も含む範囲 (広がるだけ) */
+static volatile uint64_t sh_glo = UINT64_MAX, sh_ghi; /* x86_64 のどの影の帯も含む範囲 (広がるだけ) */
+/* arm64 の影 (ydk_a64_shadow=1) の帯。x86_64 の帯と分ける (1 つにすると 6GB から 128TB までのほとんどが帯に入り、x86_64 のプロセスの口も絞れない) */
+static volatile uint64_t sh_alo = UINT64_MAX, sh_ahi;
+static inline bool
+sh_in(uint64_t lo, uint64_t hi)
+{
+	return (hi > sh_glo && lo < sh_ghi) || (hi > sh_alo && lo < sh_ahi);
+}
 
 /* shadow_same のロックフリーキャッシュ (読み取り専用共有キャッシュ物理ページの 4KB 比較 2.17 µs/回を省く。12-14) */
 #define SH_SAME_CACHE 32768
@@ -854,7 +862,7 @@ int ydk_shadow_fault(pmap_t pmap, uint64_t va);
 int
 ydk_shadow_fault(pmap_t pmap, uint64_t va)
 {
-	if (sh_active == 0 || va < sh_glo || va >= sh_ghi || pmap == kernel_pmap || sh_lazy == 0) {
+	if (sh_active == 0 || !sh_in(va, va + 1) || pmap == kernel_pmap || sh_lazy == 0) {
 		return 0;
 	}
 	/* ydk_simshadow: シミュレーターの process で、dyld_sim が貼った iPad のキャッシュに影をまだ置いていなければ置く */
@@ -1034,7 +1042,8 @@ sid_for(const uint8_t *uuid, uint64_t slide)
 				kprintf("ydk: shadow: too many 64MB units (%u)\n", nu);
 				sid = -1;
 			}
-			if (sid > 0) {
+			/* arm64e の cache (ydk_a64_shadow) はホストが元の file を置く。band には入れない */
+			if (sid > 0 && !(d.nmaps > 0 && d.maps[0].addr < SHARED_REGION_BASE_X86_64)) {
 				extern void ydk_band_sid(int sidx, int32_t sid, const struct ydk_shadow_desc *d);
 				ydk_band_sid(i, sid, &sids[i].d); /* band_ydk.c (起動の引数 ydk_band=1) */
 			}
@@ -1165,12 +1174,12 @@ place(pmap_t pmap, int32_t upid, int sidx, uint64_t slide, const struct sh_bad *
 		s->lo = a < s->lo ? a : s->lo;
 		s->hi = e > s->hi ? e : s->hi;
 	}
-	uint64_t glo = sh_glo, ghi = sh_ghi;
-	if (s->lo < glo) {
-		sh_glo = s->lo;
+	volatile uint64_t *plo = s->lo < SHARED_REGION_BASE_X86_64 ? &sh_alo : &sh_glo, *phi = s->lo < SHARED_REGION_BASE_X86_64 ? &sh_ahi : &sh_ghi;
+	if (s->lo < *plo) {
+		*plo = s->lo;
 	}
-	if (s->hi > ghi) {
-		sh_ghi = s->hi;
+	if (s->hi > *phi) {
+		*phi = s->hi;
 	}
 	/*
 	 * __DATA_CONST: 見本を確かめる前と、見本が XNU のページと違った時は、その mapping を全部穴にする (影を使わない)。
@@ -1183,6 +1192,26 @@ place(pmap_t pmap, int32_t upid, int sidx, uint64_t slide, const struct sh_bad *
 			}
 			for (uint64_t o = 0; o < d->maps[i].size; o += SH_GRAN) {
 				(void)set_hole(s, d->maps[i].gbase + (uint32_t)(o >> YDK_SHADOW_GRAN_SHIFT));
+			}
+		}
+	}
+	/*
+	 * arm64e の cache (ydk_a64_shadow): TBFIX (src/a64/tbfix.h。ydkproc がプロセスの写しの上で時刻の定数を直す) のある粒は初めから穴にする。影に
+	 * 直した中身を置くと、後で同じ粒が穴になった時 (隣のページの VM_PROT_COPY など) に XNU の直していないページが見え (tests/a64/ttbfix.c)、
+	 * 直す時の写しが粒を切ると、残りのページが 1 つずつ fault する (replay は影の覆うページを先に入れないので)。決まった数なので「影をやめる」の数に入れない
+	 */
+	if (s->lo < SHARED_REGION_BASE_X86_64) {
+		for (size_t k = 0; k < sizeof(tb_fixes) / sizeof(tb_fixes[0]); k++) {
+			uint64_t va = tb_fixes[k].va + slide;
+			for (uint32_t i = 0; i < d->nmaps; i++) {
+				uint64_t a = d->maps[i].addr + slide;
+				if (va >= a && va < a + d->maps[i].size) {
+					uint32_t g = d->maps[i].gbase + (uint32_t)((va - a) >> YDK_SHADOW_GRAN_SHIFT);
+					if (set_hole(s, g) && !gran_is_dc(s, g)) {
+						s->nholes--;
+					}
+					break;
+				}
 			}
 		}
 	}
@@ -1301,7 +1330,7 @@ bool ydk_shadow_covers(pmap_t pmap, uint64_t va, uint32_t need_prot);
 bool
 ydk_shadow_covers(pmap_t pmap, uint64_t va, uint32_t need_prot)
 {
-	if (sh_active == 0 || va < sh_glo || va >= sh_ghi) {
+	if (sh_active == 0 || !sh_in(va, va + 1)) {
 		return false;
 	}
 	ydk_pmap_sync_lock(pmap);
@@ -1403,6 +1432,22 @@ dc_verify(task_t task, int sidx, uint64_t slide)
 	}
 }
 
+/*
+ * 起動の引数 ydk_a64_shadow=1 (既定 0): arm64 の共有領域 (arm64e の shared cache) にも影を置く (2026-12-20)。ホストが cache の元の file を
+ * 読むだけで置く (ydkd-xnu の shadow.c の a64_build_thread。環境変数 YDK_A64_SHADOW=1 も要る)。0 なら前のまま (arm64 の共有領域は影を素通り)
+ */
+static int sh_a64 = -1;
+static int
+a64_shadow_on(void)
+{
+	if (sh_a64 < 0) {
+		uint32_t v = 0;
+		(void)PE_parse_boot_argn("ydk_a64_shadow", &v, sizeof(v));
+		sh_a64 = v != 0;
+	}
+	return sh_a64;
+}
+
 /* 0021: タスクの地図に共有領域の submap が入った (task の錠の外) */
 void ydk_shared_region_attached(task_t task, vm_shared_region_t sr);
 static void shadow_attached(task_t task, vm_shared_region_t sr);
@@ -1412,7 +1457,10 @@ ydk_shared_region_attached(task_t task, vm_shared_region_t sr)
 	extern void ydk_replay_attach(task_t task);
 	if (sr != NULL && sr->sr_base_address != SHARED_REGION_BASE_X86_64) {
 		extern void ydk_a64_replay_attach(task_t task);
-		ydk_a64_replay_attach(task); /* arm64 の共有領域 (パッチ 0048)。影と、下の先回りの記録は x86_64 のキャッシュのもの */
+		if (a64_shadow_on()) {
+			shadow_attached(task, sr); /* 影を先に置く (ydk_a64_replay_attach は影の覆う所を飛ばす) */
+		}
+		ydk_a64_replay_attach(task); /* arm64 の共有領域 (パッチ 0048)。下の先回りの記録は x86_64 のキャッシュのもの */
 		return;
 	}
 	shadow_attached(task, sr);
@@ -1471,6 +1519,10 @@ ydk_shadow_new_pmap(pmap_t pmap, int32_t upid)
 	vm_shared_region_t sr = vm_shared_region_get(task);
 	if (sr == NULL) {
 		return;
+	}
+	if (sr->sr_base_address != SHARED_REGION_BASE_X86_64 && !a64_shadow_on()) {
+		vm_shared_region_deallocate(sr);
+		return; /* arm64 の共有領域は ydk_a64_shadow=1 の時だけ */
 	}
 	boolean_t sub = FALSE;
 	vm_map_t srmap = vm_shared_region_vm_map(sr);
@@ -2078,7 +2130,7 @@ ydk_pmap_range_cut(pmap_t pmap, uint64_t start, uint64_t end, vm_prot_t prot)
 			sc_note(start, end);
 		}
 	}
-	if (sh_active == 0 || end <= sh_glo || start >= sh_ghi || pmap == kernel_pmap) {
+	if (sh_active == 0 || !sh_in(start, end) || pmap == kernel_pmap) {
 		return;
 	}
 	ydk_pmap_sync_lock(pmap);

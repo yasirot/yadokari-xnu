@@ -115,6 +115,15 @@ static struct shadow {
 	volatile LONG band_nord;
 	uint32_t grp[64];
 	int ngrp;
+	/*
+	 * arm64e の shared cache の影 (2026-12-20。環境変数 YDK_A64_SHADOW=1 と、置き場 YDK_A64_CACHE (ydkd-xnu の --a64 の時は main.c が入れる))。
+	 * 写しを作らず、元の file ごとの section をそのまま置く (書き換えが要らない: 変換器がゲストのページを書き換えずに読む)。見出しの mapping の
+	 * file は a64_sec の番号、foff は file の中の位置 (64KB にそろわないことがある。placeholder を割れば 4KB の境で置ける)
+	 */
+	int a64;
+	HANDLE a64_sec[16];
+	const uint8_t *a64_view[16];
+	uint64_t a64_vsize[16];
 } sh[MAX_SHADOWS];
 static int nsh;
 static SRWLOCK sh_lock = SRWLOCK_INIT;
@@ -167,9 +176,19 @@ int shadow_init(const char *dir)
 	return 1;
 }
 
+/* arm64e の shared cache の影を使うか (環境変数 YDK_A64_SHADOW=1。既定は使わない) */
+static int a64_on(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_A64_SHADOW");
+		v = e && *e == '1';
+	}
+	return v;
+}
 int shadow_enabled(void)
 {
-	return sh_enabled;
+	return sh_enabled || a64_on();
 }
 
 static void hex16(char *o, const uint8_t *u)
@@ -1368,6 +1387,119 @@ static uint32_t image_fill(struct shadow *s, const uint32_t *grp, int n, const c
 	return filled;
 }
 
+/*
+ * arm64e の shared cache の組 (YDK_A64_CACHE の置き場の dyld_shared_cache_arm64e と、その後ろの .01 などの file)。本体の UUID (見出しの 0x58) が uuid と
+ * 合えば、file の数 (paths があれば道を入れる。本体が [0])。合わなければ 0
+ */
+static int a64_find(const uint8_t *uuid, char (*paths)[MAX_PATH], int max)
+{
+	const char *dir = getenv("YDK_A64_CACHE");
+	char p[MAX_PATH];
+	if (!dir || !*dir || snprintf(p, sizeof p, "%s\\dyld_shared_cache_arm64e", dir) >= (int)sizeof p)
+		return 0;
+	HANDLE f = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+	uint8_t hd[0x68];
+	DWORD k = 0;
+	const int ok = f != INVALID_HANDLE_VALUE && ReadFile(f, hd, sizeof hd, &k, NULL) && k == sizeof hd && !memcmp(hd, "dyld_v1", 7) && !memcmp(hd + 0x58, uuid, 16);
+	if (f != INVALID_HANDLE_VALUE)
+		CloseHandle(f);
+	if (!ok)
+		return 0;
+	int n = 0;
+	if (paths && max > 0)
+		snprintf(paths[n], MAX_PATH, "%s", p);
+	n++;
+	WIN32_FIND_DATAA fd;
+	char pat[MAX_PATH];
+	snprintf(pat, sizeof pat, "%s\\dyld_shared_cache_arm64e.*", dir);
+	HANDLE h = FindFirstFileA(pat, &fd);
+	if (h == INVALID_HANDLE_VALUE)
+		return n;
+	do {
+		const size_t l = strlen(fd.cFileName);
+		/* Windows の型は「名前.*」で拡張子の無い本体の名前にも当たる (本体は上で [0] に入れた) */
+		if (!_stricmp(fd.cFileName, "dyld_shared_cache_arm64e") || (l > 4 && !strcmp(fd.cFileName + l - 4, ".map")) || (l > 6 && !strcmp(fd.cFileName + l - 6, ".atlas")) ||
+		    (l > 8 && !strcmp(fd.cFileName + l - 8, ".symbols")))
+			continue;
+		if (paths && n < max)
+			snprintf(paths[n], MAX_PATH, "%s\\%s", dir, fd.cFileName);
+		n++;
+	} while (FindNextFileA(h, &fd) && n < 16);
+	FindClose(h);
+	return n;
+}
+/*
+ * arm64e の影を開く: file ごとに section と ydkd-xnu の中の読むだけのビュー (shadow_same が比べる)。mapping は、読むだけで slide info の無いもの
+ * (__TEXT、__LINKEDIT、読むだけの dylddata)。両端を 64KB の境まで削る (粒は番地にそろえる。file の中の位置は 4KB の境のまま)
+ */
+static DWORD WINAPI a64_build_thread(void *arg)
+{
+	struct shadow *s = arg;
+	char paths[16][MAX_PATH];
+	ULONGLONG t0 = GetTickCount64();
+	const int n = a64_find(s->uuid, paths, 16);
+	int r = n > 0 && n <= 16 ? 0 : -1;
+	struct shadow_hdr *h = &s->hdr;
+	memset(h, 0, sizeof *h);
+	memcpy(h->magic, SHADOW_MAGIC, 8);
+	memcpy(h->uuid, s->uuid, 16);
+	for (int g = 0; r == 0 && g < n; g++) {
+		HANDLE f = CreateFileA(paths[g], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+		LARGE_INTEGER z = {0};
+		HANDLE sec = f != INVALID_HANDLE_VALUE && GetFileSizeEx(f, &z) ? CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+		const uint8_t *v = sec ? MapViewOfFile(sec, FILE_MAP_READ, 0, 0, 0) : NULL;
+		if (f != INVALID_HANDLE_VALUE)
+			CloseHandle(f);
+		if (!v || memcmp(v, "dyld_v1", 7)) {
+			r = -1;
+			break;
+		}
+		s->a64_sec[g] = sec;
+		s->a64_view[g] = v;
+		s->a64_vsize[g] = (uint64_t)z.QuadPart;
+		uint32_t mo, mc, so = 0, sc = 0;
+		memcpy(&mo, v + 16, 4);
+		memcpy(&mc, v + 20, 4);
+		if (mo >= 0x140) {
+			memcpy(&so, v + 0x138, 4);
+			memcpy(&sc, v + 0x13c, 4);
+		}
+		for (uint32_t k = 0; k < mc && k < 64; k++) {
+			uint64_t m[4];
+			memcpy(m, v + mo + (uint64_t)k * 32, 32);
+			const uint32_t maxp = (uint32_t)m[3], initp = (uint32_t)(m[3] >> 32);
+			uint64_t slide_size = 0;
+			if (so && k < sc)
+				memcpy(&slide_size, v + so + (uint64_t)k * 56 + 32, 8);
+			if ((maxp & 2) || slide_size)
+				continue; /* 書ける所と、起動の時に中身が書き換わる所 (slide info) は影にしない */
+			const uint64_t lo = (m[0] + GRAN - 1) & ~(GRAN - 1), hi = (m[0] + m[1]) & ~(GRAN - 1);
+			if (hi < lo + GRAN || m[2] + (hi - m[0]) > (uint64_t)z.QuadPart)
+				continue;
+			if (h->nmaps == YDK_SHADOW_MAXMAPS)
+				break;
+			const uint32_t i = h->nmaps++;
+			h->maps[i].addr = lo;
+			h->maps[i].size = hi - lo;
+			h->maps[i].foff = m[2] + (lo - m[0]); /* file の中の位置 */
+			h->maps[i].cache_off = h->maps[i].foff;
+			h->maps[i].file = (uint32_t)g;
+			h->maps[i].prot = initp & 7;
+		}
+	}
+	if (r == 0 && !h->nmaps)
+		r = -1;
+	if (r == 0)
+		make_desc(s);
+	s->build_ms = GetTickCount64() - t0;
+	if (r == 0)
+		eprintf("ydkd-xnu: arm64e の shared cache の影を使う: %s ほか %d 個 (%llu ms、mapping %u 個、粒 %u)\n", paths[0], n - 1,
+			(unsigned long long)s->build_ms, s->desc.nmaps, s->desc.ngran);
+	else
+		eprintf("ydkd-xnu: arm64e の shared cache の影を使えない (file %d 個)\n", n);
+	InterlockedExchange(&s->state, r == 0 ? 2 : -1);
+	return 0;
+}
 static DWORD WINAPI build_thread(void *arg)
 {
 	struct shadow *s = arg;
@@ -1473,7 +1605,7 @@ static DWORD WINAPI build_thread(void *arg)
 
 int32_t shadow_open(const uint8_t *uuid, uint64_t slide, struct ydk_shadow_desc *desc, uint64_t *stats)
 {
-	if (!sh_enabled)
+	if (!sh_enabled && !a64_on())
 		return -1;
 	AcquireSRWLockExclusive(&sh_lock);
 	int i;
@@ -1494,15 +1626,18 @@ int32_t shadow_open(const uint8_t *uuid, uint64_t slide, struct ydk_shadow_desc 
 	}
 	if (i == nsh) {
 		uint32_t grp[64];
-		if (nsh == MAX_SHADOWS || hostfs_dsc_group(uuid, grp, 64) <= 0) {
+		const int x86 = sh_enabled && nsh < MAX_SHADOWS && hostfs_dsc_group(uuid, grp, 64) > 0;
+		const int a64 = !x86 && a64_on() && nsh < MAX_SHADOWS && a64_find(uuid, NULL, 0) > 0;
+		if (!x86 && !a64) {
 			ReleaseSRWLockExclusive(&sh_lock);
 			return -1; /* 表のそろった共有キャッシュでない (取り込み中のものは後でまた) */
 		}
 		memcpy(sh[i].uuid, uuid, 16);
 		sh[i].slide = slide;
 		sh[i].state = 1;
+		sh[i].a64 = a64;
 		nsh++;
-		HANDLE th = CreateThread(NULL, 0, build_thread, &sh[i], 0, NULL);
+		HANDLE th = CreateThread(NULL, 0, a64 ? a64_build_thread : build_thread, &sh[i], 0, NULL);
 		if (th)
 			CloseHandle(th);
 		else
@@ -1589,6 +1724,20 @@ static uint64_t locate(struct shadow *s, uint64_t addr, uint32_t *prot, HANDLE *
 	 * band: 本体の mapping は band で引く。__DATA_CONST (別のファイルの影) は下の dc の表で引く (12-11: 前は band で引けずに
 	 * shadow_same が「違う」と答え、arch 層が __DATA_CONST の影を切って、その読みが全部 XNU まで来ていた)
 	 */
+	if (s->a64) { /* file ごとの section。ydkproc には読むだけで置く (実行は変換したコードがする) */
+		for (uint32_t i = 0; i < s->hdr.nmaps; i++)
+			if (addr >= s->hdr.maps[i].addr && addr < s->hdr.maps[i].addr + s->hdr.maps[i].size) {
+				const uint32_t f = s->hdr.maps[i].file;
+				if (prot)
+					*prot = s->hdr.maps[i].prot & ~(uint32_t)YDK_PROT_EXEC;
+				if (sec)
+					*sec = s->a64_sec[f];
+				if (view)
+					*view = s->a64_view[f], *vsize = s->a64_vsize[f];
+				return s->hdr.maps[i].foff + (addr - s->hdr.maps[i].addr);
+			}
+		return UINT64_MAX;
+	}
 	if (s->band) {
 		uint64_t r = band_locate(s, addr, prot, sec, view, vsize);
 		if (r != UINT64_MAX)
@@ -1633,10 +1782,16 @@ uint64_t shadow_locate(int32_t sid, uint64_t addr, uint32_t *prot, HANDLE *sec)
 	return s ? locate(s, addr, prot, sec, NULL, NULL) : UINT64_MAX;
 }
 
+int shadow_is_a64(int32_t sid)
+{
+	struct shadow *s = get(sid);
+	return s && s->a64;
+}
+
 HANDLE shadow_section(int32_t sid)
 {
 	struct shadow *s = get(sid);
-	return s ? s->section : NULL;
+	return s ? (s->a64 ? s->a64_sec[0] : s->section) : NULL;
 }
 
 const struct ydk_shadow_desc *shadow_desc(int32_t sid)

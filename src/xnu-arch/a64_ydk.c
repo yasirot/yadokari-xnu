@@ -154,7 +154,7 @@ static struct ar_slot ar_slots[AR_SLOTS];
 static struct ar_name ar_names[AR_NAMES];
 static volatile int ar_open;  /* 記録しているスロットの数 (0 なら ydk_a64_replay_note はすぐ戻る) */
 static int ar_on = -1;
-static uint64_t ar_clock, ar_rec, ar_hits, ar_pages, ar_attach;
+static uint64_t ar_clock, ar_rec, ar_hits, ar_pages, ar_attach, ar_skip_sh;
 static LCK_MTX_DECLARE(ar_mtx, &a64_comm_grp);
 
 extern void proc_selfname(char *buf, int size);
@@ -295,6 +295,23 @@ ydk_a64_replay_attach(task_t task)
 	if (n > 0) {
 		__atomic_fetch_add(&ar_hits, 1, __ATOMIC_RELAXED);
 	}
+	/*
+	 * 影 (shadow_ydk.c、起動の引数 ydk_a64_shadow=1) が覆うページは先に入れない (入れると、その粒が影の穴になる)。影が無ければ何も覆わない
+	 */
+	extern void ydk_shadow_covers_batch(pmap_t pmap, const uint64_t *va_fl, uint32_t n, uint8_t *out);
+	uint8_t cov[256];
+	uint32_t kept = 0;
+	for (uint32_t i = 0; i < n; i += 256) {
+		uint32_t c = n - i < 256 ? n - i : 256;
+		ydk_shadow_covers_batch(pmap, va + i, c, cov);
+		for (uint32_t j = 0; j < c; j++) {
+			if (!cov[j]) {
+				va[kept++] = va[i + j];
+			}
+		}
+	}
+	__atomic_fetch_add(&ar_skip_sh, n - kept, __ATOMIC_RELAXED);
+	n = kept;
 	uint64_t done[256];
 	for (uint32_t i = 0; i < n;) {
 		uint32_t k = 0;
@@ -363,6 +380,6 @@ void
 ydk_a64_replay_dump(void)
 {
 	if (ar_attach > 0) {
-		kprintf("ydk_a64_replay: つないだ %llu、記録が当たった %llu、先に置いた %llu 枚\n", ar_attach, ar_hits, ar_pages);
+		kprintf("ydk_a64_replay: つないだ %llu、記録が当たった %llu、先に置いた %llu 枚、影が覆うので飛ばした %llu 枚\n", ar_attach, ar_hits, ar_pages, ar_skip_sh);
 	}
 }

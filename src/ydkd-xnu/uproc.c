@@ -4884,6 +4884,12 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 #define REUSE_PH_LO 0x7ff800000000ull
 #define REUSE_PH_HI 0x7fffffe01000ull
 #define REUSE_PH_MAX64 384
+/* arm64 の ydkproc が後から置くビューの帯 (src/ydkproc/a64run.c の JIT_AT から数える。src/a64/aot.c): a64.aot のビューと hot (+4〜+8 GB)、shared cache の AOT (+16〜+80 GB) */
+#define REUSE_A64_JIT 0x7e0000000000ull
+#define REUSE_A64_AOT_LO (REUSE_A64_JIT + (4ull << 30))
+#define REUSE_A64_AOT_HI (REUSE_A64_JIT + (8ull << 30))
+#define REUSE_A64_DSC_LO (REUSE_A64_JIT + (16ull << 30))
+#define REUSE_A64_DSC_HI (REUSE_A64_JIT + (80ull << 30))
 	struct pageset *kept_ph = NULL, *kept_ph64 = NULL;
 	uint64_t a = 0x10000;
 	MEMORY_BASIC_INFORMATION m;
@@ -4903,6 +4909,15 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 			goto reuse_fail;
 		}
 		if (m.State == MEM_FREE || busy_contains(u, b, e) || (keep_sv && sv_covers(u, b, e))) {
+			a = e;
+			continue;
+		}
+		/*
+		 * arm64 の ydkproc が後から置くビュー (a64.aot の伸びた分、shared cache の AOT): ydkproc のもの。shared cache の AOT のビューは作り置きの後
+		 * (ゲストが shared cache を聞いた時) に置くので、初期のスナップショットに無く、前はここで外していた。ydkproc はビューがあるつもりで読み、
+		 * 使い回した子が SIGSEGV で落ちた (2026-12-20、ubench の fork)。ydkproc はこの帯の外には置かない (aot.c)
+		 */
+		if (to_veh == REUSE_TO_A64 && m.Type == MEM_MAPPED && ((b >= REUSE_A64_AOT_LO && e <= REUSE_A64_AOT_HI) || (b >= REUSE_A64_DSC_LO && e <= REUSE_A64_DSC_HI))) {
 			a = e;
 			continue;
 		}
@@ -5111,7 +5126,9 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 			int kept_ok = kept_ph64 && mv.State == MEM_RESERVE && mv.Type == MEM_PRIVATE &&
 				      mv.AllocationProtect == PAGE_NOACCESS && b >= REUSE_PH_ALL_LO && e <= 0x800000000000ull &&
 				      (b & ~0xffffull) == ((e - 1) & ~0xffffull) && ps_has(kept_ph64, b & ~0xffffull);
-			if (mv.State != MEM_FREE && !busy_contains(u, b, e) && !(keep_sv && sv_covers(u, b, e)) && !kept_ok) {
+			const int a64_kept = to_veh == REUSE_TO_A64 && mv.Type == MEM_MAPPED &&
+					     ((b >= REUSE_A64_AOT_LO && e <= REUSE_A64_AOT_HI) || (b >= REUSE_A64_DSC_LO && e <= REUSE_A64_DSC_HI)); /* 上の 3. で残した arm64 の ydkproc のビュー */
+			if (mv.State != MEM_FREE && !busy_contains(u, b, e) && !(keep_sv && sv_covers(u, b, e)) && !kept_ok && !a64_kept) {
 				eprintf("ydkd-xnu: REUSE_VERIFY 失敗: ydkproc %d に残存領域 [%#llx, %#llx) state=%#lx type=%#lx\n",
 					(int)(u - up), (unsigned long long)b, (unsigned long long)e, (unsigned long)mv.State,
 					(unsigned long)mv.Type);
@@ -5350,7 +5367,7 @@ static int a64_reuse_try(struct uproc *u)
 	if (!a64_reuse_on() || a64_spare_target <= 0)
 		return 0;
 	struct ydk_uslot *s = &u->sh->slot[1];
-	if (!u->proc || !u->busy_ok || !u->busy_has_t1 || !u->th[1] || !u->ev[1] || u->slot_hi > 1 || u->dead_n || u->nsv || u->rzc || u->dbgs_n ||
+	if (!u->proc || !u->busy_ok || !u->busy_has_t1 || !u->th[1] || !u->ev[1] || u->slot_hi > 1 || u->dead_n || (u->nsv && !shadow_is_a64(u->sv_sid)) || u->rzc || u->dbgs_n ||
 	    u->ndr || u->dbg_req || u->want_veh || u->use_debug || u->sh->mk_head != 0 || u->poisoned[1] || u->tsnap[1] || u->dsusp[1] ||
 	    !(u->idle[1] ? s->state == US_FREE : s->state == US_KERNEL) || WaitForSingleObject(u->proc, 0) != WAIT_TIMEOUT ||
 	    (!sv_uv2 && sv_init() < 0) || a64_spare_count + a64_reuse_pending >= a64_spare_target + A64_REUSE_OVER) {

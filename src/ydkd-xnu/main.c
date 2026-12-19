@@ -2861,6 +2861,12 @@ int main(int argc, char **argv)
 				    GetFullPathNameA(exe, MAX_PATH, root + 16, NULL) - 1u < MAX_PATH - 1u)
 					_putenv(root);
 			}
+			/* arm64e の shared cache の影 (shadow.c の a64_find。YDK_A64_SHADOW=1 の時だけ使う): cache の file はこのフォルダの直下 */
+			if (!getenv("YDK_A64_CACHE")) {
+				char c[MAX_PATH + 32] = "YDK_A64_CACHE=";
+				if (GetFullPathNameA(a64_dir, MAX_PATH, c + 14, NULL) - 1u < MAX_PATH - 1u)
+					_putenv(c);
+			}
 			/* Reims の Shared pool (hostgpu.c)。x86_64 だけの起動は前の形のままにするので、ここで入れる */
 			if (!getenv("YDK_GPU_POOL_MB"))
 				_putenv("YDK_GPU_POOL_MB=4096");

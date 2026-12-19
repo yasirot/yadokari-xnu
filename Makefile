@@ -64,7 +64,7 @@ build/a64-jit.o: src/a64/jit.c src/a64/jit.h src/a64/jit_int.h src/a64/jit_asm.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c src/a64/jit.c -o $@
 
-build/ydkproc.exe: build/a64-jit.o src/ydkproc/main.c src/ydkproc/a64run.c src/ydkproc/a64run.h src/a64/a64.h src/a64/fp.h src/a64/interp.c src/a64/simd.c src/a64/jit.c src/a64/jit.h src/a64/jit_int.h src/a64/jit_asm.h src/a64/jit_simd.h src/a64/aot.c src/a64/aot_file.h src/ydkd-xnu/ushared.h src/ydkd-xnu/rzcount.h src/xnu-arch/include/ydk_xnu/host.h \
+build/ydkproc.exe: build/a64-jit.o src/ydkproc/main.c src/ydkproc/a64run.c src/ydkproc/a64run.h src/a64/tbfix.h src/a64/a64.h src/a64/fp.h src/a64/interp.c src/a64/simd.c src/a64/jit.c src/a64/jit.h src/a64/jit_int.h src/a64/jit_asm.h src/a64/jit_simd.h src/a64/aot.c src/a64/aot_file.h src/ydkd-xnu/ushared.h src/ydkd-xnu/rzcount.h src/xnu-arch/include/ydk_xnu/host.h \
 		src/ydkd-xnu/gstramp.c src/ydkd-xnu/gstramp.h src/core/x86dec.c src/core/x86dec.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -mcx16 -c src/a64/interp.c -o build/a64-interp.o

@@ -116,12 +116,18 @@ static void rel_s(u8 *x, const u8 *at, int load) /* x: 直すバイト、at: そ
 	memcpy(x, &v, 4);
 }
 
+static u64 lc_room, lc_copy, lc_fix, lc_pub, lc_relink; /* load_chunk の内訳 (調べ) */
 static int load_chunk(struct jpage *pg, const struct chunk *c)
 {
+	u64 l0 = __rdtsc();
 	if (!jit_room(c->code_size + 128))
 		return 0;
+	u64 l1 = __rdtsc();
+	lc_room += l1 - l0;
 	u8 *code = (u8 *)(((uintptr_t)jit_ptr + 63) & ~(uintptr_t)63);
 	memcpy(code, (const u8 *)c + c->code_off, c->code_size);
+	u64 l2 = __rdtsc();
+	lc_copy += l2 - l1;
 	const u8 *p = (const u8 *)c + c->body;
 	struct jblk *b = jit_meta(c->nblk * sizeof *b);
 	if (!b)
@@ -207,9 +213,14 @@ static int load_chunk(struct jpage *pg, const struct chunk *c)
 		p += cblk_size(cb);
 	}
 	jit_ptr = code + c->code_size;
+	u64 l3 = __rdtsc();
+	lc_fix += l3 - l2;
 	for (u32 k = 0; k < c->nblk; k++)
 		jit_publish(&b[k]);
+	u64 l4 = __rdtsc();
+	lc_pub += l4 - l3;
 	jit_relink(b, c->nblk);
+	lc_relink += __rdtsc() - l4;
 	a64_jstat.aot_pages++;
 	a64_jstat.aot_blocks += c->nblk;
 	return (int)c->nblk;
@@ -241,7 +252,7 @@ void a64_dsc_dir(const char *dir)
 /*
  * path のファイルを、頭が va にある共有キャッシュ (uuid) の分として使う。1: 使える。変換器 (stamp、feat) か UUID が違えば使わない。
  * 前に開いたビューは外さない (そこを指すブロックの表が残っているかもしれない。キャッシュが替わるのは、ふつう起こらない)。
- * 2 つ目からは、番地を選ばずに写す (決めた番地は前のビューが使っている)
+ * 2 つ目は、もう 1 つの決めた番地に写す (下)
  */
 int a64_dsc_attach(const char *path, u64 va, const u8 *uuid)
 {
@@ -267,9 +278,13 @@ int a64_dsc_attach(const char *path, u64 va, const u8 *uuid)
 	LARGE_INTEGER z;
 	HANDLE m = GetFileSizeEx(f, &z) && z.QuadPart >= (LONGLONG)DSC_INDEX ? CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
 	/* ゲストの番地とぶつからないように、コードの置き場の後ろ (a64.aot のビューのさらに後ろ) に */
+	/*
+	 * 置くのは決めた番地だけ (置き場の頭 + 16 GB、2 つ目のキャッシュなら + 48 GB。どちらも 32 GB まで)。ydkd-xnu が ydkproc を使い回す時に、この帯を外さない
+	 * (uproc.c の REUSE_A64_DSC_*)。前は置けない時に番地を選ばずに写していて、ゲストの番地に入るおそれがあり、使い回しで外されもした
+	 */
 	const u8 *v = m ? MapViewOfFileEx(m, FILE_MAP_READ, 0, 0, 0, jit_base + ((size_t)16 << 30)) : NULL;
-	if (m && !v)
-		v = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+	if (m && !v && (u64)z.QuadPart <= (32ull << 30))
+		v = MapViewOfFileEx(m, FILE_MAP_READ, 0, 0, 0, jit_base + ((size_t)48 << 30));
 	if (m)
 		CloseHandle(m);
 	CloseHandle(f);
@@ -328,9 +343,18 @@ static const struct chunk *dsc_chunk(u64 base, u64 h)
 	return c;
 }
 
+/* 読み込みの内訳 (調べ。a64run.c が YDK_A64_STAT=1 の時に a64_aot_detail で出す): hash、塊を引く、写してつなぐ の rdtsc */
+static u64 ld_hash, ld_find, ld_load, ld_n;
+void a64_aot_detail(void *file)
+{
+	fprintf(file, "a64aot: 読み込み %llu ページ: hash %.2f ms、塊を引く %.2f ms、写してつなぐ %.2f ms (置き場 %.2f、写す %.2f、直す %.2f、表に入れる %.2f、つなぐ %.2f)\n", (unsigned long long)ld_n, (double)ld_hash / 3.9e6, (double)ld_find / 3.9e6, (double)ld_load / 3.9e6,
+		(double)lc_room / 3.9e6, (double)lc_copy / 3.9e6, (double)lc_fix / 3.9e6, (double)lc_pub / 3.9e6, (double)lc_relink / 3.9e6);
+}
 int a64_aot_load(struct jpage *pg, const u8 *bytes)
 {
-	u64 t0 = __rdtsc(), h = hash64(bytes, 4096);
+	u64 t0 = __rdtsc(), h = hash64(bytes, 4096), th = __rdtsc();
+	ld_hash += th - t0;
+	ld_n++;
 	/*
 	 * 共有キャッシュの分が先 (ページを丸ごと変換してある)。そこから入れたページは a64.aot に書かない (pg->dsc): 中身はハッシュでしか確かめて
 	 * いないので、ゲストの作った同じハッシュのページの写しと一緒に a64.aot に入れば、ほかのプロセスに渡ってしまう。実行中に足される入口は
@@ -340,11 +364,14 @@ int a64_aot_load(struct jpage *pg, const u8 *bytes)
 	const int dsc = c != NULL;
 	if (!c && view)
 		c = chunk_of(bytes, h);
+	u64 tf = __rdtsc();
+	ld_find += tf - th;
 	int r = 0;
 	if (c)
 		r = load_chunk(pg, c);
 	else
 		a64_jstat.aot_miss++;
+	ld_load += __rdtsc() - tf;
 	pg->dsc = dsc && r > 0;
 	a64_jstat.dsc_pages += pg->dsc;
 	a64_jstat.aot_tsc += __rdtsc() - t0;
