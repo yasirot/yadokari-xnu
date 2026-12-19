@@ -2,7 +2,8 @@
  * SPDX-License-Identifier: MIT
  *
  * ydkproc: arm64 のプロセスのスレッドを、JIT とインタプリタ (src/a64) で走らせる (internal/design/arm64.md の段 1、段 2、段 5)。
- * 環境変数: YDK_A64_JIT=0 でインタプリタだけ、YDK_A64_AOT=<ファイル> で変換したものを取っておく、YDK_A64_STAT=1 で終わりに数を出す。
+ * 環境変数: YDK_A64_JIT=0 でインタプリタだけ、YDK_A64_AOT=<ファイル> で変換したものを取っておく、
+ * YDK_A64_DSC=<ディレクトリ> で共有キャッシュの分の変換 (a64aot build-dsc が作った <UUID>.aot) を使う、YDK_A64_STAT=1 で終わりに数を出す。
  *
  * XNU からは、このスレッドも x86_64 のスレッドに見える。rip と rsp には、いつも arm64 の pc と sp を入れて渡す:
  * - svc: x16 と x0〜x5 を x86_64 の syscall の形 (rax、rdi、rsi、rdx、r10、r8、r9) に写して枠に書き、いつもの往復をする。
@@ -187,6 +188,11 @@ int ydk_a64_tbi(int idx, void *context)
 {
 	struct a64_thr *t = thr[idx];
 	return !t->busy && jit_on && a64_jit_tbi(&t->j, context);
+}
+int ydk_a64_priv(int idx, void *context)
+{
+	struct a64_thr *t = thr[idx];
+	return !t->busy && jit_on && a64_jit_priv(&t->j, context);
 }
 
 /* XNU が cpu を書き換えていた: XNU の見せる場所がそこと違えば、その上にシグナルが来ている */
@@ -433,6 +439,8 @@ static void leaving(void)
 		fprintf(stderr, "a64life: 一生 %.2f ms、システムコール %lld 回 %.2f ms、フォルト %lld 回 %.2f ms\n", (double)(c0 - st_born) / ms, st_sys_n, (double)st_sys_tsc / ms,
 			st_fault_n, (double)st_fault_tsc / ms);
 		a64_jit_print(stderr);
+		if (thr[1] && thr[1]->j.ras_base) /* 戻り番地を積む所 (jit.c の S_enter が 64 KB の境目にそろえる)。YDK_A64_STACK_TOUCH の内に収まっていること */
+			fprintf(stderr, "a64jit: 戻り番地の置き場: スタックの上端から %llu KB 下\n", (unsigned long long)(ydk_hstack(1) - thr[1]->j.ras_base) >> 10);
 		fprintf(stderr, "a64sys:"); /* 番号の頭: 1 は Mach、2 は BSD、3 は機種ごと */
 		for (int k = 0; k < 128; k++)
 			if (st_nr[k].n)
@@ -797,6 +805,18 @@ void ydk_a64_warm(int idx)
 		e = getenv("YDK_A64_AOT");
 		if (on && e && *e && strcmp(e, "0"))
 			a64_aot_open(e, 0);
+		/*
+		 * 共有キャッシュの分のファイル (<UUID>.aot) の置き場。a64aot build-dsc が作る。YDK_A64_DSC はフォルダそのもの (試験)、
+		 * YDK_A64_AOTROOT は根 (ydkd-xnu が --a64 の時に渡す。フォルダは、その下のこの変換器の分。a64_dsc_vdir)
+		 */
+		e = getenv("YDK_A64_DSC");
+		if (on && e && *e && strcmp(e, "0"))
+			a64_dsc_dir(e);
+		else if (on && !e && (e = getenv("YDK_A64_AOTROOT")) && *e) {
+			char d[MAX_PATH];
+			if (a64_dsc_vdir(e, d, sizeof d))
+				a64_dsc_dir(d);
+		}
 		jit_on = on;
 	}
 }

@@ -18,7 +18,7 @@ $CC $W -O2 -g -mcx16 -c src/a64/interp.c -o $B/interp.o &&
 bad=0
 # 止まり方と、でたらめな命令。未定義の動作 (大きすぎるシフト、配列の外) があればその場で止まる組で
 $CC $W -O1 -g -mcx16 -mfma -msse4.1 -frounding-math -Wno-unused-function -fsanitize=undefined -fno-sanitize=alignment,null,nonnull-attribute -fsanitize-undefined-trap-on-error \
-	tests/a64/a64test.c src/a64/interp.c src/a64/simd.c $B/jit.o $B/aot.o $B/cases-native.o $B/ops-native.o -o $B/a64fuzz.exe && $B/a64fuzz.exe --stops "${A64_FUZZ:-3000000}" || bad=1
+	tests/a64/a64test.c src/a64/interp.c src/a64/simd.c $B/jit.o $B/aot.o $B/cases-native.o $B/ops-native.o -o $B/a64fuzz.exe && $B/a64fuzz.exe --stops "${A64_FUZZ:-3000000}" || { echo "NG --stops: 終わりの値 $?"; bad=1; }
 for v in "O0 apple-m1" "O1 apple-m1" "O2 apple-m1" "O3 apple-m1" "Os apple-m1" "O2 generic+aes+sha2+sha3+dotprod+fp16+fp16fml+fcma"; do
 	set -- $v
 	o=$B/cases-$1-${2%%+*}
@@ -34,14 +34,25 @@ for v in "O0 apple-m1" "O1 apple-m1" "O2 apple-m1" "O3 apple-m1" "Os apple-m1" "
 	ld.lld -m aarch64elf -Ttext=0x200000000 -e 0 $o-cases.o $o-ops.o -o $o.elf || { echo "arm64 のビルドに失敗: $v"; bad=1; continue; }
 	$B/a64test.exe $o.elf "${A64_ROUNDS:-300}" "${A64_ONLY:-}" || bad=1
 	A64_JIT=262144 $B/a64test.exe $o.elf "${A64_ROUNDS:-300}" "${A64_ONLY:-}" || bad=1
+	# 先に変換する道具の形: ページをまとめて 1 つのブロックに (中の分岐は作る時に結ぶ)。ゲストの番地は基点から作る (A64_BB。まとめるだけの形は、下の 7 / 40 / 150 の組で)
+	A64_JIT=262144 A64_PM=1 A64_BB=1 $B/a64test.exe $o.elf "${A64_ROUNDS:-300}" "${A64_ONLY:-}" || bad=1
+done
+# まとめる命令の数を小さくして、数の限りで切る道 (入口の手前で切る、切った先への分岐は後でつなぐ、続きは次のブロック) を通す
+for m in 7 40 150; do
+	A64_JIT=262144 A64_PM=$m $B/a64test.exe $B/cases-O2-apple-m1.elf "${A64_ROUNDS:-300}" "${A64_ONLY:-}" || bad=1
+	A64_JIT=262144 A64_PM=$m $B/a64test.exe $B/cases-O0-apple-m1.elf "${A64_ROUNDS:-300}" "${A64_ONLY:-}" || bad=1
 done
 # JIT: でたらめな命令の並びを、インタプリタと突き合わせる
-for s in 1 2 3 4; do $B/a64test.exe --diff "${A64_DIFF:-1000000}" $s >$B/diff$s.txt 2>&1 & done
+# 終わりの値も書く: 何も出さずに落ちた時 (2026-12-19 に 1 回あった。出力が空で、同じ種をやり直しても出ない) に、落ち方が分かるように
+for s in 1 2 3 4; do { $B/a64test.exe --diff "${A64_DIFF:-1000000}" $s; echo "終わりの値 $?"; } >$B/diff$s.txt 2>&1 & done
+# 5、6 は、まとめた形で (並びの中の分岐の先を入口に。フォルトの時の pc とフラグも、この形で突き合わせる)
+{ A64_PM=1 $B/a64test.exe --diff "${A64_DIFF:-1000000}" 5; echo "終わりの値 $?"; } >$B/diff5.txt 2>&1 &
+{ A64_PM=1 A64_BB=1 $B/a64test.exe --diff "${A64_DIFF:-1000000}" 6; echo "終わりの値 $?"; } >$B/diff6.txt 2>&1 & # ゲストの番地を基点から作る形
 wait
-for s in 1 2 3 4; do tail -1 $B/diff$s.txt; grep -q "違い 0\$" $B/diff$s.txt || { head -20 $B/diff$s.txt; bad=1; }; done
+for s in 1 2 3 4 5 6; do grep -v "^終わりの値 0\$" $B/diff$s.txt | tail -1; grep -q "違い 0\$" $B/diff$s.txt && grep -q "^終わりの値 0\$" $B/diff$s.txt || { head -20 $B/diff$s.txt; bad=1; }; done
 e=$B/cases-O2-apple-m1.elf
-# 置き場を使い切った時 (残りはインタプリタで走る)
-A64_JIT=256 $B/a64test.exe $e 100 >$B/full.txt || bad=1
+# 置き場を使い切った時 (残りはインタプリタで走る)。コードが小さくなり 256 KB では足りるようになった (2026-12-19、つなぐ口を 17 → 7 バイト)
+A64_JIT=192 $B/a64test.exe $e 100 >$B/full.txt || bad=1
 cat $B/full.txt; grep -q "あふれ 0、" $B/full.txt && { echo "NG 置き場を使い切っていない"; bad=1; }
 # AOT: 作る、使う (新しい変換が要らない)、壊れたもの (使わずに変換し直す)
 rm -f $B/t.aot
@@ -63,5 +74,48 @@ EOF
 A64_JIT=262144 A64_AOT=$B/t.aot $B/a64test.exe $e 100 >$B/aot.txt || bad=1
 cat $B/aot.txt; set -- $(sed -n "s/.*ブロック \([0-9]*\) (うち AOT から \([0-9]*\)).*/\1 \2/p" $B/aot.txt)
 [ "$2" -lt $(($1 - 20)) ] || { echo "NG 壊したものを使っている"; bad=1; }
+# ページをまとめた形の AOT: 作る、使う (まとめずに走るプロセスが読む。道具が作ったものを ydkproc が読むのと同じ)
+rm -f $B/tp.aot
+A64_JIT=262144 A64_PM=1 A64_AOT=$B/tp.aot $B/a64test.exe $e 100 || bad=1
+A64_JIT=262144 A64_AOT=$B/tp.aot $B/a64test.exe $e 100 >$B/aotp.txt || bad=1
+cat $B/aotp.txt; set -- $(sed -n "s/.*ブロック \([0-9]*\) (うち AOT から \([0-9]*\)).*/\1 \2/p" $B/aotp.txt)
+[ "$2" -ge $(($1 - 3)) ] || { echo "NG まとめた形の AOT が使われていない"; bad=1; }
+# 共有キャッシュの分のファイルの形 (鍵は UUID とページの番号。元のページの写しが無い): 作る、使う、a64.aot と一緒に使う (そのページは a64.aot に書かない)
+aotn() { cat $1; set -- $(sed -n "s/.*ブロック \([0-9]*\) (うち AOT から \([0-9]*\)).*AOT に書いたページ \([0-9]*\).*/\1 \2 \3/p" $1); nb=$1; na=$2; nw=$3; }
+rm -f $B/td.aot $B/td2.aot $B/td3.aot
+A64_JIT=262144 A64_PM=1 A64_DSC_OUT=$B/td.aot $B/a64test.exe $e 100 || bad=1
+A64_JIT=262144 A64_DSC=$B/td.aot $B/a64test.exe $e 100 >$B/dsc.txt || bad=1
+aotn $B/dsc.txt; [ "$na" -ge $(($nb - 3)) ] || { echo "NG 共有キャッシュの分のファイルが使われていない"; bad=1; }
+A64_JIT=262144 A64_DSC=$B/td.aot A64_AOT=$B/td2.aot $B/a64test.exe $e 100 >$B/dsc.txt || bad=1
+aotn $B/dsc.txt; [ "$na" -ge $(($nb - 3)) -a "$nw" -le 2 ] || { echo "NG 共有キャッシュの分のページを a64.aot に書いた"; bad=1; }
+# BL だけの深い呼び出し: この形は、戻り番地の積みすぎを呼ばれる入口で見る (jit.c の ras_check)。受けた数が 0 なら、見ていない
+rasn() { sed -n "s/.*戻り番地の積みすぎ \([0-9]*\).*/\1/p" $1; }
+A64_JIT=262144 A64_PM=1 A64_BB=1 $B/a64test.exe $e 30 i_deepbl >$B/deep.txt || bad=1
+[ "$(rasn $B/deep.txt)" -gt 0 ] || { echo "NG 呼ばれる入口で積みすぎを見ていない (まとめた形)"; bad=1; }
+A64_JIT=262144 A64_DSC=$B/td.aot $B/a64test.exe $e 30 i_deepbl >$B/deep.txt || bad=1
+[ "$(rasn $B/deep.txt)" -gt 0 ] || { echo "NG 呼ばれる入口で積みすぎを見ていない (共有キャッシュの分のファイルから)"; bad=1; }
+# 使ってはいけないもの: 違う UUID、ページの中身のハッシュが違う (1 ページだけ使わない)、塊が壊れている、作りかけ (見出しの印が無い)
+A64_JIT=262144 A64_DSC=$B/td.aot A64_DSC_UUID=1 $B/a64test.exe $e 100 >$B/dsc.txt || bad=1
+aotn $B/dsc.txt; [ "$na" = 0 ] || { echo "NG 違う UUID のファイルを使っている"; bad=1; }
+A64_JIT=262144 A64_DSC=$B/td.aot $B/a64test.exe $e 100 >$B/dsc.txt || bad=1
+aotn $B/dsc.txt; all=$na
+python - $B/td.aot $B/td3.aot <<"EOF"
+import sys
+d = bytearray(open(sys.argv[1], "rb").read())
+np = int.from_bytes(d[20:24], "little")
+ix = [int.from_bytes(d[4096 + 4 * k:4100 + 4 * k], "little") * 64 for k in range(np)]
+ix = [o for o in ix if o]
+assert len(ix) >= 3, ix
+d[ix[0] + 32] ^= 1                                        # 1 つ目の塊: 中身のハッシュ (鍵) を変える
+size = int.from_bytes(d[ix[1] + 4:ix[1] + 8], "little")
+d[ix[1] + size - 9] ^= 0x40                               # 2 つ目の塊: コードの終わりのあたりを壊す
+open(sys.argv[1], "wb").write(d)
+d[0:8] = bytes(8)                                         # 作りかけ
+open(sys.argv[2], "wb").write(d)
+EOF
+A64_JIT=262144 A64_DSC=$B/td.aot $B/a64test.exe $e 100 >$B/dsc.txt || bad=1
+aotn $B/dsc.txt; [ "$na" -gt 0 -a "$na" -lt "$all" -a "$nb" -gt $(($na + 20)) ] || { echo "NG 壊したものを使っている (共有キャッシュの分)"; bad=1; }
+A64_JIT=262144 A64_DSC=$B/td3.aot $B/a64test.exe $e 100 >$B/dsc.txt || bad=1
+aotn $B/dsc.txt; [ "$na" = 0 ] || { echo "NG 作りかけのファイルを使っている"; bad=1; }
 [ $bad = 0 ] && echo "PASS a64" || echo "FAIL a64"
 exit $bad

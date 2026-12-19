@@ -2851,6 +2851,16 @@ int main(int argc, char **argv)
 					_putenv(aot);
 				}
 			}
+			/* 共有キャッシュの分のファイル (a64aot build-dsc が作る) の置き場の根: この exe の 1 つ上の aot (build\play-a64 なら build\aot)。
+			 * ydkproc が、その下のこの変換器の分のフォルダ (v<stamp>-<feat>\dsc) を見る。YDK_A64_DSC=0 で使わない */
+			if (!getenv("YDK_A64_AOTROOT") && !getenv("YDK_A64_DSC")) {
+				char exe[MAX_PATH], root[MAX_PATH + 32] = "YDK_A64_AOTROOT=";
+				DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
+				char *s = n && n < MAX_PATH ? strrchr(exe, '\\') : NULL;
+				if (s && snprintf(s + 1, (size_t)(exe + MAX_PATH - (s + 1)), "..\\aot") < (int)(exe + MAX_PATH - (s + 1)) &&
+				    GetFullPathNameA(exe, MAX_PATH, root + 16, NULL) - 1u < MAX_PATH - 1u)
+					_putenv(root);
+			}
 			/* Reims の Shared pool (hostgpu.c)。x86_64 だけの起動は前の形のままにするので、ここで入れる */
 			if (!getenv("YDK_GPU_POOL_MB"))
 				_putenv("YDK_GPU_POOL_MB=4096");

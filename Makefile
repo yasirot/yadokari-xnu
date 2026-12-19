@@ -58,12 +58,17 @@ $(NET_DLLS): build/%: $(SLIRP_PREFIX)/bin/%
 
 # ユーザーのプロセス (ydkd-xnu が起動する)。Windows のヒープとスタックを 4GB より下 (Mach-O の __PAGEZERO の中) に
 # 置かせるため high-entropy-va を外し、image も高い所に固定する
-build/ydkproc.exe: src/ydkproc/main.c src/ydkproc/a64run.c src/ydkproc/a64run.h src/a64/a64.h src/a64/fp.h src/a64/interp.c src/a64/simd.c src/a64/jit.c src/a64/jit.h src/a64/jit_int.h src/a64/jit_asm.h src/a64/jit_simd.h src/a64/aot.c src/a64/aot_file.h src/ydkd-xnu/ushared.h src/ydkd-xnu/rzcount.h src/xnu-arch/include/ydk_xnu/host.h \
+# 変換器だけは別に作る: 変換したものの取り置き (a64.aot、共有キャッシュの分のファイル) は、jit.o をコンパイルした時刻を印にして見分ける (jit.c の jit_stamp)。
+# ほかのソースを直しただけで作り直すと、取り置きが全部使えなくなる
+build/a64-jit.o: src/a64/jit.c src/a64/jit.h src/a64/jit_int.h src/a64/jit_asm.h src/a64/jit_simd.h src/a64/a64.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c src/a64/jit.c -o $@
+
+build/ydkproc.exe: build/a64-jit.o src/ydkproc/main.c src/ydkproc/a64run.c src/ydkproc/a64run.h src/a64/a64.h src/a64/fp.h src/a64/interp.c src/a64/simd.c src/a64/jit.c src/a64/jit.h src/a64/jit_int.h src/a64/jit_asm.h src/a64/jit_simd.h src/a64/aot.c src/a64/aot_file.h src/ydkd-xnu/ushared.h src/ydkd-xnu/rzcount.h src/xnu-arch/include/ydk_xnu/host.h \
 		src/ydkd-xnu/gstramp.c src/ydkd-xnu/gstramp.h src/core/x86dec.c src/core/x86dec.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -mcx16 -c src/a64/interp.c -o build/a64-interp.o
 	$(CC) $(CFLAGS) -mfma -msse4.1 -frounding-math -Wno-unused-function -c src/a64/simd.c -o build/a64-simd.o
-	$(CC) $(CFLAGS) -c src/a64/jit.c -o build/a64-jit.o
 	$(CC) $(CFLAGS) -Wno-unused-function -c src/a64/aot.c -o build/a64-aot.o
 	$(CC) $(CFLAGS) -o $@ src/ydkproc/main.c src/ydkproc/a64run.c build/a64-interp.o build/a64-simd.o build/a64-jit.o build/a64-aot.o src/ydkd-xnu/gstramp.c src/core/x86dec.c -Wl,--disable-dynamicbase,--disable-high-entropy-va,--image-base=0x7f0000000000
 

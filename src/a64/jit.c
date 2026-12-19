@@ -22,17 +22,50 @@
 
 #define BITS(v, hi, lo) (((v) >> (lo)) & ((1u << ((hi) - (lo) + 1)) - 1))
 #define BIT(v, n) (((v) >> (n)) & 1u)
-#define RAS_BYTES (32 * 1024)
+/*
+ * 戻り番地を積む所の大きさ。64 KB の境目のすぐ下に置くので (S_enter)、空きがあるかは rsp のビット RAS_BIT で分かる (1: ある。ras_push)。
+ * 境目にそろえる分、ホストのスタックを最大 64 KB 余計に使う
+ */
+#define RAS_BIT 15
+#define RAS_BYTES (1 << RAS_BIT)
 
 SRWLOCK jit_lock = SRWLOCK_INIT;
-u8 *jit_base, *jit_ptr, *jit_end, *jit_stubs_end;
+u8 *jit_base, *jit_ptr, *jit_end, *jit_stubs_end, *jit_linkcall;
+/* 基点 (jit.h の a64_jit_bbase)。変換したコードは、スレッドの状態にある写し (a64_jthr.bbase) を読む */
+u64 jit_bbase;
+int jit_bemit;
+/*
+ * 0 でなければ: 基点からこの大きさの内が、開いた共有キャッシュの分のファイルの範囲 (a64_dsc_attach が入れる。小さくはならない)。ファイルのコードは、
+ * 範囲の内への BL の前で戻り番地の積みすぎを見ないので、ここでふつうに変換するブロックは、頭で見る (ras_check)
+ */
+u64 jit_bspan;
 static u8 *jit_commit;
 struct jpage *jit_pages;
 int jit_feat;
 struct a64_jstat a64_jstat;
 int a64_jit_count;
 u32 a64_jit_lo = 0, a64_jit_hi = 65536;
+int (*a64_jit_cut)(uint64_t pc);
+unsigned a64_jit_pmax;
 static struct a64_jthr *threads;
+static void bbase_set(struct a64_jthr *j)
+{
+	j->bbase[0] = jit_bbase;
+	j->bbase[1] = jit_bbase + ((u64)1 << 32);
+}
+/*
+ * 基点を決める (jit.h)。走っているスレッドの写しも、ここで書く: 基点から作ったコードは、この後で置かれる (a64_dsc_attach の後の a64_aot_load) ので、
+ * そのコードに入るスレッドは、先に書いたこの値を読む (x86 では、1 つのスレッドの書き込みは、書いた順にほかから見える)
+ */
+void a64_jit_bbase(u64 base, int emit)
+{
+	AcquireSRWLockExclusive(&jit_lock);
+	jit_bbase = base;
+	jit_bemit = emit;
+	for (struct a64_jthr *j = threads; j; j = j->next)
+		bbase_set(j);
+	ReleaseSRWLockExclusive(&jit_lock);
+}
 
 #define FEAT_GFNI 1
 #define FEAT_SHA 2
@@ -40,7 +73,7 @@ static struct a64_jthr *threads;
 #define FEAT_CLMUL 8
 
 /* 共通の部分 (置き場の頭) の中の番地 */
-static u8 *S_enter, *S_interp, *S_interpf, *S_link, *S_miss, *S_retmiss, *S_stop, *S_svc, *S_tbi;
+static u8 *S_enter, *S_interp, *S_interpf, *S_link, *S_miss, *S_retmiss, *S_retmiss30, *S_stop, *S_stopk, *S_svc, *S_tbi;
 
 /* --- 帳簿 --- */
 #define META_RESERVE ((size_t)1 << 30)
@@ -158,28 +191,30 @@ static void link_to(struct jlink *l, struct jent *e)
 static void unlink_site(struct jlink *l)
 {
 	u8 *site = l->from->host + l->site;
-	patch32(site, (u32)(l->from->host + l->stub - (site + 4)));
+	patch32(site, (u32)((l->stub ? l->from->host + l->stub : jit_linkcall) - (site + 4)));
 	l->to = NULL;
 }
+/* つなぐ前の形のコード。call の site は 0 (AOT に書く時は、ここに行き先を入れる: aot.c の call_pack。置く時に、共通の口 jit_linkcall へ向ける) */
 void jit_pristine(const struct jblk *b, u8 *out)
 {
 	memcpy(out, b->host, b->size);
 	for (int k = 0; k < b->nlink; k++) {
-		u32 v = b->link[k].stub - (b->link[k].site + 4);
+		u32 v = b->link[k].stub ? b->link[k].stub - (b->link[k].site + 4) : 0;
 		memcpy(out + b->link[k].site, &v, 4);
 	}
 }
 void jit_publish(struct jblk *b)
 {
-	for (int k = 0; k < b->nent; k++) {
-		u64 pc = b->pc + 4ull * b->ent[k].idx;
+	struct jeit it = {0};
+	for (u32 idx, off; jent_next(b, &it, &idx, &off);) {
+		u64 pc = b->pc + 4ull * idx;
 		if (ent_find(pc))
 			continue;
 		struct jent *e = jit_meta(sizeof *e);
 		if (!e)
 			break;
 		struct jent **h = &ents[hent(pc)];
-		*e = (struct jent){.pc = pc, .host = b->host + b->ent[k].off, .b = b, .next = *h};
+		*e = (struct jent){.pc = pc, .host = b->host + off, .b = b, .next = *h};
 		*h = e;
 	}
 	if ((nblk + 1) * sizeof *blks > blk_commit) {
@@ -229,9 +264,9 @@ static void thr_flush(void)
 static void thr_forget(const struct jblk *b)
 {
 	for (struct a64_jthr *j = threads; j; j = j->next)
-		for (int k = 0; k < b->nent; k++) {
-			u64 pc = b->pc + 4ull * b->ent[k].idx;
-			if (__atomic_load_n(&j->jc[pc >> 2 & (A64_JC_N - 1)].pc, __ATOMIC_RELAXED) == pc)
+		for (u32 k = 0; k < b->n; k++) {
+			u64 pc = b->pc + 4ull * k;
+			if ((b->ent[k >> 3] >> (k & 7) & 1) && __atomic_load_n(&j->jc[pc >> 2 & (A64_JC_N - 1)].pc, __ATOMIC_RELAXED) == pc)
 				__atomic_store_n(&j->jc[pc >> 2 & (A64_JC_N - 1)].pc, 1, __ATOMIC_RELAXED);
 		}
 }
@@ -251,8 +286,10 @@ static void blk_kill(struct jblk *b)
 {
 	b->dead = 1;
 	keep0.broken |= b->host < keep0.code;
-	for (int k = 0; k < b->nent; k++) {
-		u64 pc = b->pc + 4ull * b->ent[k].idx;
+	for (u32 k = 0; k < b->n; k++) {
+		u64 pc = b->pc + 4ull * k;
+		if (!(b->ent[k >> 3] >> (k & 7) & 1))
+			continue;
 		for (struct jent **h = &ents[hent(pc)]; *h; h = &(*h)->next)
 			if ((*h)->pc == pc && (*h)->b == b) {
 				*h = (*h)->next;
@@ -273,31 +310,18 @@ static void blk_kill(struct jblk *b)
 			}
 		unlink_site(l);
 	}
-	/* BL から戻る所 (lea 8(%rsp),%rsp の 5 バイト) を、外へ出る jmp に替える。古いコードの続きへ ret で戻らせない */
-	for (int k = 0; k < b->nland; k++) {
-		if (!jit_room(64))
-			break;
-		u8 *at = b->host + b->land[k].off, *s = jit_ptr;
-		static const u8 lea[5] = {0x48, 0x8d, 0x64, 0x24, 0x08};
-		memcpy(s, lea, 5);
-		s[5] = 0x48;
-		s[6] = 0xb8; /* mov $pc, %rax */
-		u64 pc = b->pc + 4ull * b->land[k].idx;
-		memcpy(s + 7, &pc, 8);
-		s[15] = 0xe9;
-		u32 d = (u32)(S_miss - (s + 20));
-		memcpy(s + 16, &d, 4);
-		jit_ptr += 32;
-		union {
-			u64 q;
-			u8 b[8];
-		} v;
-		u8 *al = (u8 *)((uintptr_t)at & ~(uintptr_t)7);
-		v.q = *(u64 *)(void *)al;
-		d = (u32)(s - (at + 5));
-		v.b[at - al] = 0xe9;
-		memcpy(v.b + (at - al) + 1, &d, 4);
-		__atomic_store_n((u64 *)(void *)al, v.q, __ATOMIC_SEQ_CST);
+	/*
+	 * BL / BLR から戻る所 (pop の 1 バイト。map に JMAP_CALL か JMAP_CALLR と書いてある命令のコードの終わり) を hlt に替える。古いコードの続きへ ret で
+	 * 戻らせない: 戻ると特権命令の例外になり、a64_jit_priv が続きの pc を S_miss へ渡す。1 バイトなので、場所を選ばずに書き換えられる
+	 * (2026-12-19 まで: 5 バイトの lea を、外へ出る 32 バイトの口への jmp に替えていた。8 バイトの境目をまたがないように nop で合わせていた)
+	 */
+	struct jmit mp = {b->map, 0};
+	u32 end = 0;
+	for (u32 k = 0; k < b->n; k++) {
+		u32 form;
+		end += jmap_get(&mp, &form);
+		if (JMAP_ISCALL(form))
+			__atomic_store_n(b->host + end - 1, JLAND_DEAD, __ATOMIC_SEQ_CST);
 	}
 }
 void a64_jit_inval(u64 va, u64 len)
@@ -347,7 +371,8 @@ again:
 			p->nblk = p->fresh = 0;
 			p->aot_tried = p->aot_tried == 2 ? 2 : 0;
 			p->bytes = NULL;
-			p->hot = 0;
+			p->khash = 0;
+			p->hot = p->dsc = 0;
 		}
 		thr_flush();
 		a64_jstat.invals++;
@@ -405,16 +430,33 @@ static void on_ic_ivau(struct a64_cpu *c, u64 va)
 	if (p) {
 		p->aot_tried = 2;
 		p->bytes = NULL;
+		p->khash = 0;
 	}
 	ReleaseSRWLockExclusive(&jit_lock);
 }
 
 /* --- レジスタの置き場所 --- */
-#define OFF_X(n) ((i32)(offsetof(struct a64_cpu, x) + 8 * (n))) /* 31 は SP (x の次に並んでいる) */
-#define OFF_V(n) ((i32)(offsetof(struct a64_cpu, v) + 16 * (n)))
-#define JO(f) ((i32)offsetof(struct a64_jthr, f))
+/*
+ * rbp は a64_jthr の頭 + JBIAS を指す (2026-12-19)。頭の 32 バイト (jf、stop、基点の 2 つ。jit.h) と x0〜x27 が 1 バイトのずれ (-128〜127) で届く。
+ * x28 から先は届かない: x29、x30、SP は常駐なので、メモリの方を触るのは共通の部分 (spill) だけ。x28 は 4 バイトのずれになる (使う所は少ない)
+ */
+
+#define JBIAS 128
+#define OFF_X(n) ((i32)(offsetof(struct a64_jthr, cpu) + offsetof(struct a64_cpu, x) + 8 * (n)) - JBIAS) /* 31 は SP (x の次に並んでいる) */
+#define OFF_V(n) ((i32)(offsetof(struct a64_jthr, cpu) + offsetof(struct a64_cpu, v) + 16 * (n)) - JBIAS)
+#define JO(f) ((i32)offsetof(struct a64_jthr, f) - JBIAS)
 _Static_assert(offsetof(struct a64_cpu, sp) == offsetof(struct a64_cpu, x) + 248, "sp");
-static const signed char gmap[32] = {RDI, RSI, R8, R9, -1, -1, -1, -1, RBX, R10, R11, -1, -1, -1, -1, -1, -1, -1, -1, R14, R15, R12, -1, -1, -1, -1, -1, -1, -1, -1, -1, R13};
+_Static_assert(JO(jf) == -128 && JO(stop) == -120 && JO(bbase) == -112 && OFF_X(0) == -96 && OFF_X(27) == 120, "1 バイトのずれ");
+/*
+ * 常駐させるレジスタ (2026-12-19 に選び直した: x0 x1 x8 x9 x16 x17 x19 x20 x29 x30 と SP。前は x0〜x3 x8〜x10 x19〜x21 と SP)。
+ * 1 本ずつ常駐にしてコードの大きさを測った順 (arm64.md の「常駐させるレジスタの選び直し」)。REX の要らない rbx、rsi、rdi は、32 ビットの計算の多い x8 と x0、
+ * push が 1 バイトで済む x30 に (BL のたびに積む)。基点にすると SIB が要る r12 は、基点になることの少ない x16 に
+ */
+static const signed char gmap[32] = {
+	[0] = RDI, [1] = R8,   [2] = -1,   [3] = -1,  [4] = -1,  [5] = -1,  [6] = -1,  [7] = -1,  [8] = RSI, [9] = R9,  [10] = -1,
+	[11] = -1, [12] = -1,  [13] = -1,  [14] = -1, [15] = -1, [16] = R12, [17] = R10, [18] = -1, [19] = R14, [20] = R15, [21] = -1,
+	[22] = -1, [23] = -1,  [24] = -1,  [25] = -1, [26] = -1, [27] = -1, [28] = -1, [29] = R11, [30] = RBX, [31] = R13,
+};
 static const signed char vmap[32] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1, -1, -1, -1, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 #define SP 32 /* 命令の 31 番のうち、SP を指すもの */
 
@@ -427,24 +469,39 @@ enum {
 	F_FPB,  /* ucomis b, a */
 };
 
-#define MAXCOLD 128
+#define MAXCOLD 1024
+enum {
+	EK_ENT = 1,  /* ページをまとめた時の、中の入口 (ここでフラグの形を揃える) */
+	EK_SKIP = 2, /* 変換しない命令 (終わりの命令と次の入口の間。コードは無い) */
+	EK_CALL = 4, /* 頭で、戻り番地の積みすぎを見る (ras_check)。呼ばれる入口 (a64_jit_cut のビット 1) と、jit_bspan の内の、まとめていないブロックの頭 */
+};
 struct tr {
 	struct as a;
 	const u32 *code; /* ブロックの頭の命令 */
 	const u32 *page; /* ページの頭 */
 	u64 pc0, pgbase;
 	u32 n, k;        /* 命令の数、今の命令 */
-	u8 cls[JIT_MAXI], live[JIT_MAXI + 1]; /* 命令のフラグの使い方、命令の前でフラグが要るか */
+	u32 lim;         /* 先の命令を見てまとめる時の限り (次の入口か終わり) */
+	int pm;          /* ページをまとめて変換している (JIT_MAXP) */
+	int nobind;      /* 今の出口は結ばない (ISB: 捨てたコードの続きへ行かせない) */
+	u8 cls[JIT_MAXP], live[JIT_MAXP + 1]; /* 命令のフラグの使い方、命令の前でフラグが要るか */
+	u8 ek[JIT_MAXP + 1];
 	int fl, saved, mk;
-	u32 at[JIT_MAXI + 1]; /* 命令ごとのコードの位置 */
-	u8 canon[JIT_MAXI];   /* そこを入口にできる */
+	u32 at[JIT_MAXP + 1]; /* 命令ごとのコードの位置 */
+	u8 canon[JIT_MAXP];   /* そこを入口にできる */
 	struct {
 		u32 site;
 		u64 target;
-	} link[2 * JIT_MAXI + 4];
+	} link[2 * JIT_MAXP + 4];
 	u32 nlink;
-	struct jpos land[JIT_MAXI];
-	u32 nland;
+	struct { /* 中の前向きの分岐: rel32 の場所と、行き先の命令の番号 */
+		u32 site, idx;
+	} loc[2 * JIT_MAXP + 4];
+	u32 nloc;
+	/* jit_translate の作業の場所 (スタックに置くと、走る時の枠が JIT_MAXP の分だけ大きくなる。C の関数は戻り番地を積むスタックの上で走る) */
+	u16 map[JIT_MAXP]; /* 長さ << 4 | 形。終わりに jmap_put で詰める */
+	u8 mapbuf[4 * JIT_MAXP];
+	u8 want[JIT_MAXP];
 	struct {
 		u8 *from[3], *back; /* from: rel32 の後ろの番地 */
 		int kind;
@@ -453,7 +510,7 @@ struct tr {
 	} cold[MAXCOLD];
 	u32 ncold;
 };
-enum { COLD_INTERP, COLD_STOP, COLD_MISSCALL, COLD_RETMISS };
+enum { COLD_INTERP, COLD_STOP, COLD_MISSCALL };
 
 static inline u64 pc_of(const struct tr *t, u32 k)
 {
@@ -520,12 +577,14 @@ static void dputi(struct tr *t, unsigned n, u64 v)
 	x_movi(&t->a, r, v);
 	dput(t, n, W1, r);
 }
+static void movpc(struct tr *t, int d, u64 v);
+static void one(struct tr *t, u32 i, struct opd m);
 static void dputpc(struct tr *t, unsigned n, u64 v)
 {
 	if (n == 31)
 		return;
 	int r = dreg(n, RAX);
-	x_movpc(&t->a, r, v);
+	movpc(t, r, v);
 	dput(t, n, W1, r);
 }
 
@@ -576,6 +635,26 @@ static void clob(struct tr *t)
 	if (t->fl && t->live[t->k])
 		fl_save(t);
 	t->fl = F_NONE;
+}
+/*
+ * ゲストの番地 v をレジスタ d に。基点 (a->bb。jit.h の a64_jit_bbase) から 8 GB の内なら「mov d32, 差の下の 32 ビット; add d, [基点か、基点 + 4 GB]」で作る
+ * (d が rax〜rdi なら 9 バイト、r8〜r15 なら 10 バイト。直す所が要らない)。基点の 2 つは、スレッドの状態の頭 (rbp - 112、rbp - 104) にある。
+ * add は EFLAGS を壊すので、ゲストのフラグが EFLAGS にあって後で使う時は、movabs (x_movpc) のまま
+ */
+static void movpc(struct tr *t, int d, u64 v)
+{
+	struct as *a = &t->a;
+	const u64 off = v - a->bb;
+	if (!a->bb || off >> 33 || (t->fl && t->live[t->k])) {
+		x_movpc(a, d, v);
+		return;
+	}
+	t->fl = F_NONE;
+	if (d >= 8)
+		e8(a, 0x41);
+	e8(a, 0xb8 | (d & 7));
+	e32(a, (u32)off);
+	x_op(a, W1, 0x03, d, Mem(RBP, JO(bbase) + 8 * (i32)(off >> 32)), 0);
 }
 static void fl_set(struct tr *t, int kind)
 {
@@ -710,6 +789,24 @@ static u8 *link_site(struct tr *t, u64 target)
 static void x_link(struct tr *t, int cc, u64 target)
 {
 	struct as *a = &t->a;
+	u64 d = (target - t->pc0) / 4;
+	if (t->pm && !t->nobind && target > pc_of(t, t->k) && d < t->n && (t->ek[d] & EK_ENT)) {
+		/* 同じブロックの中の、先にある入口: 作る時に結ぶ (つなぎ口も link も要らない)。行き先の位置は、全部書いた後で入れる */
+		if (t->nloc == sizeof t->loc / sizeof *t->loc) {
+			a->over = 1;
+			return;
+		}
+		if (cc >= 0) {
+			e8(a, 0x0f);
+			e8(a, 0x80 | cc);
+		} else {
+			e8(a, 0xe9);
+		}
+		t->loc[t->nloc].site = (u32)(a->p - a->start);
+		t->loc[t->nloc++].idx = (u32)d;
+		e32(a, 0);
+		return;
+	}
 	unsigned op = cc >= 0 ? 2 : 1, at = (unsigned)((uintptr_t)a->p + op) & 63;
 	if (at > 60)
 		x_nop(a, 64 - at);
@@ -818,7 +915,7 @@ static void do_interp(struct tr *t)
 	if (t->live[t->k])
 		fl_save(t);
 	t->fl = F_NONE;
-	x_movpc(&t->a, RAX, pc_of(t, t->k));
+	movpc(t, RAX, pc_of(t, t->k));
 	x_calls(&t->a, t->cls[t->k] ? S_interpf : S_interp);
 	t->saved = 1;
 }
@@ -856,11 +953,24 @@ static int dp_imm(struct tr *t, u32 i)
 		i64 imm = (i64)(((u64)BITS(i, 23, 5) << 2 | BITS(i, 30, 29)) << 43) >> 43;
 		u64 v = w ? (pc & ~0xfffull) + ((u64)imm << 12) : pc + (u64)imm;
 		/* ADRP + ADD は 1 つに */
-		if (w && t->k + 1 < t->n && rd != 31) {
+		if (w && t->k + 1 < t->lim && rd != 31) {
 			u32 j = t->code[t->k + 1];
 			if ((j & 0xffc00000) == 0x91000000 && BITS(j, 4, 0) == rd && BITS(j, 9, 5) == rd) {
 				dputpc(t, rd, v + BITS(j, 21, 10));
 				return 2;
+			}
+			/*
+			 * ADRP + 同じレジスタへの LDR (番地の表から読む形: adrp x8, …; ldr x8, [x8, #…]): 番地はレジスタに作らず、基点から直に読む
+			 * (mov rax, [基点]; mov r, [rax + 差]。フラグも壊さない)。差が 32 ビットに収まるように、基点から 2 GB までは 1 つ目、6 GB までは 2 つ目 (+ 4 GB) から
+			 */
+			if (a->bb && ((j & 0xffc00000) == 0xf9400000 || (j & 0xffc00000) == 0xb9400000) && BITS(j, 4, 0) == rd && BITS(j, 9, 5) == rd) {
+				const u64 off = v + ((u64)BITS(j, 21, 10) << BITS(j, 31, 30)) - a->bb;
+				const int hi = off >= 0x80000000ull;
+				if (off < 0x180000000ull) {
+					x_mov(a, W1, RAX, Mem(RBP, JO(bbase) + 8 * hi));
+					one(t, j, Mem(RAX, (i32)(u32)(off - ((u64)hi << 32))));
+					return 2;
+				}
 			}
 		}
 		dputpc(t, rd, v);
@@ -953,6 +1063,16 @@ static int dp_imm(struct tr *t, u32 i)
 				return 1;
 			clob(t);
 			int d = dreg(rd, RAX);
+			if (w && hw == 3) {
+				/* 上の 16 ビットを入れ替える (arm64e の PAC の合い言葉 movk x17, #…, lsl #48 が、命令の 1.3% ある): 左へ 16 ずらして下に入れ、右へ 16 回す。26 → 15 バイト */
+				x_mov(a, W1, d, G(rd));
+				x_shi(a, W1, 4, d, 16);
+				if (v)
+					x_alui(a, W1, A_OR, R(d), (i32)BITS(i, 20, 5));
+				x_shi(a, W1, 1, d, 16);
+				dput(t, rd, W1, d);
+				return 1;
+			}
 			x_mov(a, w, d, G(rd));
 			x_movi(a, RCX, w ? ~(0xffffull << (hw * 16)) : (u32) ~(0xffffu << (hw * 16)));
 			x_alu(a, w, A_AND, d, R(RCX));
@@ -970,7 +1090,7 @@ static int dp_imm(struct tr *t, u32 i)
 		if (!w)
 			v = (u32)v;
 		int used = 1;
-		while (t->k + (u32)used < t->n) { /* 続く MOVK もまとめる */
+		while (t->k + (u32)used < t->lim) { /* 続く MOVK もまとめる */
 			u32 j = t->code[t->k + (u32)used];
 			if ((j & 0x7f80001f) != (0x72800000 | rd) || (int)BIT(j, 31) != w || (!w && BITS(j, 22, 21) > 1))
 				break;
@@ -1964,7 +2084,7 @@ static int ldst(struct tr *t, u32 i)
 			return 0;
 		if (!BIT(i, 26) && opc == 3)
 			return 1;
-		x_movpc(a, RAX, pc_of(t, t->k) + (u64)((i64)((u64)BITS(i, 23, 5) << 45) >> 43));
+		movpc(t, RAX, pc_of(t, t->k) + (u64)((i64)((u64)BITS(i, 23, 5) << 45) >> 43));
 		mark(t);
 		if (BIT(i, 26)) {
 			v_load(t, rt, Mem(RAX, 0), opc + 2);
@@ -1982,7 +2102,7 @@ static int ldst(struct tr *t, u32 i)
 }
 
 /* --- 分岐とシステム。-1: ブロックの終わり --- */
-#define JC_PC ((i32)offsetof(struct a64_jthr, jc))
+#define JC_PC JO(jc)
 #define JC_HOST (JC_PC + 8)
 /* rcx = 表の位置 (× 4 して使う)。rax の番地で */
 static void x_jcidx(struct as *a)
@@ -1994,29 +2114,46 @@ static struct opd jc_opd(i32 disp)
 {
 	return (struct opd){.reg = -1, .base = RBP, .idx = RCX, .scale = 2, .disp = disp};
 }
-/* call の前: 積みすぎを見て、ゲストの戻り番地を x30 とスタックに置く。rdx を使う */
-static void ras_push(struct tr *t)
+/*
+ * 戻り番地の積みすぎを見る (EFLAGS を壊す)。積みすぎなら、いったん抜けると捨てられるので、この命令からやり直す。2026-12-19 に、見比べて S_rasfull へ
+ * 飛ぶ形 (cmp rsp,[ras_lim]; jb rel32 の 13 バイトと rel 1 個) をやめた: 積む所は 64 KB の境目のすぐ下なので、空きは rsp のビットで分かる。無ければ、
+ * この bt の命令の 3 バイト目 (e4 0f = in al,0x0f) へ飛んで特権命令の例外にし、a64_jit_priv がこの命令の pc を出して S_stop へ向ける。6 バイト、
+ * rel 無し、ふだんは飛ばない分岐。
+ * 置く所は 2 通り (どの呼び出しも、積む前か、積んですぐ後にどちらかを通る。見る前に積めるのは 1 回 = 16 バイトまでで、境目の下にはその空きがある):
+ * - 呼ぶ側: BL / BLR の前 (ras_push)。x30 を書く前に見る (やり直す時に、BLR x30 の飛び先が残っているように)
+ * - 呼ばれる側: 入口の頭 (EK_CALL)。共有キャッシュの分のファイルを作る時 (a64_jit_cut がビット 1 を返す時) は、BL の先が同じファイルに入るなら
+ *   呼ぶ側に置かず、先の入口に 1 つ置く (BL は 1 ページに 104 個、その先は 7 個ほど)。先のページがファイルから入らなかった時のために、
+ *   ファイルの範囲 (jit_bspan) の内でふつうに変換するブロックは、どれも頭に置く
+ */
+static void ras_check(struct as *a)
+{
+	static const u8 full[6] = {0x0f, 0xba, 0xe4, RAS_BIT, 0x70 | CC_AE, 0xfc}; /* bt esp,15; jae -4 */
+	for (int k = 0; k < 6; k++)
+		e8(a, full[k]);
+}
+/* call の前: 積みすぎを見て (check が 0 なら、行き先の入口が見る)、ゲストの戻り番地を x30 とスタックに置く。x30 が常駐でなければ rdx を使う */
+static void ras_push(struct tr *t, int check)
 {
 	struct as *a = &t->a;
-	x_alu(a, W1, A_CMP, RSP, Mem(RBP, JO(ras_lim)));
-	x_jcold(t, CC_B, cold(t, COLD_STOP)); /* いったん抜けると捨てられる。この命令からやり直す */
-	x_movpc(a, RDX, pc_of(t, t->k + 1));
-	dput(t, 30, W1, RDX);
-	e8(a, 0x52); /* push %rdx */
+	if (check)
+		ras_check(a);
+	const int r = gmap[30] >= 0 ? gmap[30] : RDX;
+	movpc(t, r, pc_of(t, t->k + 1)); /* フラグは、呼ぶ側が clob で片付けてある (ras_check も壊す) */
+	if (r == RDX)
+		dput(t, 30, W1, RDX);
+	if (r >= 8)
+		e8(a, 0x41);
+	e8(a, 0x50 | (r & 7)); /* push */
 }
-/* 戻る所の lea が 8 バイトの境目をまたがないように。before: call の命令の長さ */
-static void land_align(struct tr *t, unsigned before)
-{
-	unsigned at = (unsigned)((uintptr_t)t->a.p + before) & 7;
-	if (at > 3)
-		x_nop(&t->a, 8 - at);
-}
-static void ras_land(struct tr *t)
+static void ras_land(struct tr *t, int form)
 {
 	struct as *a = &t->a;
-	t->land[t->nland].off = (u32)(a->p - a->start);
-	t->land[t->nland++].idx = t->k + 1;
-	x_lea(a, W1, RSP, Mem(RSP, 8));
+	/*
+	 * 積んだゲストの戻り番地を捨てる。この 1 バイトが、命令のコードの終わり (この後ろには何も書かない)。map に form (BL は JMAP_CALL、BLR は JMAP_CALLR) と
+	 * 書き、捨てる時に blk_kill がここを書き換える。BL は、この前の 5 バイトが call (AOT のファイルは、つなぐ所をこの決まりから出す: aot_file.h)
+	 */
+	e8(a, JLAND);
+	t->mk = form;
 	t->fl = F_NONE;
 	t->saved = 1;
 }
@@ -2031,13 +2168,13 @@ static int branch(struct tr *t, u32 i)
 			return -1;
 		}
 		clob(t);
-		ras_push(t);
-		/* rel32 が 64 バイトの行を、戻る所が 8 バイトの境目をまたがない所に */
-		while (((uintptr_t)a->p + 1) % 64 > 60 || ((uintptr_t)a->p + 5) % 8 > 3)
+		ras_push(t, !(t->pm && (a64_jit_cut(to) & 2)));
+		/* rel32 が 64 バイトの行をまたがない所に (つなぐ時に書き換える) */
+		while (((uintptr_t)a->p + 1) % 64 > 60)
 			x_nop(a, 1);
 		e8(a, 0xe8);
 		link_site(t, to);
-		ras_land(t);
+		ras_land(t, JMAP_CALL);
 		return 1;
 	}
 	if (BITS(i, 30, 25) == 0x1a) { /* CBZ、CBNZ */
@@ -2112,7 +2249,8 @@ static int branch(struct tr *t, u32 i)
 		if (BITS(i, 23, 21) == 0 && BITS(i, 4, 0) == 1) {
 			if (t->live[t->k])
 				fl_save(t);
-			x_movpc(a, RAX, pc + 4);
+			t->fl = F_NONE;
+			movpc(t, RAX, pc + 4);
 			x_jmps(a, S_svc);
 			return -1;
 		}
@@ -2148,7 +2286,9 @@ static int branch(struct tr *t, u32 i)
 				return 1;
 			}
 			if (crn == 3 && (op2 == 6 || op2 == 7)) { /* ISB: 次からは新しいコードかもしれない */
+				t->nobind = 1;
 				exit_to(t, pc + 4);
+				t->nobind = 0;
 				return -1;
 			}
 		}
@@ -2183,25 +2323,28 @@ static int branch(struct tr *t, u32 i)
 		opc &= 7;
 		if (opc == 2) { /* RET */
 			clob(t);
-			x_mov(a, W1, RAX, gopd(t, rn, RAX));
-			x_alu(a, W1, A_CMP, RAX, Mem(RSP, 8));
-			x_jcold(t, CC_NE, cold(t, COLD_RETMISS));
+			const int r30 = rn == 30 && gmap[30] >= 0; /* ふつうの ret: x30 のレジスタを直に比べる (外れた時は、S_retmiss30 が rax に入れる) */
+			if (!r30)
+				x_mov(a, W1, RAX, gopd(t, rn, RAX));
+			x_alu(a, W1, A_CMP, r30 ? gmap[30] : RAX, Mem(RSP, 8));
+			e8(a, 0x0f); /* 外れたら共通の部分へ直に (rax = 戻り先) */
+			e8(a, 0x80 | CC_NE);
+			e_srel(a, r30 ? S_retmiss30 : S_retmiss, 0);
 			e8(a, 0xc3);
 			return -1;
 		}
 		if (opc == 1) { /* BLR */
 			clob(t);
 			x_mov(a, W1, RAX, gopd(t, rn, RAX));
-			ras_push(t);
+			ras_push(t, 1);
 			x_jcidx(a);
 			x_alu(a, W1, A_CMP, RAX, jc_opd(JC_PC));
 			int c = cold(t, COLD_MISSCALL);
 			x_jcold(t, CC_NE, c);
 			struct opd h = jc_opd(JC_HOST);
-			land_align(t, 7);
 			x_op(a, 0, 0xff, 2, h, 0);
 			cold_back(t, c);
-			ras_land(t);
+			ras_land(t, JMAP_CALLR);
 			return 1;
 		}
 		clob(t);
@@ -2235,49 +2378,113 @@ static int ends_block(u32 i)
 		return 1;
 	return BITS(i, 28, 27) == 0; /* 知らない命令 */
 }
+void a64_jit_scan(const u8 *code, u64 va, u64 size, void (*mark)(u64 pc, int call), int (*in_code)(u64 pc))
+{
+	int fresh = 1;
+	for (u64 o = 0; o + 4 <= size; o += 4) {
+		u64 pc = va + o;
+		u32 i;
+		memcpy(&i, code + o, 4);
+		if (fresh && i && i != 0xd503201f) { /* 詰め物の nop と 0 は飛ばす */
+			mark(pc, 0);
+			fresh = 0;
+		} else if (!fresh && !(pc & 0xfff)) {
+			mark(pc, 0); /* ブロックはページをまたがない: 前のページから続いて来る所 */
+		}
+		u64 to = 0;
+		if ((i & 0x7c000000) == 0x14000000) {
+			to = pc + (u64)((i64)((u64)i << 38) >> 36);
+			fresh |= !(i >> 31);
+		} else if ((i & 0xff000010) == 0x54000000 || (i & 0x7e000000) == 0x34000000) {
+			to = pc + (u64)((i64)((u64)(i >> 5) << 45) >> 45 << 2);
+		} else if ((i & 0x7e000000) == 0x36000000) {
+			to = pc + (u64)((i64)((u64)(i >> 5) << 50) >> 50 << 2);
+		} else if (i >> 24 == 0xd4 || (i >> 25 == 0x6b && (i >> 21 & 3) != 1) || !(i >> 27 & 3) || ((i & 0xfffff01f) == 0xd503301f && BITS(i, 7, 5) >= 6)) {
+			fresh = 1; /* ends_block と同じ: 次の命令は、ここからは続かない (ISB と SB の次は、出口から来る) */
+		} else if (i == 0xd503237f || i == 0xd503245f) { /* PACIBSP、BTI c */
+			mark(pc, 0);
+		}
+		if (to && in_code(to))
+			mark(to, (i & 0xfc000000) == 0x94000000);
+	}
+}
 /* page は 4 KB の中身。できなければ NULL */
 struct jblk *jit_translate(u64 pc, const u32 *page)
 {
 	struct tr *t = trp; /* jit_lock の中 */
 	u64 t0 = __rdtsc();
-	if (nblk >= BLK_MAX || !jit_room(128 * 1024)) {
+	/* 先に変換する道具 (aottool.c) は、ほかの入口で切らずに、ページの終わりまでを 1 つのブロックにまとめる (JIT_MAXP) */
+	const int pm = a64_jit_cut != NULL;
+	if (nblk >= BLK_MAX || !jit_room((pm ? 512 : 128) * 1024)) {
 		a64_jstat.full++;
 		return NULL;
 	}
-	u32 first = (u32)(pc & 0xfff) / 4, max = JIT_MAXI;
+	u32 first = (u32)(pc & 0xfff) / 4, max = !pm ? JIT_MAXI : a64_jit_pmax && a64_jit_pmax < JIT_MAXP ? a64_jit_pmax : JIT_MAXP;
 retry:
 	jit_ptr = (u8 *)(((uintptr_t)jit_ptr + 15) & ~(uintptr_t)15);
-	t->a = (struct as){.p = jit_ptr, .start = jit_ptr, .pool = jit_base};
+	t->a = (struct as){.p = jit_ptr, .start = jit_ptr, .pool = jit_base, .bb = jit_bemit ? jit_bbase : 0};
 	t->page = page;
 	t->code = page + first;
 	t->pc0 = pc;
 	t->pgbase = pc & ~0xfffull;
-	t->nlink = t->nland = t->ncold = 0;
+	t->nlink = t->ncold = t->nloc = 0;
 	t->fl = F_NONE;
 	t->saved = 1;
+	t->pm = pm;
+	t->nobind = 0;
 	u32 n = 0;
 	while (n < max && first + n < 1024) {
 		u32 i = t->code[n];
+		const int cut = pm ? a64_jit_cut(pc + 4ull * n) : 0;
+		t->ek[n] = (u8)((n && cut ? EK_ENT : 0) | (cut & 2 || (!pm && !n && pc - jit_bbase < jit_bspan) ? EK_CALL : 0));
 		t->cls[n++] = (u8)fl_class(i);
-		if (ends_block(i))
+		if (!ends_block(i))
+			continue;
+		if (!pm)
 			break;
+		/* 終わりの命令の後は、次の入口まで飛ばす (詰め物や、どこからも来ない所)。もう入口が無ければ終わり */
+		u32 m = n;
+		while (m < max && first + m < 1024 && !a64_jit_cut(pc + 4ull * m))
+			m++;
+		if (m >= max || first + m >= 1024)
+			break;
+		for (; n < m; n++) {
+			t->cls[n] = 0;
+			t->ek[n] = EK_SKIP;
+		}
+	}
+	if (pm && n == max && first + n < 1024 && !ends_block(t->code[n - 1]) && !a64_jit_cut(pc + 4ull * n)) {
+		/* 数の限りで切る時は、入口の手前で (続きを、道具が次のブロックとして変換できるように) */
+		u32 m = n - 1;
+		while (m && !(t->ek[m] & EK_ENT))
+			m--;
+		if (m)
+			n = m;
 	}
 	t->n = n;
-	/* フラグが要る所を後ろから */
-	u32 last = t->code[n - 1];
+	t->ek[n] = 0;
+	/* フラグが要る所を後ろから。終わりの命令 (途中にもある) の後ろは、後ろの命令からは続かない */
 	int l = 0;
-	if (!ends_block(last))
-		l = live_at(t, pc + 4ull * n, 0);
-	else if ((last & 0xfc000000) == 0x14000000)
-		l = live_at(t, branch_target(last, pc + 4ull * (n - 1)), 0);
-	else if ((last & 0xfffff01f) == 0xd503301f) /* ISB、SB */
-		l = live_at(t, pc + 4ull * n, 0);
-	else
-		l = 1;
-	t->live[n] = (u8)l;
+	t->live[n] = 0;
 	for (u32 k = n; k-- > 0;) {
 		u32 i = t->code[k];
 		int c = t->cls[k];
+		if (t->ek[k] & EK_SKIP) {
+			t->live[k] = 1;
+			continue;
+		}
+		if (k == n - 1 && !ends_block(i))
+			t->live[n] = (u8)(l = live_at(t, pc + 4ull * n, 0));
+		else if (ends_block(i)) {
+			if ((i & 0xfc000000) == 0x14000000)
+				l = live_at(t, branch_target(i, pc + 4ull * k), 0);
+			else if ((i & 0xfffff01f) == 0xd503301f) /* ISB、SB */
+				l = live_at(t, pc + 4ull * (k + 1), 0);
+			else
+				l = 1;
+			if (k == n - 1)
+				t->live[n] = (u8)l;
+		}
 		if ((i & 0xfc000000) == 0x94000000 || (i >> 25 == 0x6b && BITS(i, 22, 21) == 1))
 			l = 1;
 		else if (!(c & 1) && is_cond_branch(i) && !l)
@@ -2285,16 +2492,45 @@ retry:
 		l = (c & 1) || (l && !(c & 2));
 		t->live[k] = (u8)l;
 	}
-	u16 map[JIT_MAXI];
+	u16 *const map = t->map;
 	u32 done = 0;
-	int r = 1;
+	int r = 1, open = 0; /* open: 前の命令から落ちてくる */
 	memset(t->canon, 0, sizeof t->canon);
+	t->lim = 0;
 	for (t->k = 0; t->k < n;) {
 		u32 k = t->k, i = t->code[k];
+		if (t->ek[k] & EK_SKIP) {
+			map[k] = JMAP_SKIP;
+			t->at[k] = (u32)(t->a.p - t->a.start);
+			done = ++t->k;
+			continue;
+		}
+		if (t->ek[k] & EK_ENT) {
+			/*
+			 * 中の入口: ほかから飛んでくる時と同じ形 (フラグは、要るなら jf に) に揃える。揃えるコードは前の命令の続きに数え、
+			 * 入口はその後ろ (飛んでくる側は、もう jf に書いてある)
+			 */
+			if (open && t->fl && t->live[k]) {
+				u8 *s0 = t->a.p;
+				fl_save(t);
+				map[k - 1] = (u16)(map[k - 1] + ((t->a.p - s0) << 4));
+			}
+			t->fl = F_NONE;
+			t->saved = 1;
+		}
+		if (k >= t->lim) {
+			u32 m = k + 1;
+			while (m < n && !t->ek[m])
+				m++;
+			t->lim = m;
+		}
 		u8 *s = t->a.p;
 		t->at[k] = (u32)(s - t->a.start);
 		t->canon[k] = !t->live[k] || !t->fl;
 		t->mk = F_NONE;
+		if (t->ek[k] & EK_CALL) /* ブロックの頭か中の入口なので、フラグは EFLAGS に無い。この命令のコードに数える (a64_jit_priv が、この命令からやり直させる) */
+			ras_check(&t->a);
+		u8 *const body = t->a.p;
 		int pass = 0;
 		if (a64_jit_lo > 0 || a64_jit_hi < 65536) {
 			u32 h = ((u32)(pc_of(t, k) & 0xffffff) >> 2) * 2654435761u >> 16;
@@ -2311,17 +2547,28 @@ retry:
 		default: r = 0;
 		}
 		if (r == 0) {
-			if (t->a.p != s && !t->a.over) {
+			if (t->a.p != body && !t->a.over) {
 				/* 途中まで書いてから断った: 書いたものを捨てる (フラグの状態は変えていない約束) */
-				t->a.p = s;
+				t->a.p = body;
 				while (t->a.nrel && (t->a.rel[t->a.nrel - 1] & ~REL_PC) >= t->at[k])
 					t->a.nrel--;
 			}
-			do_interp(t);
-			r = ends_block(i) ? -1 : 1;
-			if (r < 0) {
-				e8(&t->a, 0x0f); /* 戻らないはず */
-				e8(&t->a, 0x0b);
+			if ((i & 0xffe0001f) == 0xd4200000 || !(i >> 16)) {
+				/*
+				 * BRK と UDF: 止まるだけの命令 (Swift の検査や PAC の失敗の受け口。共有キャッシュでは命令の 1.5% あるが、ふつうは通らない)。
+				 * 1 バイトの特権命令を置き、通った時は例外から 1 命令をインタプリタに渡す (a64_jit_priv)。前はインタプリタを呼ぶ 16 バイト。
+				 * フラグは、メモリを触る命令のフォルトと同じく、map の形から戻す
+				 */
+				mark(t);
+				e8(&t->a, JTRAP);
+				r = -1;
+			} else {
+				do_interp(t);
+				r = ends_block(i) ? -1 : 1;
+				if (r < 0) {
+					e8(&t->a, 0x0f); /* 戻らないはず */
+					e8(&t->a, 0x0b);
+				}
 			}
 		}
 		u32 used = r < 0 ? 1 : (u32)r;
@@ -2332,8 +2579,14 @@ retry:
 		}
 		t->k += used;
 		done = t->k;
-		if (r < 0)
-			break;
+		open = r >= 0;
+		if (r < 0) {
+			if (!pm)
+				break;
+			/* まとめている時は、次の入口 (か、飛ばす所) へ続ける。後ろは前の命令からは続かない */
+			t->fl = F_NONE;
+			t->saved = 1;
+		}
 	}
 	t->at[done] = (u32)(t->a.p - t->a.start);
 	if (r >= 0) { /* 続きは別のブロック */
@@ -2341,6 +2594,11 @@ retry:
 		if (t->fl && live_at(t, pc + 4ull * done, 0))
 			fl_save(t);
 		x_link(t, -1, pc + 4ull * done);
+	}
+	/* 中の前向きの分岐に、行き先の位置を入れる */
+	for (u32 c = 0; c < t->nloc; c++) {
+		u32 d = t->at[t->loc[c].idx] - (t->loc[c].site + 4);
+		memcpy(t->a.start + t->loc[c].site, &d, 4);
 	}
 	/* めったに通らない所 */
 	for (u32 c = 0; c < t->ncold; c++) {
@@ -2357,73 +2615,112 @@ retry:
 			e32(a, (u32)(t->cold[c].back - (a->p + 4)));
 			break;
 		case COLD_STOP:
-			x_movpc(a, RAX, t->cold[c].pc);
-			x_jmps(a, S_stop);
+			/* 9 バイト: call と、止まった後に続ける pc (ブロックの頭からの命令の数)。jit_stopk が帳簿のブロックの pc から戻す */
+			x_calls(a, S_stopk);
+			e32(a, (u32)(i32)(((i64)t->cold[c].pc - (i64)t->pc0) / 4));
 			break;
 		case COLD_MISSCALL:
 			x_calls(a, S_miss);
 			e8(a, 0xe9);
 			e32(a, (u32)(t->cold[c].back - (a->p + 4)));
 			break;
-		default:
-			x_jmps(a, S_retmiss);
 		}
 	}
 	struct jlink *lk = t->nlink ? jit_meta(t->nlink * sizeof *lk) : NULL;
-	for (u32 c = 0; c < t->nlink; c++) {
-		struct as *a = &t->a;
-		u32 stub = (u32)(a->p - a->start), d = stub - (t->link[c].site + 4);
-		memcpy(a->start + t->link[c].site, &d, 4);
-		x_calls(a, S_link);
-		e32(a, c);
-		add_rel(a, REL_PC);
-		e64(a, t->link[c].target);
-		if (lk)
-			lk[c] = (struct jlink){.site = t->link[c].site, .stub = stub, .target = t->link[c].target};
-	}
+	const u32 stub0 = (u32)(t->a.p - t->a.start); /* ここから後ろは、つなぐ口だけ */
+	u32 nstub = 0, nlk = 0;
+	/* 帳簿は、口のある分を前に、call を後ろに (どちらも書いた順 = site の小さい順) */
+	for (int call = 0; call < 2; call++)
+		for (u32 c = 0; c < t->nlink; c++) {
+			struct as *a = &t->a;
+			const u32 site = t->link[c].site;
+			u32 stub = 0, d;
+			if (jlink_is_call(a->start, site) != call)
+				continue;
+			if (call) {
+				/* BL: 口を作らず、共通の口へ (jit_resolve_call が、積んである戻り番地から site を出す)。rel にも書かない (置く時に link から直す) */
+				d = (u32)(jit_linkcall - (a->start + site + 4));
+			} else {
+				/* call だけ (JSTUB バイト)。口はコードの終わりに並び、jit_resolve が戻り番地から口の番号を出して、行き先を帳簿 (link の target) から引く */
+				stub = (u32)(a->p - a->start);
+				d = stub - (site + 4);
+				x_calls(a, S_link);
+				nstub++;
+			}
+			memcpy(a->start + site, &d, 4);
+			if (lk)
+				lk[nlk++] = (struct jlink){.site = site, .stub = stub, .target = t->link[c].target};
+		}
 	if (t->a.over == 2) {
 		fprintf(stderr, "a64jit: 短い分岐が届かない (pc %#llx)\n", (unsigned long long)pc);
 		abort();
 	}
+	if (!t->a.over && t->a.p - t->a.start >= JBLK_MAX)
+		t->a.over = 1; /* 帳簿の位置は 2 バイト。命令を減らして作り直す */
 	if (t->a.over) {
 		if (max == 1) {
 			a64_jstat.full++;
 			return NULL;
 		}
-		max = max > 8 ? max / 4 : 1;
+		max = max > JIT_MAXI ? max / 2 : max > 8 ? max / 4 : 1;
 		goto retry;
 	}
-	/* 入口: 頭、BL の後、中へ戻る分岐の先 */
-	struct jpos ent[JIT_MAXI];
+	/* 入口: 頭、BL の後、中へ戻る分岐の先、まとめた時の中の入口 */
 	u32 ne = 0;
-	u8 want[JIT_MAXI] = {1};
-	for (u32 c = 0; c < t->nland; c++)
-		if (t->land[c].idx < done)
-			want[t->land[c].idx] = 1;
+	u8 *const want = t->want;
+	memset(want, 0, done);
+	want[0] = 1;
+	for (u32 k = 1; k < done; k++)
+		if (t->ek[k] & EK_ENT)
+			want[k] = 1;
+	for (u32 k = 0; k + 1 < done; k++)
+		if (JMAP_ISCALL(map[k] & 15))
+			want[k + 1] = 1;
 	for (u32 c = 0; c < t->nlink; c++) {
 		u64 d = (t->link[c].target - pc) / 4;
 		if (t->link[c].target >= pc && d < done && t->canon[d])
 			want[d] = 1;
 	}
-	for (u32 k = 0; k < done; k++)
-		if (want[k] && (k == 0 || t->canon[k]))
-			ent[ne++] = (struct jpos){t->at[k], k};
+	/*
+	 * 帳簿を詰めた形で作る (jit_int.h の struct jblk)。入口はビットの並び: コードの位置は命令の頭 (map の長さを足した所) と決めてあるので、ここで確かめる。
+	 * rel のうち、つなぐ口の call の分 (口はコードの終わりに並ぶので、stub0 より後ろの全部) は入れない
+	 */
+	u8 *eb = jit_meta((done + 7) / 8);
+	if (eb)
+		memset(eb, 0, (done + 7) / 8);
+	for (u32 k = 0, sum = 0; k < done; sum += map[k] >> 4, k++) {
+		if (!want[k] || (k && !t->canon[k]))
+			continue;
+		if (sum != t->at[k]) {
+			fprintf(stderr, "a64jit: 入口が命令の頭に無い (pc %#llx、命令 %u)\n", (unsigned long long)pc, k);
+			abort();
+		}
+		if (eb)
+			eb[k >> 3] |= (u8)(1u << (k & 7));
+		ne++;
+	}
 	struct jblk *b = jit_meta(sizeof *b);
-	u16 *mp = jit_meta(done * sizeof *mp);
-	struct jpos *e2 = jit_meta(ne * sizeof *e2), *l2 = t->nland ? jit_meta(t->nland * sizeof *l2) : NULL;
-	u32 *rl = t->a.nrel ? jit_meta(t->a.nrel * sizeof *rl) : NULL;
-	if (!b || !mp || !e2 || (t->nland && !l2) || (t->a.nrel && !rl) || (t->nlink && !lk)) {
+	u8 *ms = t->mapbuf; /* 1 命令は長くて 3.5 バイト */
+	struct jmit mw = {ms, 0};
+	for (u32 k = 0; k < done; k++)
+		jmap_put(&mw, map[k] >> 4, map[k] & 15);
+	u32 nmap = (u32)(mw.p - ms) + mw.hi, nrel = 0, prev = 0;
+	u8 *mp = jit_meta(nmap);
+	u8 tmp[3];
+	for (u32 c = 0; c < t->a.nrel && (t->a.rel[c] & ~REL_PC) < stub0; c++)
+		nrel += (u32)(jrel_put(tmp, t->a.rel[c] & ~REL_PC, &prev, (t->a.rel[c] & REL_PC) != 0) - tmp);
+	u8 *rl = nrel ? jit_meta(nrel) : NULL;
+	if (!b || !mp || !eb || (nrel && !rl) || (t->nlink && !lk) || nrel > 0xffff) {
 		a64_jstat.full++;
 		return NULL;
 	}
-	memcpy(mp, map, done * sizeof *mp);
-	memcpy(e2, ent, ne * sizeof *e2);
-	if (l2)
-		memcpy(l2, t->land, t->nland * sizeof *l2);
-	if (rl)
-		memcpy(rl, t->a.rel, t->a.nrel * sizeof *rl);
-	*b = (struct jblk){.pc = pc, .host = t->a.start, .size = (u32)(t->a.p - t->a.start), .n = (u16)done, .nlink = (u16)t->nlink, .nent = (u16)ne,
-			   .nland = (u16)t->nland, .nrel = (u16)t->a.nrel, .map = mp, .link = lk, .ent = e2, .land = l2, .rel = rl};
+	memcpy(mp, ms, nmap);
+	prev = 0;
+	u8 *rq = rl;
+	for (u32 c = 0; c < t->a.nrel && (t->a.rel[c] & ~REL_PC) < stub0; c++)
+		rq = jrel_put(rq, t->a.rel[c] & ~REL_PC, &prev, (t->a.rel[c] & REL_PC) != 0);
+	*b = (struct jblk){.pc = pc, .host = t->a.start, .size = (u32)(t->a.p - t->a.start), .n = (u16)done, .nlink = (u16)t->nlink, .nstub = (u16)nstub, .nent = (u16)ne,
+			   .nmap = (u16)nmap, .nrel = (u16)nrel, .map = mp, .link = lk, .ent = eb, .rel = rl};
 	for (u32 c = 0; c < t->nlink; c++)
 		lk[c].from = b;
 	jit_ptr = t->a.p;
@@ -2485,6 +2782,8 @@ static u8 *find(struct a64_jthr *j, u64 pc, struct jlink *l)
 	u8 *h = NULL;
 	if (a64_hot_state == 1 && pc - a64_hot_lo < a64_hot_hi - a64_hot_lo)
 		a64_hot_check();
+	if (a64_dsc_state == 1)
+		a64_dsc_probe(pc);
 	AcquireSRWLockShared(&jit_lock);
 	struct jent *e = ent_find(pc);
 	if (e)
@@ -2507,9 +2806,10 @@ static u8 *find(struct a64_jthr *j, u64 pc, struct jlink *l)
 	e = ent_find(pc);
 	if (!e && !h) {
 		struct jpage *pg = jit_page(pc & ~0xfffull, 1);
-		if (pg && pg->bytes && memcmp(pg->bytes, page, 4096)) {
+		if (pg && (pg->bytes ? memcmp(pg->bytes, page, 4096) != 0 : pg->khash && !a64_aot_same(pg, (const u8 *)page))) {
 			/* 知らないうちに中身が変わっていた: 前の変換と混ぜて取っておけない */
 			pg->bytes = NULL;
+			pg->khash = 0;
 			pg->aot_tried = 2;
 			keep0.broken |= (u8 *)pg < keep0.meta;
 		}
@@ -2521,8 +2821,10 @@ static u8 *find(struct a64_jthr *j, u64 pc, struct jlink *l)
 			if (a64_aot_load(pg, (const u8 *)page))
 				e = ent_find(pc);
 		}
-		if (!e && jit_translate(pc, (const u32 *)(const void *)page))
+		if (!e && jit_translate(pc, (const u32 *)(const void *)page)) {
 			e = ent_find(pc);
+			a64_jstat.dsc_added += pg && pg->dsc;
+		}
 	}
 	if (e) {
 		h = e->host;
@@ -2544,11 +2846,48 @@ static u8 *find(struct a64_jthr *j, u64 pc, struct jlink *l)
 		a64_aot_save((u64)4 << 20);
 	return h;
 }
-/* 共通の部分から: cpu.pc の続きのコードの番地を返す。data は S_link の後ろに置いた番号 (無ければ NULL)。0 なら status で抜ける */
-static __attribute__((used)) u8 *jit_resolve(struct a64_jthr *j, const u8 *data)
+/* 共通の部分から: cpu.pc の続きのコードの番地を返す。data は、つなぐ口から来た時の戻り番地 (無ければ NULL。call: BL の call から直に来た)。0 なら status で抜ける */
+static u8 *resolve(struct a64_jthr *j, const u8 *data, int call)
 {
+	/* 共通の部分が rsp を 16 の倍数にして呼んでいるか (ずれていても、揃えの要る命令を通るまで気づけない) */
+	u64 probe __attribute__((aligned(16)));
+	volatile uintptr_t probe_at = (uintptr_t)&probe;
+	if (probe_at & 15) {
+		fprintf(stderr, "a64jit: 共通の部分からの呼び出しで、スタックの揃えがずれている (call %d)\n", call);
+		abort();
+	}
 	struct a64_cpu *c = &j->cpu;
 	a64_jstat.resolves++;
+	struct jlink *l = NULL;
+	if (data) {
+		/*
+		 * つなぐ口から: 行き先はブロックの帳簿にある (消えたブロックも blks に残るので引ける)。call なら data は BL の戻る所 (site の 4 バイト後ろ)、
+		 * そうでなければ口の call の戻り番地 (口の JSTUB バイト後ろ。終わりの口なら、ブロックの終わりのすぐ後ろ)
+		 */
+		struct jblk *b = blk_at(data - 1);
+		if (b && call) { /* link の後ろの分 (site の小さい順) から、2 分で */
+			const u32 at = (u32)(data - b->host) - 4;
+			u32 lo = b->nstub, hi = b->nlink;
+			while (lo < hi) {
+				const u32 mid = (lo + hi) / 2;
+				if (b->link[mid].site < at)
+					lo = mid + 1;
+				else
+					hi = mid;
+			}
+			if (lo < b->nlink && b->link[lo].site == at)
+				l = &b->link[lo];
+		} else if (b) { /* 口はコードの終わりに、link の前の分の順に並ぶ */
+			const size_t d = (size_t)(data - (b->host + b->size - (size_t)JSTUB * b->nstub)), k = d / JSTUB - 1;
+			if (d && d % JSTUB == 0 && k < b->nstub)
+				l = &b->link[k];
+		}
+		if (!l) {
+			fprintf(stderr, "a64jit: つなぐ口のブロックが見つからない (%p、call %d)\n", (const void *)data, call);
+			abort();
+		}
+		c->pc = l->target;
+	}
 	if (*j->stop) {
 		j->status = A64_LIMIT;
 		return NULL;
@@ -2557,18 +2896,31 @@ static __attribute__((used)) u8 *jit_resolve(struct a64_jthr *j, const u8 *data)
 		j->status = A64_ALIGN;
 		return NULL;
 	}
-	struct jlink *l = NULL;
-	if (data) {
-		struct jblk *b = blk_at(data);
-		u32 k;
-		memcpy(&k, data, 4);
-		if (b && k < b->nlink)
-			l = &b->link[k];
-	}
 	u8 *h = find(j, c->pc, l);
 	if (!h)
 		j->status = A64_OK; /* インタプリタで */
 	return h;
+}
+static __attribute__((used)) u8 *jit_resolve(struct a64_jthr *j, const u8 *data)
+{
+	return resolve(j, data, 0);
+}
+static __attribute__((used)) u8 *jit_resolve_call(struct a64_jthr *j, const u8 *data)
+{
+	return resolve(j, data, 1);
+}
+
+/* 共通の部分 S_stopk から: data (めったに通らない所の call の後ろ) の命令の数とブロックの pc から、続ける pc を cpu.pc に入れる */
+static __attribute__((used)) void jit_stopk(struct a64_jthr *j, const u8 *data)
+{
+	const struct jblk *b = blk_at(data);
+	i32 d;
+	memcpy(&d, data, 4);
+	if (!b) {
+		fprintf(stderr, "a64jit: 止まる所のブロックが見つからない (%p)\n", (const void *)data);
+		abort();
+	}
+	j->cpu.pc = b->pc + (u64)((i64)d * 4);
 }
 
 void a64_jit_abandon(struct a64_jthr *j)
@@ -2577,10 +2929,24 @@ void a64_jit_abandon(struct a64_jthr *j)
 	if (j->host_mxcsr)
 		_mm_setcsr(j->host_mxcsr);
 }
+/*
+ * S_enter は rsp を 64 KB の境目まで一気に下げる。Windows のスタックはガードページを 1 枚ずつ下げて伸びるので、飛び越えると
+ * ただのアクセス違反になる。戻り番地を積む所の下まで、上から順に触っておく (スレッドごとに、いちばん下まで 1 回)
+ */
+static __attribute__((noinline)) void ras_touch(struct a64_jthr *j, u64 from, u64 lo)
+{
+	for (u64 p = from & ~(u64)4095; p >= lo; p -= 4096)
+		(void)*(volatile u8 *)(uintptr_t)p;
+	j->ras_touched = lo;
+}
 enum a64_stop a64_jit_run(struct a64_jthr *j)
 {
 	struct a64_cpu *c = &j->cpu;
 	typedef u32 (*enter_fn)(struct a64_jthr *, u8 *);
+	/* S_enter が rsp をそろえる所は、ここの枠より 4 KB 下の境目か、それより上 */
+	const u64 fp = (u64)(uintptr_t)__builtin_frame_address(0), lo = ((fp - 4096) & ~(u64)(2 * RAS_BYTES - 1)) - RAS_BYTES - 4096;
+	if (lo < j->ras_touched || !j->ras_touched)
+		ras_touch(j, fp, lo);
 	if (c->pc & 3)
 		return A64_ALIGN;
 	if (*j->stop)
@@ -2615,13 +2981,18 @@ int a64_jit_fault(struct a64_jthr *j, const void *context)
 	const struct jblk *b = blk_at(rip);
 	if (!b)
 		return 0;
-	u32 off = (u32)(rip - b->host), at = 0, k = 0;
-	while (k < b->n && at + (b->map[k] >> 4) <= off)
-		at += b->map[k++] >> 4;
+	u32 off = (u32)(rip - b->host), at = 0, k = 0, form = 0;
+	struct jmit mp = {b->map, 0};
+	for (; k < b->n; k++) {
+		u32 len = jmap_get(&mp, &form);
+		if (at + len > off)
+			break;
+		at += len;
+	}
 	if (k == b->n)
 		return 0;
 	u32 f = (u32)x->EFlags, cf = f & 1, pf = f >> 2 & 1, zf = f >> 6 & 1, jf = (f >> 7 & 1) << 15 | zf << 14 | (f >> 11 & 1);
-	switch (b->map[k] & 15) {
+	switch (form) {
 	case F_SUB: c->nzcv = to_nzcv(jf | cf << 8); break;
 	case F_ADD: c->nzcv = to_nzcv(jf | (cf ^ 1) << 8); break;
 	case F_FPA: c->nzcv = to_nzcv(pf ? 1 : zf ? 0x4000 : cf ? 0x8100 : 0); break;
@@ -2635,6 +3006,60 @@ int a64_jit_fault(struct a64_jthr *j, const void *context)
 		if (vmap[r] >= 0)
 			memcpy(&c->v[r], &(&x->Xmm0)[(int)vmap[r]], 16);
 	}
+	return 1;
+}
+
+int a64_jit_priv(struct a64_jthr *j, void *context)
+{
+	CONTEXT *x = context;
+	const u8 *rip = (const u8 *)(uintptr_t)x->Rip;
+	/*
+	 * 変換したコードが踏む特権命令は 3 つ (取り置きを直に写すようになったら、ここの番地の範囲も広げる):
+	 * 1. ras_check の「bt esp,15; jae -4」の 3 バイト目 (in)。BL / BLR の前 (レジスタはその前の形で、x30 もまだ書いていない。フラグは clob で jf に
+	 *    移してある) か、入口の頭 (ほかから飛んでくる時の形。フラグは、要るなら jf にある)。どちらも、その命令からやり直せる
+	 * 2. 捨てたブロックの、BL / BLR から戻る所 (blk_kill が pop を hlt に替えた)。レジスタは呼んだ先から戻った時の形、フラグは要らない
+	 * 3. BRK / UDF の代わりの 1 バイト (JTRAP)。その命令のコードの終わりにある。メモリを触る命令のフォルトと同じに状態を揃えて、1 命令をインタプリタに渡す
+	 */
+	static const u8 full[6] = {0x0f, 0xba, 0xe4, RAS_BIT, 0x70 | CC_AE, 0xfc};
+	if (!j->in_jit || rip < jit_stubs_end + 2 || rip >= jit_end)
+		return 0;
+	const int ras = rip + 4 <= jit_end && !memcmp(rip - 2, full, 6);
+	if (!ras && *rip != JLAND_DEAD && *rip != JTRAP)
+		return 0;
+	/* どの命令か (a64_jit_fault と同じ引き方)。end は、その命令のコードの終わり */
+	const struct jblk *b = blk_at(rip);
+	if (!b)
+		return 0;
+	u32 off = (u32)(rip - b->host), end = 0, k = 0, form = 0;
+	struct jmit mp = {b->map, 0};
+	for (; k < b->n; k++) {
+		end += jmap_get(&mp, &form);
+		if (end > off)
+			break;
+	}
+	if (k == b->n)
+		return 0;
+	if (ras) { /* その命令の pc を rax に入れて S_stop へ: レジスタを cpu に揃えて A64_LIMIT で抜け、同じ命令から入り直す */
+		x->Rax = b->pc + 4ull * k;
+		x->Rip = (u64)(uintptr_t)S_stop;
+		a64_jstat.rasfull++;
+		return 1;
+	}
+	if (*rip == JTRAP) {
+		if (JMAP_ISCALL(form) || off != end - 1 || !a64_jit_fault(j, x))
+			return 0;
+		j->jf = to_jf(j->cpu.nzcv);
+		x->Rip = (u64)(uintptr_t)S_tbi;
+		a64_jstat.traps++;
+		return 1;
+	}
+	if (!JMAP_ISCALL(form) || off != end - 1)
+		return 0;
+	/* pop の代わりに積んだ戻り番地を捨て、次の命令の pc を rax に入れて S_miss へ (続きを探して、新しいコードで走る) */
+	x->Rsp += 8;
+	x->Rax = b->pc + 4ull * (k + 1);
+	x->Rip = (u64)(uintptr_t)S_miss;
+	a64_jstat.dead_ret++;
 	return 1;
 }
 
@@ -2659,7 +3084,7 @@ u64 jit_stamp(void)
 	u64 h = 0xcbf29ce484222325ull;
 	for (const char *p = when; *p; p++)
 		h = (h ^ (u8)*p) * 0x100000001b3ull;
-	u8 *const s[] = {S_interp, S_interpf, S_link, S_miss, S_retmiss, S_stop, S_svc};
+	u8 *const s[] = {S_interp, S_interpf, S_link, S_miss, S_retmiss, S_retmiss30, S_stop, S_stopk, S_svc, jit_linkcall};
 	for (size_t k = 0; k < sizeof s / sizeof *s; k++)
 		h = (h ^ (u64)(s[k] - jit_base)) * 0x100000001b3ull;
 	return h;
@@ -2677,7 +3102,7 @@ static void spill(struct as *a, int load)
 }
 static void call_c(struct as *a, const void *fn)
 {
-	x_mov(a, W1, RCX, R(RBP));
+	x_lea(a, W1, RCX, Mem(RBP, -JBIAS)); /* j */
 	e8(a, 0x48);
 	e8(a, 0xb8);
 	e64(a, (u64)(uintptr_t)fn);
@@ -2698,15 +3123,17 @@ static void make_stubs(void)
 	x_lea(a, W1, RSP, Mem(RSP, -168));
 	for (int k = 0; k < 10; k++)
 		v_op(a, 0, 0, 0x0111, 6 + k, 0, Mem(RSP, 16 * k), 0);
-	x_mov(a, W1, RBP, R(RCX));
+	x_lea(a, W1, RBP, Mem(RCX, JBIAS));
 	x_store(a, W1, Mem(RBP, JO(host_rsp)), RSP);
-	/* 戻り番地を積む所。いちばん下には、どの番地とも合わない 1 を置く */
+	/*
+	 * 戻り番地を積む所: 64 KB の境目のすぐ下の RAS_BYTES (rsp のビット RAS_BIT が 1 の所。ras_push がそのビットを見る)。
+	 * いちばん下には、どの番地とも合わない 1 を置く
+	 */
+	x_alui(a, W1, A_AND, R(RSP), -2 * RAS_BYTES);
 	x_lea(a, W1, RSP, Mem(RSP, -32));
 	x_op(a, W1, 0xc7, 0, Mem(RSP, 8), 4);
 	e32(a, 1);
 	x_store(a, W1, Mem(RBP, JO(ras_base)), RSP);
-	x_lea(a, W1, RAX, Mem(RSP, -RAS_BYTES));
-	x_store(a, W1, Mem(RBP, JO(ras_lim)), RAX);
 	x_op(a, 0, 0x01ae, 2, Mem(RBP, JO(mxcsr)), 0);
 	x_mov(a, W1, RAX, R(RDX));
 	spill(a, 1);
@@ -2752,6 +3179,7 @@ static void make_stubs(void)
 		e32(a, f ? A64_SVC : A64_LIMIT);
 		x_jmps(a, leave_);
 	}
+
 	/* 続きを探す: rcx = j、rdx = 番号の場所 */
 	a->p = (u8 *)(((uintptr_t)a->p + 15) & ~(uintptr_t)15);
 	u8 *go = a->p;
@@ -2768,13 +3196,42 @@ static void make_stubs(void)
 	x_op(a, 0, 0xff, 4, R(RAX), 0);
 
 	a->p = (u8 *)(((uintptr_t)a->p + 15) & ~(uintptr_t)15);
-	S_link = a->p; /* call の後ろに、つなぐ所の番号 (4 バイト) と行き先 (8 バイト) */
+	S_link = a->p; /* つなぐ口の call から。行き先 (cpu.pc) は jit_resolve が、戻り番地と帳簿から入れる */
 	e8(a, 0x5a);   /* pop %rdx */
-	x_mov(a, W1, RAX, Mem(RDX, 4));
-	x_store(a, W1, Mem(RBP, JO(cpu.pc)), RAX);
 	x_jmps(a, go);
 
+	/*
+	 * つないでいない BL の call から直に (口は無い)。積んである戻り番地 (BL の戻る所) は、呼んだ先の ret のためにそのまま残す。
+	 * rsp は 16 の倍数のまま (BL は x30 の push と call で、16 バイト積む) なので、ずらすのは go と同じ 32
+	 */
 	a->p = (u8 *)(((uintptr_t)a->p + 15) & ~(uintptr_t)15);
+	jit_linkcall = a->p;
+	x_mov(a, W1, RDX, Mem(RSP, 0));
+	spill(a, 0);
+	x_lea(a, W1, RSP, Mem(RSP, -32));
+	call_c(a, (const void *)jit_resolve_call);
+	x_lea(a, W1, RSP, Mem(RSP, 32));
+	x_test(a, W1, RAX, RAX);
+	e8(a, 0x0f);
+	e8(a, 0x84);
+	e_srel(a, leave_, 0);
+	spill(a, 1);
+	x_op(a, 0, 0xff, 4, R(RAX), 0);
+
+	a->p = (u8 *)(((uintptr_t)a->p + 15) & ~(uintptr_t)15);
+	S_stopk = a->p; /* めったに通らない所から: call の後ろに、続ける pc (ブロックの頭からの命令の数、4 バイト) */
+	e8(a, 0x5a);    /* pop %rdx */
+	spill(a, 0);
+	x_lea(a, W1, RSP, Mem(RSP, -32));
+	call_c(a, (const void *)jit_stopk);
+	x_op(a, 0, 0xc7, 0, Mem(RBP, JO(status)), 4);
+	e32(a, A64_LIMIT);
+	x_jmps(a, leave_);
+
+	a->p = (u8 *)(((uintptr_t)a->p + 15) & ~(uintptr_t)15);
+	S_retmiss30 = a->p; /* ret x30 から: 戻り先は x30 のレジスタにある (常駐でなければ、ここは使わない) */
+	if (gmap[30] >= 0)
+		x_mov(a, W1, RAX, R(gmap[30]));
 	S_retmiss = a->p; /* rax = 戻り先。積んだものとは違った: 全部捨てて表を引く */
 	x_mov(a, W1, RSP, Mem(RBP, JO(ras_base)));
 	x_mov(a, W1, RDX, Mem(RBP, JO(stop)));
@@ -2811,6 +3268,7 @@ int a64_jit_init(u64 hint, size_t size)
 	unsigned r[4];
 	if (jit_base)
 		return 1;
+
 	__cpuid(1, r[0], r[1], r[2], r[3]);
 	if ((r[2] & (1u << 12 | 1u << 27 | 1u << 28 | 1u << 20)) != (1u << 12 | 1u << 27 | 1u << 28 | 1u << 20))
 		return 0; /* FMA、OSXSAVE、AVX、SSE4.2 */
@@ -2853,6 +3311,7 @@ void a64_jit_thread(struct a64_jthr *j, const volatile int32_t *stop)
 	AcquireSRWLockExclusive(&jit_lock);
 	for (int k = 0; k < A64_JC_N; k++)
 		j->jc[k].pc = 1;
+	bbase_set(j);
 	if (!j->listed) {
 		j->listed = 1;
 		j->next = threads;
@@ -2987,12 +3446,15 @@ void a64_jit_print(void *file)
 {
 	FILE *f = file;
 	const struct a64_jstat *s = &a64_jstat;
-	fprintf(f, "a64jit: ブロック %llu、命令 %llu、コード %llu KB、変換 %.2f ms、探す %llu、つなぐ %llu、インタプリタへ %llu、捨てる %llu、あふれ %llu、印の付いた番地 %llu\n",
+	fprintf(f, "a64jit: ブロック %llu、命令 %llu、コード %llu KB、変換 %.2f ms、探す %llu、つなぐ %llu、インタプリタへ %llu、捨てる %llu、あふれ %llu、印の付いた番地 %llu、戻り番地の積みすぎ %llu、捨てたコードへの戻り %llu\n",
 		(unsigned long long)s->blocks, (unsigned long long)s->insns, (unsigned long long)s->code >> 10, (double)s->trans_tsc / 3.9e6, (unsigned long long)s->resolves,
-		(unsigned long long)s->links, (unsigned long long)s->steps, (unsigned long long)s->invals, (unsigned long long)s->full, (unsigned long long)s->tbi);
+		(unsigned long long)s->links, (unsigned long long)s->steps, (unsigned long long)s->invals, (unsigned long long)s->full, (unsigned long long)s->tbi, (unsigned long long)s->rasfull,
+		(unsigned long long)s->dead_ret);
 	fprintf(f, "a64jit: AOT: ページ %llu、ブロック %llu、無かったページ %llu、書いたページ %llu、%.2f ms、前もって入れたページ %llu (状態 %ld)\n", (unsigned long long)s->aot_pages,
 		(unsigned long long)s->aot_blocks, (unsigned long long)s->aot_miss, (unsigned long long)s->aot_saved, (double)s->aot_tsc / 3.9e6,
 		(unsigned long long)s->hot_pages, a64_hot_state);
+	if (a64_dsc_why)
+		fprintf(f, "a64jit: 共有キャッシュの分のファイル: %s、ページ %llu、実行中に足したブロック %llu\n", a64_dsc_why, (unsigned long long)s->dsc_pages, (unsigned long long)s->dsc_added);
 	for (int k = 0; a64_jit_count && k < 40; k++) {
 		int best = -1;
 		for (int h = 0; h < 4096; h++)

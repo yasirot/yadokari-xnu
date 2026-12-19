@@ -475,8 +475,8 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
 	case EXCEPTION_ACCESS_VIOLATION: {
 		uint64_t kind = er->ExceptionInformation[0], addr = er->ExceptionInformation[1];
 		uint64_t err = T_PF_USER | (kind == 1 ? T_PF_WRITE : 0) | (kind == 8 ? T_PF_EXECUTE : 0);
-		if (addr == UINT64_MAX && sh->a64 && ha64[idx] && ydk_a64_tbi(idx, c))
-			; /* arm64 の印の付いた番地 */
+		if (addr == UINT64_MAX && sh->a64 && ha64[idx] && (ydk_a64_priv(idx, c) || ydk_a64_tbi(idx, c)))
+			; /* arm64 の変換したコードの中の印 (下の特権命令と同じ。Windows がどちらの例外で渡しても受ける) か、印の付いた番地 */
 		else if (addr == UINT64_MAX)
 			trap_to_kernel(idx, c, YDK_UEV_EXCEPTION, T_GENERAL_PROTECTION, 0, 0);
 		else
@@ -504,6 +504,8 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
 		trap_to_kernel(idx, c, YDK_UEV_EXCEPTION, T_DIVIDE_ERROR, 0, 0);
 		return EXCEPTION_CONTINUE_EXECUTION;
 	case EXCEPTION_PRIV_INSTRUCTION:
+		if (sh->a64 && ha64[idx] && ydk_a64_priv(idx, c))
+			return EXCEPTION_CONTINUE_EXECUTION; /* arm64 の変換したコードの中の印 (ゲストの例外ではない) */
 		trap_to_kernel(idx, c, YDK_UEV_EXCEPTION, T_GENERAL_PROTECTION, 0, 0);
 		return EXCEPTION_CONTINUE_EXECUTION;
 	default: {

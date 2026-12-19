@@ -5,6 +5,7 @@
  * 入れて、戻り値、512 バイトのメモリ、呼び出しの決まり (x19〜x29、SP、d8〜d15) を比べる。
  *   a64test.exe <ELF> [回数] [名前の頭]      環境変数 A64_JIT=<KB> なら JIT (src/a64/jit.c) で走らせる。<KB> は
  *                                           コードの置き場の大きさ (小さくすると、使い切った時の道を通る)。A64_AOT=<ファイル> で AOT も使う
+ *                                           (A64_DSC_OUT、A64_DSC: 共有キャッシュの分のファイルの形。main の中の説明)
  *   a64test.exe --diff [回数] [種]          でたらめな命令の並びを、インタプリタと JIT で走らせて比べる
  */
 #include "../../src/a64/a64.h"
@@ -45,6 +46,52 @@ static uint64_t val(void)
 }
 
 static uint64_t tabs[2]; /* arm の側の a64_cases と a64_ops の番地 */
+/*
+ * A64_PM=1: 先に変換する道具 (aottool.c) と同じく、入口の印を付けて、ページをまとめて 1 つのブロックに変換させる (jit.h の a64_jit_cut)。
+ * 印は、実行できるセグメントの全部から。A64_PM=<2 以上> は、まとめる命令の数の上限 (数の限りで切る道と、切った続きのブロックを通す)
+ */
+static struct {
+	uint64_t va, size;
+} xseg[8];
+static int nxseg;
+static uint8_t *pm_bits, *pm_calls; /* pm_calls: そのうち、BL の先 (a64_jit_cut のビット 1)。A64_BB か A64_DSC_OUT の時だけ付ける (道具が、共有キャッシュの分のファイルを作る時の形) */
+static uint64_t pm_lo, pm_hi;
+static int pm_in(uint64_t pc)
+{
+	for (int k = 0; k < nxseg; k++)
+		if (pc - xseg[k].va < xseg[k].size)
+			return 1;
+	return 0;
+}
+static int pm_cut(uint64_t pc)
+{
+	if (pc < pm_lo || pc >= pm_hi)
+		return 0;
+	return (pm_bits[(pc - pm_lo) / 32] >> ((pc - pm_lo) / 4 & 7) & 1) | (pm_calls[(pc - pm_lo) / 32] >> ((pc - pm_lo) / 4 & 7) & 1) << 1;
+}
+static void pm_mark(uint64_t pc, int call)
+{
+	pm_bits[(pc - pm_lo) / 32] |= (uint8_t)(1u << ((pc - pm_lo) / 4 & 7));
+	if (call && (getenv("A64_BB") || getenv("A64_DSC_OUT")))
+		pm_calls[(pc - pm_lo) / 32] |= (uint8_t)(1u << ((pc - pm_lo) / 4 & 7));
+}
+static void pm_on(void)
+{
+	if (!nxseg)
+		return;
+	pm_lo = ~0ull;
+	for (int k = 0; k < nxseg; k++) {
+		pm_lo = xseg[k].va < pm_lo ? xseg[k].va : pm_lo;
+		pm_hi = xseg[k].va + xseg[k].size > pm_hi ? xseg[k].va + xseg[k].size : pm_hi;
+	}
+	pm_lo &= ~0xfffull;
+	pm_bits = calloc(2, (size_t)((pm_hi - pm_lo) / 32 + 64));
+	pm_calls = pm_bits + (pm_hi - pm_lo) / 32 + 64;
+	for (int k = 0; k < nxseg; k++)
+		a64_jit_scan((const uint8_t *)(uintptr_t)xseg[k].va, xseg[k].va, xseg[k].size, pm_mark, pm_in);
+	a64_jit_cut = pm_cut;
+	a64_jit_pmax = (unsigned)atoi(getenv("A64_PM")) > 1 ? (unsigned)atoi(getenv("A64_PM")) : 0; /* A64_PM=<2 以上>: まとめる命令の数の上限 */
+}
 static int load(const char *path)
 {
 	FILE *f = fopen(path, "rb");
@@ -77,6 +124,12 @@ static int load(const char *path)
 			if (!VirtualAlloc((void *)(uintptr_t)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) && GetLastError() != ERROR_INVALID_ADDRESS)
 				return -2;
 		memcpy((void *)(uintptr_t)va, img + off, fsz);
+		uint32_t flags;
+		memcpy(&flags, p + 4, 4);
+		if ((flags & 1) && nxseg < 8) {
+			xseg[nxseg].va = va;
+			xseg[nxseg++].size = fsz & ~3ull;
+		}
 	}
 	for (int k = 0; k < shn; k++) {
 		uint8_t *s = img + shoff + 64 * k;
@@ -110,11 +163,65 @@ static void landing(void)
 {
 	__builtin_longjmp(fj, 1);
 }
+/* 変換したコードが特権命令で知らせた所 (jit.h の a64_jit_priv: 戻り番地の積みすぎ、捨てたコードへの戻り)。ydkproc では main.c の VEH が同じことをする。on_fault も先にこれを呼ぶ */
+static LONG CALLBACK on_ras(EXCEPTION_POINTERS *e)
+{
+	const DWORD code = e->ExceptionRecord->ExceptionCode;
+	if ((code == EXCEPTION_PRIV_INSTRUCTION || (code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->ExceptionInformation[1] == UINT64_MAX)) &&
+	    a64_jit_priv(&jt, e->ContextRecord))
+		return EXCEPTION_CONTINUE_EXECUTION;
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+/*
+ * どの受け手も受けなかった例外: このまま落ちる。落ち方を書いておく (2026-12-19 に、--diff が何も出さずに落ち、--stops が Segmentation fault で落ちたことが
+ * 1 回ずつあった。どちらも、やり直すと出ない)。main の頭で、受け手の並びの終わりに入れる
+ */
+static DWORD main_tid;
+static LONG CALLBACK on_last(EXCEPTION_POINTERS *e)
+{
+	const EXCEPTION_RECORD *r = e->ExceptionRecord;
+	const CONTEXT *x = e->ContextRecord;
+	if (r->ExceptionCode >> 28 != 0xc)
+		return EXCEPTION_CONTINUE_SEARCH;
+	printf("NG 受けない例外 %#lx: rip %#llx (exe %#llx、JIT +%#llx)、番地 %#llx (種類 %llu)、armed %d、in_jit %d、rsp %#llx rbp %#llx rax %#llx、pc %#llx、命令 %08x、スレッド %lu (main %lu)\n",
+	       (unsigned long)r->ExceptionCode, (unsigned long long)x->Rip, 0x140000000ull + x->Rip - (uintptr_t)GetModuleHandleA(NULL), (unsigned long long)(x->Rip - a64_jit_base()),
+	       (unsigned long long)(r->NumberParameters > 1 ? r->ExceptionInformation[1] : 0), (unsigned long long)(r->NumberParameters > 0 ? r->ExceptionInformation[0] : 0), armed, jt.in_jit,
+	       (unsigned long long)x->Rsp, (unsigned long long)x->Rbp, (unsigned long long)x->Rax, (unsigned long long)jt.cpu.pc, fc.insn, (unsigned long)GetCurrentThreadId(), (unsigned long)main_tid);
+	uint8_t by[32] = {0};
+	SIZE_T got = 0;
+	ReadProcessMemory(GetCurrentProcess(), (const void *)(uintptr_t)(x->Rip - 16), by, sizeof by, &got);
+	printf("  rip - 16 から:");
+	for (SIZE_T k = 0; k < got; k++)
+		printf(" %02x", by[k]);
+	printf("\n");
+	fflush(stdout);
+	return EXCEPTION_CONTINUE_SEARCH;
+}
 static LONG CALLBACK on_fault(EXCEPTION_POINTERS *e)
 {
+	if (on_ras(e) == EXCEPTION_CONTINUE_EXECUTION)
+		return EXCEPTION_CONTINUE_EXECUTION;
 	if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
 		printf("NG 未定義の動作: 命令 %08x、場所 %#llx (addr2line -e a64fuzz.exe)\n", fc.insn,
 		       0x140000000ull + e->ContextRecord->Rip - (uintptr_t)GetModuleHandleA(NULL));
+		/* 変換したコードの中なら、手がかりを (めったに出ないので、出た時に分かるように) */
+		const CONTEXT *x = e->ContextRecord;
+		uint8_t by[32] = {0};
+		SIZE_T got = 0;
+		ReadProcessMemory(GetCurrentProcess(), (const void *)(uintptr_t)(x->Rip - 16), by, sizeof by, &got);
+		printf("  rip %#llx (JIT +%#llx) in_jit %d rsp %#llx rbp %#llx rax %#llx rcx %#llx rdx %#llx、pc %#llx、jt %p、ras_base %#llx\n  rip - 16 から:", (unsigned long long)x->Rip,
+		       (unsigned long long)(x->Rip - a64_jit_base()), jt.in_jit, (unsigned long long)x->Rsp, (unsigned long long)x->Rbp, (unsigned long long)x->Rax, (unsigned long long)x->Rcx,
+		       (unsigned long long)x->Rdx, (unsigned long long)jt.cpu.pc, (void *)&jt, (unsigned long long)jt.ras_base);
+		for (SIZE_T k = 0; k < got; k++)
+			printf(" %02x", by[k]);
+		printf("\n  rsp から:");
+		uint64_t st[8] = {0};
+		got = 0;
+		ReadProcessMemory(GetCurrentProcess(), (const void *)(uintptr_t)x->Rsp, st, sizeof st, &got);
+		for (SIZE_T k = 0; k < got / 8; k++)
+			printf(" %#llx", (unsigned long long)st[k]);
+		printf("\n");
+		fflush(stdout);
 		ExitProcess(1);
 	}
 	if (!armed || e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
@@ -146,8 +253,15 @@ static int stops(uint64_t nfuzz)
 	int bad = 0;
 	AddVectoredExceptionHandler(1, on_fault);
 	static uint32_t code[4];
-	uint8_t *page = VirtualAlloc(NULL, 0x20000, MEM_RESERVE, PAGE_NOACCESS);
-	VirtualAlloc(page, 0x10000, MEM_COMMIT, PAGE_READWRITE); /* 後ろの 64KB は無い所 */
+	/*
+	 * 離れた所に置く (--diff の dmem と同じ)。前は場所を任せていて、ヒープのすぐ隣になることがあった: でたらめな命令が「page + 番号のレジスタ」に書くと
+	 * ヒープを壊し、終わりの片付け (C ランタイムがファイルの表をたどる所) で落ちた (2026-12-19。答えは「違い 0」まで出ていた)
+	 */
+	uint8_t *page = VirtualAlloc((void *)0x5b0000000000ull, 0x20000, MEM_RESERVE, PAGE_NOACCESS);
+	if (!page || !VirtualAlloc(page, 0x10000, MEM_COMMIT, PAGE_READWRITE)) { /* 後ろの 64KB は無い所 */
+		printf("NG 止まり方: メモリを取れない (%lu)\n", (unsigned long)GetLastError());
+		return 1;
+	}
 	static const struct { uint32_t insn; int want, pcoff; const char *what; } t[] = {
 		{0xd4001001, A64_SVC, 4, "svc #0x80"}, {0xd4200020, A64_BRK, 0, "brk #1"}, {0x00000000, A64_UNDEF, 0, "udf"}, {0x04200000, A64_UNDEF, 0, "SVE"}, {0xd503201f, A64_OK, 4, "nop"},
 		{0xd69f03e0, A64_UNDEF, 0, "eret"}, {0xd5384240, A64_UNDEF, 0, "mrs CurrentEL"}, {0x2e42fc20, A64_UNDEF, 0, "bfdot"}, {0x4e82a420, A64_UNDEF, 0, "smmla"}, {0x1ac03000, A64_UNDEF, 0, "pacga の 32 ビット"},
@@ -252,8 +366,25 @@ static __attribute__((noinline)) int guarded_run(int jit)
 	armed = 0;
 	return r;
 }
+/* --diff で A64_PM=1 の時: 今の並びの中の分岐の先を入口にして、まとめた形 (中の入口、作る時に結ぶ分岐、入口の手前でフラグを揃える所) で変換させる */
+static uint64_t dpm_lo, dpm_bits;
+static uint32_t dpm_n;
+static int dpm_in(uint64_t pc)
+{
+	return pc - dpm_lo < 4ull * dpm_n;
+}
+static int dpm_cut(uint64_t pc)
+{
+	return dpm_in(pc) && (dpm_bits >> ((pc - dpm_lo) / 4) & 1);
+}
+static void dpm_mark(uint64_t pc, int call)
+{
+	(void)call; /* この突き合わせは BL を作らない */
+	dpm_bits |= 1ull << ((pc - dpm_lo) / 4);
+}
 static int diff(uint64_t count)
 {
+	const int dpm = getenv("A64_PM") != NULL;
 	AddVectoredExceptionHandler(1, on_fault);
 	if (!a64_jit_init(0, (size_t)512 << 20)) {
 		printf("JIT を始められない\n");
@@ -264,9 +395,14 @@ static int diff(uint64_t count)
 	/* 計算した番地がほかの割り当て (JIT の帳簿など) に当たらないように、離れた所に */
 	uint8_t *res = VirtualAlloc((void *)0x5a0000000000ull, 0x40000, MEM_RESERVE, PAGE_NOACCESS);
 	dmem = res + 0x10000;
-	VirtualAlloc(dmem, DMEM, MEM_COMMIT, PAGE_READWRITE);
 	enum { CODE = 1 << 20 };
 	uint32_t *code = VirtualAlloc(NULL, CODE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	if (!res || !VirtualAlloc(dmem, DMEM, MEM_COMMIT, PAGE_READWRITE) || !code) {
+		printf("メモリを取れない (%lu)\n", (unsigned long)GetLastError());
+		return 1;
+	}
+	if (getenv("A64_BB")) /* ゲストの番地を基点から作る形で (main の所の説明)。基点は、並びを置く所の頭から 8 分の 1 (その手前は届かないので、movabs の形も通る) */
+		a64_jit_bbase((uint64_t)(uintptr_t)code + CODE / 8 + 1, 1);
 	static uint8_t m0[DMEM], mi[DMEM];
 	int bad = 0;
 	uint64_t nf = 0, ni = 0, nfp = 0, noise = 0;
@@ -334,6 +470,13 @@ static int diff(uint64_t count)
 			p[k] = i;
 		}
 		at += len + 1;
+		if (dpm) {
+			dpm_lo = (uint64_t)(uintptr_t)p;
+			dpm_n = len + 1;
+			dpm_bits = 0;
+			a64_jit_scan((const uint8_t *)p, dpm_lo, 4ull * dpm_n, dpm_mark, dpm_in);
+			a64_jit_cut = dpm_cut;
+		}
 		init.pc = (uint64_t)(uintptr_t)p;
 		memcpy(dmem, m0, DMEM);
 		fc = init;
@@ -427,6 +570,8 @@ static int diff(uint64_t count)
 
 int main(int argc, char **argv)
 {
+	main_tid = GetCurrentThreadId();
+	AddVectoredExceptionHandler(0, on_last);
 	if (argc > 1 && !strcmp(argv[1], "--diff")) {
 		setvbuf(stdout, NULL, _IONBF, 0);
 		if (argc > 3)
@@ -451,9 +596,38 @@ int main(int argc, char **argv)
 	const uint64_t ret = jit ? (uint64_t)(uintptr_t)home : 0x10; /* 戻り先。ここに来たら終わり */
 	if (jit && !a64_jit_init(0, (size_t)jit << 10))
 		return 2;
+	AddVectoredExceptionHandler(1, on_ras);
+	if (jit && getenv("A64_PM"))
+		pm_on();
+	/*
+	 * A64_BB=1: ゲストの番地を基点から作る形 (jit.h の a64_jit_bbase。道具が共有キャッシュの分のファイルに書く形) で変換させる。基点は、実行できる所の
+	 * 真ん中の 4 GB 手前に置く: 前の半分は 1 つ目の基点 (4 GB の内)、後ろの半分は 2 つ目の基点 (4〜8 GB) から作る。A64_AOT とは一緒に使わない
+	 */
+	if (jit && nxseg && getenv("A64_BB"))
+		a64_jit_bbase(xseg[0].va + xseg[0].size / 2 + 1 - ((uint64_t)1 << 32), 1);
 	if (jit && getenv("A64_AOT") && !a64_aot_open(getenv("A64_AOT"), 0)) {
 		printf("AOT のファイルを開けない\n");
 		return 2;
+	}
+	/*
+	 * 共有キャッシュの分のファイルの形 (jit.h の a64_dsc_*)。試験のプログラムの実行できる所を「共有キャッシュ」に見立てる。
+	 * A64_DSC_OUT=<ファイル>: 作る。A64_DSC=<ファイル>: 使う。A64_DSC_UUID=1: 違う UUID で開こうとする (使えないはず)
+	 */
+	uint8_t uuid[16] = {0xa6, 0x4d, 0x5c, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+	uint64_t dlo = ~0ull, dhi = 0;
+	for (int k = 0; k < nxseg; k++) {
+		dlo = xseg[k].va < dlo ? xseg[k].va : dlo;
+		dhi = xseg[k].va + xseg[k].size > dhi ? xseg[k].va + xseg[k].size : dhi;
+	}
+	dlo &= ~0xfffull;
+	const char *dout = jit && nxseg ? getenv("A64_DSC_OUT") : NULL;
+	if (dout && !a64_dsc_create(dout, uuid, dlo, (uint32_t)((dhi - dlo + 0xfff) >> 12))) {
+		printf("共有キャッシュの分のファイルを作れない\n");
+		return 2;
+	}
+	if (jit && nxseg && getenv("A64_DSC")) {
+		uuid[15] ^= getenv("A64_DSC_UUID") != NULL;
+		printf("共有キャッシュの分のファイル: %s\n", a64_dsc_attach(getenv("A64_DSC"), dlo, uuid) ? "開いた" : "使えない");
 	}
 	uint64_t insns = 0;
 	for (int set = 0; set < 2; set++)
@@ -538,8 +712,12 @@ int main(int argc, char **argv)
 	printf("%s: %d 種 × %d 回、違い %d 種、%llu 命令\n", argv[1], ran, rounds, bad, (unsigned long long)insns);
 	if (jit) {
 		a64_aot_save(~0ull);
-		printf("  JIT: ブロック %llu (うち AOT から %llu)、インタプリタへ %llu、あふれ %llu、AOT に書いたページ %llu\n", (unsigned long long)a64_jstat.blocks, (unsigned long long)a64_jstat.aot_blocks,
-		       (unsigned long long)a64_jstat.steps, (unsigned long long)a64_jstat.full, (unsigned long long)a64_jstat.aot_saved);
+		if (dout && (a64_dsc_save() <= 0 || !a64_dsc_finish())) {
+			printf("NG 共有キャッシュの分のファイルを書けない\n");
+			bad++;
+		}
+		printf("  JIT: ブロック %llu (うち AOT から %llu)、インタプリタへ %llu、あふれ %llu、AOT に書いたページ %llu、戻り番地の積みすぎ %llu、捨てたコードへの戻り %llu\n", (unsigned long long)a64_jstat.blocks, (unsigned long long)a64_jstat.aot_blocks,
+		       (unsigned long long)a64_jstat.steps, (unsigned long long)a64_jstat.full, (unsigned long long)a64_jstat.aot_saved, (unsigned long long)a64_jstat.rasfull, (unsigned long long)a64_jstat.dead_ret);
 	}
 	return bad != 0;
 }

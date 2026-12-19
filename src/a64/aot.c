@@ -46,9 +46,11 @@ typedef PVOID(WINAPI *mv3_t)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULON
 #define HEAD ((const struct head *)(const void *)view)
 #define SLOT ((const struct slot *)(const void *)(view + 4096))
 
+static const u8 *dview; /* 共有キャッシュの分のファイル (読む側) */
+static int dsc_writing;  /* 同じく、作っている最中 (a64_dsc_create から a64_dsc_finish まで) */
 int a64_aot_on(void)
 {
-	return view != NULL;
+	return view != NULL || dview != NULL || dsc_writing;
 }
 
 /* 表の場所。hash の欄か、空きの欄。無ければ -1 */
@@ -97,14 +99,22 @@ static const struct chunk *chunk_of(const u8 *bytes, u64 h)
 	const struct chunk *c = (const struct chunk *)(const void *)(view + off);
 	if (c->magic == CHUNK_MAGIC && off + c->size > view_size)
 		view_grow();
-	if (c->magic != CHUNK_MAGIC || c->size < sizeof *c || off + c->size > view_size || (u64)c->code_off + c->code_size > c->size ||
-	    (bytes && memcmp(c->page, bytes, 4096)))
+	if (c->magic != CHUNK_MAGIC || c->size < CHUNK_PAGE || c->body != CHUNK_PAGE || off + c->size > view_size || (u64)c->code_off + c->code_size > c->size ||
+	    (bytes && memcmp(c + 1, bytes, 4096)))
 		return NULL;
 	if (hash64(&c->nblk, c->size - offsetof(struct chunk, nblk)) != c->check)
 		return NULL;
 	return c;
 }
 #define UP8(n) (((n) + 7) & ~(size_t)7)
+/* 共通の部分への差の 4 バイト (at)。ファイルの中では共通の部分の頭からの位置で、置く時 (load) に at からの差に直し、書く時に戻す */
+static void rel_s(u8 *x, const u8 *at, int load) /* x: 直すバイト、at: そのバイトが走る時にある番地 */
+{
+	u32 v;
+	memcpy(&v, x, 4);
+	v = load ? (u32)((u64)(uintptr_t)jit_base + v - (u64)(uintptr_t)at) : (u32)((u64)(uintptr_t)at + v - (u64)(uintptr_t)jit_base);
+	memcpy(x, &v, 4);
+}
 
 static int load_chunk(struct jpage *pg, const struct chunk *c)
 {
@@ -112,45 +122,89 @@ static int load_chunk(struct jpage *pg, const struct chunk *c)
 		return 0;
 	u8 *code = (u8 *)(((uintptr_t)jit_ptr + 63) & ~(uintptr_t)63);
 	memcpy(code, (const u8 *)c + c->code_off, c->code_size);
-	const u8 *p = (const u8 *)(c + 1);
+	const u8 *p = (const u8 *)c + c->body;
 	struct jblk *b = jit_meta(c->nblk * sizeof *b);
 	if (!b)
 		return 0;
 	for (u32 k = 0; k < c->nblk; k++) {
 		const struct cblk *cb = (const struct cblk *)(const void *)p;
-		const u8 *q = (const u8 *)(cb + 1);
 		struct jlink *lk = cb->nlink ? jit_meta(cb->nlink * sizeof *lk) : NULL;
 		if (cb->nlink && !lk)
 			return 0;
-		b[k] = (struct jblk){.pc = pg->base + 4ull * cb->idx, .host = code + cb->host, .size = cb->size, .n = cb->n, .nlink = cb->nlink, .nent = cb->nent, .nland = cb->nland, .nrel = cb->nrel,
-				     .from_aot = 1, .link = lk};
-		/* 読むだけの表は、ファイルのビューをそのまま指す */
-		b[k].map = (u16 *)(uintptr_t)q;
-		q += UP8(cb->n * sizeof(u16));
-		b[k].rel = (u32 *)(uintptr_t)q;
-		q += UP8(cb->nrel * sizeof(u32));
-		b[k].ent = (struct jpos *)(uintptr_t)q;
-		q += cb->nent * sizeof(struct jpos);
-		b[k].land = (struct jpos *)(uintptr_t)q;
-		q += cb->nland * sizeof(struct jpos);
-		const struct clink *cl = (const struct clink *)(const void *)q;
-		for (int m = 0; m < cb->nlink; m++)
-			lk[m] = (struct jlink){.site = cl[m].site, .stub = cl[m].stub, .target = pg->base + (u64)cl[m].target, .from = &b[k]};
-		for (int m = 0; m < cb->nrel; m++) {
-			u8 *at = b[k].host + (b[k].rel[m] & ~REL_PC);
-			if (b[k].rel[m] & REL_PC) {
+		/* 読むだけの並びは、ファイルのビューをそのまま指す (aot_file.h の cblk の並び) */
+		b[k] = (struct jblk){.pc = pg->base + 4ull * cb->idx, .host = code + cb->host, .size = cb->size, .n = cb->n, .nlink = cb->nlink, .nent = cb->nent, .nmap = cb->nmap, .nrel = cb->nrel,
+				     .from_aot = 1, .link = lk, .map = (u8 *)(uintptr_t)cblk_map(cb), .ent = (u8 *)(uintptr_t)cblk_ent(cb), .rel = (u8 *)(uintptr_t)cblk_rel(cb)};
+		/*
+		 * つなぐ所。帳簿の並び (jit_int.h の jlink) は、口のある分が前、BL の call が後ろ (どちらも site の小さい順)。
+		 * 口のある分は、ファイルの link の並びから (aot_file.h)。口の call と、BL の call (共通の口へ) も、ここで置く番地に直す
+		 */
+		i64 dict[LINK_DICT];
+		u32 nd = 0, site = 0, nstub = 0;
+		const u8 *q = cblk_link(cb), *const qe = q + cb->nlinkb;
+		while (q < qe) {
+			const u32 d = uv_get(&q);
+			site += d;
+			if ((nstub && !d) || d > 0xffff || site < 1 || site + 4 > cb->size || q >= qe || nstub >= cb->nlink || jlink_is_call(b[k].host, site))
+				return 0;
+			u32 v = uv_get(&q);
+			i64 t;
+			if (v & 1) {
+				if (v >> 1 >= nd)
+					return 0;
+				t = dict[v >> 1];
+			} else {
+				v >>= 1;
+				t = (i64)(i32)(v >> 1 ^ -(v & 1)) * 4;
+				if (nd < LINK_DICT)
+					dict[nd++] = t;
+			}
+			lk[nstub++] = (struct jlink){.site = site, .target = pg->base + (u64)t, .from = &b[k]};
+		}
+		if (nstub * JSTUB > cb->size)
+			return 0;
+		b[k].nstub = (u16)nstub;
+		/* BL の call は、ファイルの link に無い: 場所は map から (JMAP_CALL の命令のコードの終わりの 6 バイトが「call rel32、pop」)、行き先は、その rel32 の所に入れてある */
+		u32 ic = nstub, end = 0;
+		struct jmit mp = {b[k].map, 0};
+		for (u32 m = 0; m < cb->n; m++) {
+			u32 form;
+			end += jmap_get(&mp, &form);
+			if (form != JMAP_CALL)
+				continue;
+			if (ic >= cb->nlink || end < 6 || end > cb->size || !jlink_is_call(b[k].host, end - 5))
+				return 0;
+			i32 w;
+			memcpy(&w, b[k].host + end - 5, 4);
+			lk[ic++] = (struct jlink){.site = end - 5, .target = pg->base + (u64)((i64)w * 4), .from = &b[k]};
+		}
+		if (ic != cb->nlink)
+			return 0;
+		for (u32 m = 0; m < cb->nlink; m++) {
+			u8 *const at = b[k].host + lk[m].site;
+			if (m < nstub) { /* 口はコードの終わりに、link の順に並ぶ */
+				lk[m].stub = cb->size - JSTUB * (nstub - m);
+				rel_s(b[k].host + lk[m].stub + 1, b[k].host + lk[m].stub + 1, 1);
+			} else {
+				const u32 d = (u32)(jit_linkcall - (at + 4));
+				memcpy(at, &d, 4);
+			}
+		}
+		u32 off = 0;
+		for (const u8 *r = b[k].rel, *const re = r + cb->nrel; r < re;) {
+			int pc = jrel_get(&r, &off);
+			if (off + (pc ? 8u : 4u) > cb->size)
+				return 0;
+			u8 *at = b[k].host + off;
+			if (pc) {
 				u64 v;
 				memcpy(&v, at, 8);
 				v += pg->base;
 				memcpy(at, &v, 8);
 			} else {
-				u32 v;
-				memcpy(&v, at, 4);
-				v = (u32)((u64)(uintptr_t)jit_base + v - (u64)(uintptr_t)at);
-				memcpy(at, &v, 4);
+				rel_s(at, at, 1);
 			}
 		}
-		p += cb->next;
+		p += cblk_size(cb);
 	}
 	jit_ptr = code + c->code_size;
 	for (u32 k = 0; k < c->nblk; k++)
@@ -161,15 +215,138 @@ static int load_chunk(struct jpage *pg, const struct chunk *c)
 	return (int)c->nblk;
 }
 
+/* --- 共有キャッシュの分のファイル (aot_file.h の dhead)。読むだけ --- */
+static char dsc_dir[MAX_PATH];
+static u64 dview_size, dsc_va; /* dsc_va: このプロセスの共有キャッシュの頭 */
+static u8 dsc_uuid[16];
+volatile long a64_dsc_state; /* 1: 置き場は決まっているが、まだ開いていない (find が a64_dsc_probe を呼ぶ) */
+const char *a64_dsc_why;
+#define DHEAD ((const struct dhead *)(const void *)dview)
+
+int a64_dsc_vdir(const char *root, char *out, size_t n)
+{
+	size_t l = strlen(root);
+	while (l && (root[l - 1] == '\\' || root[l - 1] == '/'))
+		l--;
+	int k = snprintf(out, n, "%.*s\\v%016llx-%02x\\dsc", (int)l, root, (unsigned long long)jit_stamp(), (unsigned)jit_feat);
+	return jit_base && l && k > 0 && (size_t)k < n;
+}
+void a64_dsc_dir(const char *dir)
+{
+	if (snprintf(dsc_dir, sizeof dsc_dir, "%s", dir) >= (int)sizeof dsc_dir)
+		dsc_dir[0] = 0;
+	a64_dsc_why = dsc_dir[0] ? "まだ開いていない (共有キャッシュの場所を聞いていない)" : NULL;
+	InterlockedExchange(&a64_dsc_state, dsc_dir[0] && !dview);
+}
+/*
+ * path のファイルを、頭が va にある共有キャッシュ (uuid) の分として使う。1: 使える。変換器 (stamp、feat) か UUID が違えば使わない。
+ * 前に開いたビューは外さない (そこを指すブロックの表が残っているかもしれない。キャッシュが替わるのは、ふつう起こらない)。
+ * 2 つ目からは、番地を選ばずに写す (決めた番地は前のビューが使っている)
+ */
+int a64_dsc_attach(const char *path, u64 va, const u8 *uuid)
+{
+	if (dview && dsc_va == va && !memcmp(dsc_uuid, uuid, 16))
+		return 1;
+	if (!jit_base)
+		return 0;
+	if (jit_bbase && jit_bbase != va) {
+		/* 前の基点で作ったコード (前のファイルの分) が残っているかもしれない。キャッシュの番地が替わるのは、ふつう起こらない (同じ起動の間は同じ) */
+		a64_dsc_why = "共有キャッシュの番地が前と違う (基点を替えられない)";
+		return 0;
+	}
+	if (dview) { /* 違うキャッシュか、違う番地: 前のファイルは、もう引かない */
+		AcquireSRWLockExclusive(&jit_lock);
+		dview = NULL;
+		ReleaseSRWLockExclusive(&jit_lock);
+	}
+	HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) {
+		a64_dsc_why = "この共有キャッシュ (UUID) のファイルが無い";
+		return 0;
+	}
+	LARGE_INTEGER z;
+	HANDLE m = GetFileSizeEx(f, &z) && z.QuadPart >= (LONGLONG)DSC_INDEX ? CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+	/* ゲストの番地とぶつからないように、コードの置き場の後ろ (a64.aot のビューのさらに後ろ) に */
+	const u8 *v = m ? MapViewOfFileEx(m, FILE_MAP_READ, 0, 0, 0, jit_base + ((size_t)16 << 30)) : NULL;
+	if (m && !v)
+		v = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+	if (m)
+		CloseHandle(m);
+	CloseHandle(f);
+	const struct dhead *h = (const struct dhead *)(const void *)v;
+	if (!v || h->magic != DSC_MAGIC || h->stamp != jit_stamp() || h->feat != (u32)jit_feat || memcmp(h->uuid, uuid, 16) || h->used > (u64)z.QuadPart ||
+	    dsc_data(h->npages) > h->used) {
+		a64_dsc_why = !v ? "写せない" : h->magic != DSC_MAGIC ? "形が違うか、作りかけ" : h->stamp != jit_stamp() || h->feat != (u32)jit_feat ? "変換器が違う (作り直しが要る)"
+			    : memcmp(h->uuid, uuid, 16) ? "UUID が違う" : "大きさが合わない";
+		if (v)
+			UnmapViewOfFile(v);
+		return 0;
+	}
+	a64_dsc_why = "開いた";
+	a64_jit_bbase(va, jit_bemit); /* ファイルのコードは、基点がキャッシュの頭のつもりで作ってある (jit.h の a64_jit_bbase) */
+	AcquireSRWLockExclusive(&jit_lock);
+	dview = v;
+	dview_size = h->used;
+	dsc_va = va;
+	memcpy(dsc_uuid, uuid, 16);
+	/* この後、範囲の内でふつうに変換するブロックは、頭で戻り番地の積みすぎを見る (jit.c の ras_check: ファイルのコードは、呼ぶ側で見ない) */
+	const int first = !jit_bspan;
+	if (((u64)h->npages << 12) > jit_bspan)
+		jit_bspan = (u64)h->npages << 12;
+	ReleaseSRWLockExclusive(&jit_lock);
+	if (first) /* 開く前に範囲の内で変換したブロックがあれば (ふつうは無い)、作り直させる */
+		a64_jit_inval(va, (u64)h->npages << 12);
+	InterlockedExchange(&a64_dsc_state, 0);
+	return 1;
+}
+static int dsc_attach_uuid(u64 va, const u8 *uuid)
+{
+	char path[MAX_PATH + 48];
+	int n = snprintf(path, sizeof path, "%s\\", dsc_dir);
+	for (int k = 0; k < 16; k++)
+		n += snprintf(path + n, sizeof path - (size_t)n, "%02x", uuid[k]);
+	snprintf(path + n, sizeof path - (size_t)n, ".aot");
+	return a64_dsc_attach(path, va, uuid);
+}
+/* ページ base (このプロセスの番地) の塊。中身のハッシュが h のものだけ。jit_lock の中で */
+static const struct chunk *dsc_chunk(u64 base, u64 h)
+{
+	if (!dview || base < dsc_va || (base - dsc_va) >> 12 >= DHEAD->npages)
+		return NULL;
+	u32 i;
+	memcpy(&i, dview + DSC_INDEX + 4 * ((base - dsc_va) >> 12), 4);
+	u64 off = (u64)i << 6;
+	if (!i || off + CHUNK_HASH > dview_size)
+		return NULL;
+	const struct chunk *c = (const struct chunk *)(const void *)(dview + off);
+	u64 key;
+	memcpy(&key, c + 1, 8);
+	if (c->magic != CHUNK_MAGIC || c->body != CHUNK_HASH || c->size < CHUNK_HASH || off + c->size > dview_size || (u64)c->code_off + c->code_size > c->size || key != h)
+		return NULL;
+	if (hash64(&c->nblk, c->size - offsetof(struct chunk, nblk)) != c->check)
+		return NULL;
+	return c;
+}
+
 int a64_aot_load(struct jpage *pg, const u8 *bytes)
 {
-	u64 t0 = __rdtsc();
-	const struct chunk *c = chunk_of(bytes, hash64(bytes, 4096));
+	u64 t0 = __rdtsc(), h = hash64(bytes, 4096);
+	/*
+	 * 共有キャッシュの分が先 (ページを丸ごと変換してある)。そこから入れたページは a64.aot に書かない (pg->dsc): 中身はハッシュでしか確かめて
+	 * いないので、ゲストの作った同じハッシュのページの写しと一緒に a64.aot に入れば、ほかのプロセスに渡ってしまう。実行中に足される入口は
+	 * 少ない (cmpa.sh の 1 回で 13 個) ので、毎回変換し直す
+	 */
+	const struct chunk *c = dsc_chunk(pg->base, h);
+	const int dsc = c != NULL;
+	if (!c && view)
+		c = chunk_of(bytes, h);
 	int r = 0;
 	if (c)
 		r = load_chunk(pg, c);
 	else
 		a64_jstat.aot_miss++;
+	pg->dsc = dsc && r > 0;
+	a64_jstat.dsc_pages += pg->dsc;
 	a64_jstat.aot_tsc += __rdtsc() - t0;
 	return r;
 }
@@ -215,6 +392,9 @@ int a64_aot_preload(void)
 		return 0;
 	n = n > HOT_N ? HOT_N : n;
 	memcpy(hot_uuid, hot->uuid, 16);
+	/* 共有キャッシュの分のファイルも、一覧の覚えている番地と UUID で先に開く (本当に同じキャッシュかは、a64_hot_check が初めて使う時に見る) */
+	if (dsc_dir[0])
+		dsc_attach_uuid(va, hot_uuid);
 	AcquireSRWLockExclusive(&jit_lock);
 	for (LONG i = 0; i < n; i++) {
 		const volatile LONG *c = cand_of(hot->list[i].rel, hot->list[i].hash, 0);
@@ -224,14 +404,20 @@ int a64_aot_preload(void)
 	for (LONG k = 0; k < n && got < HOT_LOAD && (size_t)(jit_ptr - jit_stubs_end) < HOT_CODE; k++) {
 		u32 i = HOT_N - 1 - (u32)key[k];
 		u64 h = hot->list[i].hash, a = va + hot->list[i].rel;
-		const struct chunk *c = h ? chunk_of(NULL, h) : NULL;
+		const struct chunk *c = h ? dsc_chunk(a, h) : NULL;
+		if (!c && h)
+			c = chunk_of(NULL, h);
 		struct jpage *pg = c ? jit_page(a, 1) : NULL;
 		if (!pg || pg->first)
 			continue;
 		pg->aot_tried = pg->hot = 1;
-		pg->bytes = (u8 *)(uintptr_t)c->page;
+		/* dsc のファイルの塊は中身の写しを持たない: ハッシュだけ覚え、新しい入口が要る時に今の中身と比べる (a64_aot_same) */
+		pg->bytes = c->body == CHUNK_PAGE ? (u8 *)(uintptr_t)(c + 1) : NULL;
+		pg->khash = c->body == CHUNK_PAGE ? 0 : h;
+		pg->dsc = c->body != CHUNK_PAGE;
 		if (load_chunk(pg, c) <= 0)
 			continue;
+		a64_jstat.dsc_pages += pg->dsc;
 		lo = a < lo ? a : lo;
 		hi = a + 4096 > hi ? a + 4096 : hi;
 		got++;
@@ -289,13 +475,37 @@ void a64_hot_check(void)
 	}
 }
 
+/*
+ * 前もって入れた共有キャッシュのページ (中身の写しが無く、ハッシュだけ覚えている) に新しい入口が要る時: 今の中身 page が同じか。
+ * 写しは持たせない: dsc のファイルから入れたページは a64.aot に書かないので、要らない
+ */
+int a64_aot_same(struct jpage *pg, const u8 *page)
+{
+	return hash64(page, 4096) == pg->khash;
+}
+/* 置き場は決まっているが、共有キャッシュの場所をまだ聞いていないプロセス (fork の子など) で: 一覧の覚えている番地に同じキャッシュがあれば開く。錠の外で */
+void a64_dsc_probe(u64 pc)
+{
+	u8 uuid[16];
+	u64 va = hot ? hot->va : 0;
+	if (!va || pc - va >= REGION_LEN)
+		return;
+	memcpy(uuid, hot->uuid, 16);
+	if (InterlockedCompareExchange(&a64_dsc_state, 0, 1) == 1 && is_cache(va, uuid))
+		dsc_attach_uuid(va, uuid);
+}
+
 void a64_aot_region(u64 va)
 {
 	u8 h[0x68];
-	if (!view || !hot || !va || region_va == va)
+	if (!va || region_va == va || (!dsc_dir[0] && (!view || !hot)))
 		return;
 	memcpy(h, (const void *)(uintptr_t)va, sizeof h);
 	if (memcmp(h, "dyld_v1  arm64e", 16))
+		return;
+	if (dsc_dir[0])
+		dsc_attach_uuid(va, h + 0x58);
+	if (!view || !hot)
 		return;
 	if (hot->va != va || memcmp(hot->uuid, h + 0x58, 16)) { /* 初めてか、キャッシュが替わった: 数え直す */
 		OVERLAPPED lk = {.Offset = 0xfffffff0u, .OffsetHigh = 0x7fffffffu};
@@ -379,14 +589,20 @@ static int ent_test(const struct ents *e, u32 i)
 {
 	return e->b[i >> 6 & 15] >> (i & 63) & 1;
 }
-static const struct jpos *cblk_ents(const struct cblk *cb)
+/* 入口のビットの並び eb (n 命令。ページの中の idx 番目の命令から) を e に足す */
+static void ents_add(struct ents *e, const u8 *eb, u32 n, u32 idx)
 {
-	return (const struct jpos *)(const void *)((const u8 *)(cb + 1) + UP8(cb->n * sizeof(u16)) + UP8(cb->nrel * sizeof(u32)));
+	for (u32 k = 0; k < n; k++)
+		if (eb[k >> 3] >> (k & 7) & 1) {
+			u32 i = idx + k;
+			e->b[i >> 6 & 15] |= 1ull << (i & 63);
+		}
 }
 static int cblk_new(const struct cblk *cb, const struct ents *e) /* e に無い入口があるか */
 {
-	for (int k = 0; k < cb->nent; k++)
-		if (!ent_test(e, cb->idx + cblk_ents(cb)[k].idx))
+	const u8 *eb = cblk_ent(cb);
+	for (u32 k = 0; k < cb->n; k++)
+		if ((eb[k >> 3] >> (k & 7) & 1) && !ent_test(e, cb->idx + k))
 			return 1;
 	return 0;
 }
@@ -394,22 +610,72 @@ static void page_ents(const struct jpage *pg, struct ents *e)
 {
 	memset(e, 0, sizeof *e);
 	for (const struct jblk *b = pg->first; b; b = b->page_next)
-		for (int k = 0; !b->dead && k < b->nent; k++) {
-			u32 i = (u32)(b->pc - pg->base) / 4 + b->ent[k].idx;
-			e->b[i >> 6 & 15] |= 1ull << (i & 63);
+		if (!b->dead)
+			ents_add(e, b->ent, b->n, (u32)(b->pc - pg->base) / 4);
+}
+/*
+ * b のつなぐ所のうち BL の call の分。ファイルの link には書かない: 場所は map から分かり (JMAP_CALL の命令のコードの終わりの 6 バイトが「call rel32、pop」)、
+ * 行き先は、コードの rel32 の所に入れる (ページの頭からの差を命令の数で。code が NULL なら確かめるだけ)。読む側 (load_chunk) が同じ順で帳簿に戻せなければ 0
+ */
+static int call_pack(const struct jblk *b, u64 base, u8 *code)
+{
+	u32 ic = b->nstub, end = 0;
+	struct jmit mp = {b->map, 0};
+	for (u32 k = 0; k < b->n; k++) {
+		u32 form;
+		end += jmap_get(&mp, &form);
+		if (form != JMAP_CALL)
+			continue;
+		if (ic >= b->nlink)
+			return 0;
+		const struct jlink *l = &b->link[ic++];
+		const i64 t = (i64)(l->target - base);
+		if (end < 6 || end > b->size || l->site != end - 5 || !jlink_is_call(b->host, l->site) || l->stub || (t & 3) || t >= ((i64)1 << 30) || t < -((i64)1 << 30))
+			return 0;
+		if (code) {
+			const i32 w = (i32)(t / 4);
+			memcpy(code + l->site, &w, 4);
 		}
+	}
+	return ic == b->nlink;
+}
+/* b のつなぐ所のうち口のある分 (jmp / jcc) を、ファイルの並び (aot_file.h) にして out に書く (1 つ 8 バイトまで)。バイトの数。書けなければ -1 */
+static int link_pack(const struct jblk *b, u64 base, u8 *out)
+{
+	i64 dict[LINK_DICT];
+	u32 nd = 0, prev = 0;
+	u8 *q = out;
+	for (u32 m = 0; m < b->nstub; m++) {
+		const struct jlink *l = &b->link[m];
+		const i64 t = (i64)(l->target - base);
+		/* 読む側の決まり (load_chunk): 口は link の順にコードの終わりに並ぶ。site は小さい順 */
+		if (l->site < 1 || l->site + 4 > b->size || jlink_is_call(b->host, l->site) || l->stub != b->size - JSTUB * (b->nstub - m) || (m && l->site <= prev) || (t & 3) ||
+		    t >= ((i64)1 << 30) || t < -((i64)1 << 30))
+			return -1;
+		q = uv_put(q, l->site - prev);
+		prev = l->site;
+		u32 d = 0;
+		while (d < nd && dict[d] != t)
+			d++;
+		if (d < nd) {
+			q = uv_put(q, d << 1 | 1);
+			continue;
+		}
+		const i32 w = (i32)(t / 4);
+		q = uv_put(q, (((u32)w << 1) ^ (u32)(w >> 31)) << 1);
+		if (nd < LINK_DICT)
+			dict[nd++] = t;
+	}
+	return (int)(q - out);
 }
 /* ページの入口が、ファイルの塊に全部あるか */
 static int covered(const struct ents *e, const struct chunk *c)
 {
 	struct ents f = {0};
-	const u8 *p = (const u8 *)(c + 1);
-	for (u32 k = 0; k < c->nblk; k++, p += ((const struct cblk *)(const void *)p)->next) {
+	const u8 *p = (const u8 *)c + c->body;
+	for (u32 k = 0; k < c->nblk; k++, p += cblk_size((const struct cblk *)(const void *)p)) {
 		const struct cblk *cb = (const struct cblk *)(const void *)p;
-		for (int m = 0; m < cb->nent; m++) {
-			u32 i = cb->idx + cblk_ents(cb)[m].idx;
-			f.b[i >> 6 & 15] |= 1ull << (i & 63);
-		}
+		ents_add(&f, cblk_ent(cb), cb->n, cb->idx);
 	}
 	for (int k = 0; k < 16; k++)
 		if (e->b[k] & ~f.b[k])
@@ -420,21 +686,29 @@ static int covered(const struct ents *e, const struct chunk *c)
  * ページのブロックを全部 1 つの塊に。大きさを返す (入らなければ 0)。old はファイルにある今の塊で、こちらに無い入口のブロックは写して残す:
  * 置き換えると、ほかのプログラムの使うブロックが消え、互いに変換し直しては書き足し合った (2026-12-17)
  */
-static u32 pack(const struct jpage *pg, const struct ents *mine, const struct chunk *old, u8 *buf, u32 cap)
+static u32 pack(const struct jpage *pg, const struct ents *mine, const struct chunk *old, u8 *buf, u32 cap, const void *key, u32 keylen)
 {
 	struct chunk *c = (struct chunk *)(void *)buf;
-	size_t meta = sizeof *c, code = 0;
+	const u32 body = (u32)sizeof *c + keylen; /* 見出しの後ろに鍵 (元のページの中身か、そのハッシュ) */
+	size_t meta = body, code = 0;
 	u32 n = 0;
-	const u8 *op = old ? (const u8 *)(old + 1) : NULL;
-	for (u32 k = 0; old && k < old->nblk; k++, op += ((const struct cblk *)(const void *)op)->next) {
+	const u8 *op = old ? (const u8 *)old + old->body : NULL;
+	for (u32 k = 0; old && k < old->nblk; k++, op += cblk_size((const struct cblk *)(const void *)op)) {
 		const struct cblk *cb = (const struct cblk *)(const void *)op;
 		if (cblk_new(cb, mine))
-			meta += cb->next, code += 64 + cb->size, n++;
+			meta += cblk_size(cb), code += 64 + cb->size, n++;
 	}
 	for (const struct jblk *b = pg->first; b; b = b->page_next) {
 		if (b->dead)
 			continue;
-		meta += UP8(sizeof(struct cblk) + UP8(b->n * sizeof(u16)) + UP8(b->nrel * sizeof(u32)) + (b->nent + b->nland) * sizeof(struct jpos) + b->nlink * sizeof(struct clink));
+		static u8 ls[8 * 4096]; /* jit_lock の中 */
+		if (b->size >= JBLK_MAX || b->nlink > 4096)
+			return 0; /* 帳簿の欄に入らない (作る所で JBLK_MAX を超えないようにしてあるので、無いはず) */
+		const int lb = link_pack(b, pg->base, ls);
+		if (lb < 0 || lb > 0xffff || !call_pack(b, pg->base, NULL))
+			return 0;
+		struct cblk h = {.n = b->n, .nmap = b->nmap, .nrel = b->nrel, .nlinkb = (u16)lb};
+		meta += cblk_size(&h);
 		code += 64 + b->size;
 		n++;
 	}
@@ -442,8 +716,8 @@ static u32 pack(const struct jpage *pg, const struct ents *mine, const struct ch
 		return 0;
 	memset(buf, 0, meta);
 	u32 code_off = (u32)((meta + 63) & ~(size_t)63), at = 0;
-	memcpy(c->page, pg->bytes, 4096);
-	u8 *p = (u8 *)(c + 1), *co = buf + code_off;
+	memcpy(c + 1, key, keylen);
+	u8 *p = buf + body, *co = buf + code_off;
 	for (const struct jblk *b = pg->first; b; b = b->page_next) {
 		if (b->dead)
 			continue;
@@ -453,43 +727,40 @@ static u32 pack(const struct jpage *pg, const struct ents *mine, const struct ch
 			h += 64;
 		memset(co + at, 0xcc, h - at);
 		jit_pristine(b, co + h);
+		call_pack(b, pg->base, co + h);
 		struct cblk *cb = (struct cblk *)(void *)p;
-		*cb = (struct cblk){.idx = (u32)(b->pc - pg->base) / 4, .host = h, .size = b->size, .n = b->n, .nlink = b->nlink, .nent = b->nent, .nland = b->nland, .nrel = b->nrel};
+		*cb = (struct cblk){.host = h, .idx = (u16)((b->pc - pg->base) / 4), .size = (u16)b->size, .nrel = b->nrel, .n = b->n, .nlink = b->nlink,
+				    .nent = b->nent, .nmap = b->nmap};
 		u8 *q = (u8 *)(cb + 1);
-		memcpy(q, b->map, b->n * sizeof(u16));
-		q += UP8(b->n * sizeof(u16));
-		memcpy(q, b->rel, b->nrel * sizeof(u32));
-		q += UP8(b->nrel * sizeof(u32));
-		memcpy(q, b->ent, b->nent * sizeof(struct jpos));
-		q += b->nent * sizeof(struct jpos);
-		if (b->nland)
-			memcpy(q, b->land, b->nland * sizeof(struct jpos));
-		q += b->nland * sizeof(struct jpos);
-		struct clink *cl = (struct clink *)(void *)q;
-		for (int m = 0; m < b->nlink; m++)
-			cl[m] = (struct clink){b->link[m].site, b->link[m].stub, (i64)(b->link[m].target - pg->base)};
-		q += b->nlink * sizeof *cl;
-		for (int m = 0; m < b->nrel; m++) {
-			u32 off = b->rel[m] & ~REL_PC;
-			u8 *x = co + h + off;
-			if (b->rel[m] & REL_PC) {
+		memcpy(q, b->map, b->nmap);
+		q += b->nmap;
+		memcpy(q, b->ent, (b->n + 7u) / 8);
+		q += (b->n + 7u) / 8;
+		memcpy(q, b->rel, b->nrel);
+		q += b->nrel;
+		cb->nlinkb = (u16)link_pack(b, pg->base, q); /* 揃えの残りは、頭の memset で 0 */
+		/* コードの中の、置く番地で直した所を、ファイルの形に戻す */
+		u32 off = 0;
+		for (const u8 *r = b->rel, *const re = r + b->nrel; r < re;) {
+			u8 *x;
+			if (jrel_get(&r, &off)) {
 				u64 v;
+				x = co + h + off;
 				memcpy(&v, x, 8);
 				v -= pg->base;
 				memcpy(x, &v, 8);
 			} else {
-				u32 v;
-				memcpy(&v, x, 4);
-				v = (u32)((u64)(uintptr_t)(b->host + off) + v - (u64)(uintptr_t)jit_base);
-				memcpy(x, &v, 4);
+				rel_s(co + h + off, b->host + off, 0);
 			}
 		}
-		cb->next = (u32)UP8((size_t)(q - p));
-		p += cb->next;
+		for (u32 m = 0; m < b->nlink; m++)
+			if (b->link[m].stub) /* call の link に口は無い (site には call_pack が行き先を入れた) */
+				rel_s(co + h + b->link[m].stub + 1, b->host + b->link[m].stub + 1, 0);
+		p += cblk_size(cb);
 		at = h + b->size;
 	}
-	op = old ? (const u8 *)(old + 1) : NULL;
-	for (u32 k = 0; old && k < old->nblk; k++, op += ((const struct cblk *)(const void *)op)->next) {
+	op = old ? (const u8 *)old + old->body : NULL;
+	for (u32 k = 0; old && k < old->nblk; k++, op += cblk_size((const struct cblk *)(const void *)op)) {
 		const struct cblk *o = (const struct cblk *)(const void *)op;
 		if (!cblk_new(o, mine))
 			continue;
@@ -498,9 +769,9 @@ static u32 pack(const struct jpage *pg, const struct ents *mine, const struct ch
 			h += 64;
 		memset(co + at, 0xcc, h - at);
 		memcpy(co + h, (const u8 *)old + old->code_off + o->host, o->size);
-		memcpy(p, o, o->next);
+		memcpy(p, o, cblk_size(o));
 		((struct cblk *)(void *)p)->host = h;
-		p += o->next;
+		p += cblk_size(o);
 		at = h + o->size;
 	}
 	u32 size = (code_off + at + 15) & ~15u;
@@ -508,6 +779,7 @@ static u32 pack(const struct jpage *pg, const struct ents *mine, const struct ch
 	c->magic = CHUNK_MAGIC;
 	c->size = size;
 	c->nblk = n;
+	c->body = body;
 	c->code_off = code_off;
 	c->code_size = at;
 	c->check = hash64(&c->nblk, size - offsetof(struct chunk, nblk));
@@ -521,13 +793,14 @@ static u32 pack(const struct jpage *pg, const struct ents *mine, const struct ch
 int a64_aot_save(u64 max)
 {
 	enum { CAP = CHUNK_MAX };
-	if (!view)
+	if (!view || jit_bemit) /* 基点からの形のコードは、中身が鍵の a64.aot には書けない (jit.h の a64_jit_bbase) */
 		return 0;
 	u64 t0 = __rdtsc();
 	u32 fresh = 0;
 	AcquireSRWLockShared(&jit_lock);
+#define SAVED(p) ((p)->bytes && (p)->fresh && !(p)->dsc)
 	for (const struct jpage *p = jit_pages; p; p = p->all)
-		fresh += p->bytes ? p->fresh : 0;
+		fresh += SAVED(p) ? p->fresh : 0;
 	ReleaseSRWLockShared(&jit_lock);
 	if (!fresh || (fresh < 64 && fresh * 20 < a64_jstat.blocks)) /* 走るたびに少しだけ違う分のために、毎回は書かない */
 		return 0;
@@ -552,7 +825,7 @@ int a64_aot_save(u64 max)
 			u64 h = 0;
 			if (at - used >= max)
 				p = NULL; /* ここまで。ためた分を書いて終わる */
-			if (p && p->bytes && p->fresh && np < 512) {
+			if (p && SAVED(p) && np < 512) {
 				struct ents e;
 				h = hash64(p->bytes, 4096);
 				const struct chunk *old = chunk_of(p->bytes, h);
@@ -563,9 +836,9 @@ int a64_aot_save(u64 max)
 					p = p->all;
 					continue;
 				}
-				sz = pack(p, &e, old, buf + fill, CAP - fill);
+				sz = pack(p, &e, old, buf + fill, CAP - fill, p->bytes, 4096);
 			}
-			int flush = !p || np == 512 || (p->bytes && p->fresh && !sz && fill);
+			int flush = !p || np == 512 || (SAVED(p) && !sz && fill);
 			if (flush && np) {
 				if (!wr(at - fill, buf, fill))
 					break;
@@ -606,6 +879,7 @@ int a64_aot_save(u64 max)
 		ReleaseSRWLockExclusive(&jit_lock);
 		UnlockFileEx(fh, 0, 1, 0, &lk);
 	}
+#undef SAVED
 	VirtualFree(buf, 0, MEM_RELEASE);
 	a64_jstat.aot_saved += (u64)n;
 	a64_jstat.aot_tsc += __rdtsc() - t0;
@@ -690,4 +964,99 @@ bad:
 	CloseHandle(fh);
 	fh = INVALID_HANDLE_VALUE;
 	return 0;
+}
+
+/* --- 共有キャッシュの分のファイルを作る (先に変換する道具だけ。aottool.c の build-dsc) --- */
+static HANDLE dout = INVALID_HANDLE_VALUE;
+static struct dhead dhd;
+static u32 *dindex;
+static u64 dsc_wr_err;
+
+/* path に、頭が base (slide の前) で npages ページの共有キャッシュ (uuid) の分を新しく作る。1: 作れた */
+int a64_dsc_create(const char *path, const u8 *uuid, u64 base, u32 npages)
+{
+	if (dout != INVALID_HANDLE_VALUE || !jit_base)
+		return 0;
+	dindex = VirtualAlloc(NULL, 4ull * npages + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	dout = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+	if (!dindex || dout == INVALID_HANDLE_VALUE)
+		return 0;
+	dhd = (struct dhead){.magic = 0, .stamp = jit_stamp(), .feat = (u32)jit_feat, .npages = npages, .base = base, .used = dsc_data(npages)};
+	memcpy(dhd.uuid, uuid, 16);
+	dsc_wr_err = 0;
+	dsc_writing = 1;
+	a64_jit_bbase(base, 1); /* この後に変換するコードは、基点 (キャッシュの頭) からの形で (このファイルにだけ書く) */
+	return 1;
+}
+static int dwr(u64 off, const void *p, u32 n)
+{
+	OVERLAPPED o = {.Offset = (DWORD)off, .OffsetHigh = (DWORD)(off >> 32)};
+	DWORD k = 0;
+	return WriteFile(dout, p, n, &k, &o) && k == n;
+}
+/* 今あるページの変換を全部書く (この後 a64_jit_reset で消してよい)。書いたページの数 */
+int a64_dsc_save(void)
+{
+	enum { CAP = CHUNK_MAX };
+	if (dout == INVALID_HANDLE_VALUE)
+		return 0;
+	u8 *buf = VirtualAlloc(NULL, CAP, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	if (!buf)
+		return 0;
+	int n = 0;
+	u32 fill = 0;
+	AcquireSRWLockExclusive(&jit_lock);
+	for (struct jpage *p = jit_pages;; p = p->all) {
+		u32 sz = 0;
+		u64 i = p ? (p->base - dhd.base) >> 12 : 0;
+		if (p && p->bytes && p->first && p->base >= dhd.base && i < dhd.npages && !dindex[i]) {
+			struct ents e;
+			u64 h = hash64(p->bytes, 4096);
+			page_ents(p, &e);
+			sz = pack(p, &e, NULL, buf + fill, CAP - fill, &h, 8);
+			if (!sz && fill) { /* 入れ物がいっぱい: 書いてから、もう一度 */
+				dsc_wr_err += !dwr(dhd.used, buf, fill);
+				dhd.used += fill;
+				fill = 0;
+				sz = pack(p, &e, NULL, buf, CAP, &h, 8);
+			}
+		}
+		if (sz) {
+			u32 al = (sz + 63) & ~63u;
+			memset(buf + fill + sz, 0, al - sz);
+			dindex[i] = (u32)((dhd.used + fill) >> 6);
+			fill += al;
+			p->fresh = 0;
+			n++;
+		}
+		if (!p)
+			break;
+	}
+	ReleaseSRWLockExclusive(&jit_lock);
+	if (fill) {
+		dsc_wr_err += !dwr(dhd.used, buf, fill);
+		dhd.used += fill;
+	}
+	VirtualFree(buf, 0, MEM_RELEASE);
+	a64_jstat.aot_saved += (u64)n;
+	return n;
+}
+/* 表と見出しを書いて閉じる。見出しの magic は最後に入れる (途中で止まったファイルは使われない)。1: 書けた */
+int a64_dsc_finish(void)
+{
+	if (dout == INVALID_HANDLE_VALUE)
+		return 0;
+	int ok = !dsc_wr_err;
+	for (u64 at = 0; ok && at < 4ull * dhd.npages; at += 1 << 20) {
+		u64 left = 4ull * dhd.npages - at;
+		ok = dwr(DSC_INDEX + at, (const u8 *)dindex + at, (u32)(left < (1 << 20) ? left : (1 << 20)));
+	}
+	dhd.magic = DSC_MAGIC;
+	ok = ok && dwr(0, &dhd, sizeof dhd) && FlushFileBuffers(dout);
+	CloseHandle(dout);
+	dout = INVALID_HANDLE_VALUE;
+	VirtualFree(dindex, 0, MEM_RELEASE);
+	dindex = NULL;
+	dsc_writing = 0;
+	return ok;
 }

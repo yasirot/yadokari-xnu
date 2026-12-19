@@ -68,7 +68,7 @@ static const struct chunk *chunk_at(struct win *w, const struct live *l)
 		return NULL;
 	u32 size = c->size;
 	c = (const struct chunk *)(const void *)win_get(w, l->off, size);
-	if (!c || hash64(&c->nblk, size - offsetof(struct chunk, nblk)) != c->check || hash64(c->page, 4096) != l->hash)
+	if (!c || c->body != CHUNK_PAGE || size < CHUNK_PAGE || hash64(&c->nblk, size - offsetof(struct chunk, nblk)) != c->check || hash64(c + 1, 4096) != l->hash)
 		return NULL;
 	return c;
 }

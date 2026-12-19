@@ -11,13 +11,19 @@
 
 /* 変換したコードで走るスレッドの状態。rbp がいつもここを指す */
 struct a64_jthr {
-	struct a64_cpu cpu; /* 先頭。変換したコードの外では、いつもこれが正しい状態 */
+	/*
+	 * 頭の 32 バイトと cpu.x の x0〜x27 が、変換したコードから 1 バイトのずれ (rbp - 128〜127) で届く。変換したコードがよく触るものを頭に置く:
+	 * jf (フラグをしまう、戻す)、stop (後ろへ飛ぶ分岐と間接分岐の切れ目)、基点。x28 から先は 4 バイトのずれ (x29、x30、SP は常駐なので、メモリはめったに触らない)。
+	 * cpu は 16 の倍数の位置に要る (中の v)
+	 */
 	uint32_t jf;        /* 変換したコードの中の NZCV: lahf の AH << 8 | seto の AL。CF は C の逆 (x86 の引き算の形) */
 	uint32_t status;    /* 変換したコードを抜ける訳 (enum a64_stop) */
+	const volatile int32_t *stop; /* 0 でなければ、切れ目で A64_LIMIT を返す */
+	uint64_t bbase[2];  /* 基点と、基点 + 4 GB (a64_jit_bbase) */
+	struct a64_cpu cpu; /* 変換したコードの外では、いつもこれが正しい状態 */
 	int in_jit;         /* 1: 変換したコードか、そこから呼んだ関数の中 */
 	uint32_t mxcsr, host_mxcsr, pad;
-	const volatile int32_t *stop; /* 0 でなければ、切れ目で A64_LIMIT を返す */
-	uint64_t host_rsp, ras_base, ras_lim;
+	uint64_t host_rsp, ras_base, ras_touched; /* ras_touched: ホストのスタックを、ここまで触ってある (a64_jit_run) */
 	uint64_t save[2];
 	struct a64_jthr *next; /* 全部のスレッドの一覧 */
 	int listed;
@@ -31,13 +37,22 @@ struct a64_jthr {
 int a64_jit_init(uint64_t hint, size_t size);
 /* スレッドの始まり。j は 0 で埋まっていること (cpu だけは先に書いてよい) */
 void a64_jit_thread(struct a64_jthr *j, const volatile int32_t *stop);
-/* 止まるまで走る。a64_run と同じ約束 (A64_LIMIT は止める頼みか、ときどきの切れ目) */
+/*
+ * 止まるまで走る。a64_run と同じ約束 (A64_LIMIT は止める頼みか、ときどきの切れ目)。ホストのスタックを、呼んだ所から最大で 100 KB ほど下まで使う
+ * (戻り番地を積む 32 KB を 64 KB の境目のすぐ下に置くため)
+ */
 enum a64_stop a64_jit_run(struct a64_jthr *j);
 /*
  * 例外の CONTEXT から j->cpu をそろえる (フォルトを起こした命令の前の状態)。変換したコードの外の例外でもよい。CONTEXT は変えないので、
  * 同じ所から続けられる。1: 変換したコードの中だった
  */
 int a64_jit_fault(struct a64_jthr *j, const void *context);
+/*
+ * 特権命令の例外 (か #GP) の時に呼ぶ: 変換したコードが、めったに無い道を特権命令で知らせた所なら、続けられる所へ CONTEXT を向けて 1 を返す
+ * (飛ぶ先を命令ごとに持たないため)。BL / BLR が戻り番地を積みすぎた所 (積んだものを捨てて、その命令からやり直す)、捨てたコードへ ret で戻った所 (続きを探す)、
+ * BRK / UDF の代わりに置いた 1 バイト (その 1 命令をインタプリタに渡す)
+ */
+int a64_jit_priv(struct a64_jthr *j, void *context);
 /* #GP の時に、a64_jit_fault の前に呼ぶ: 上の 8 ビットに印の付いた番地なら、その命令を済ませる所へ CONTEXT を向けて 1 を返す */
 int a64_jit_tbi(struct a64_jthr *j, void *context);
 /* 変換したコードを途中で捨てた後 (シグナル) に、a64_jit_run の前に呼ぶ */
@@ -48,6 +63,14 @@ void a64_jit_inval(uint64_t va, uint64_t len);
 uint64_t a64_jit_base(void);
 /* 全部捨てる (試験用。ほかのスレッドが走っていないこと) */
 void a64_jit_reset(void);
+/*
+ * 基点: どのスレッドの状態にも base と base + 4 GB を置く (a64_jthr.bbase)。emit が 1 なら、変換の時に、base から 8 GB の内のゲストの番地 (BL の戻り番地、ADRP、
+ * インタプリタへ渡す pc) を「mov r32, 差; add r, [基点]」で作る (9 バイトから。10 バイトの movabs と違って、置く番地で直す所が要らない)。そのコードは、
+ * ページが基点から同じ所にある時だけ使える: 共有キャッシュの分のファイル (a64_dsc_create が emit 1 で、a64_dsc_attach が emit 0 で呼ぶ。基点はキャッシュの頭)
+ * と試験だけ。a64.aot (鍵は中身。どの番地のページにも使う) には書けないので、emit が 1 の間 a64_aot_save は何もしない。
+ * 基点で作ったコードが残っている間に、違う base にしてはいけない (a64_dsc_attach は、違う番地のキャッシュを断る)
+ */
+void a64_jit_bbase(uint64_t base, int emit);
 
 /*
  * 使い回し: 今あるもの (前もって入れた変換だけのはず) を、戻る所として覚える
@@ -74,14 +97,32 @@ void a64_aot_warm(void); /* 新しく作った ydkproc で: 先に入れるか�
  * 次のゲストのプロセスに渡せる形に戻す: 前のプロセスの変換を全部消し、一覧に増えたページを足し、戻る所を覚え直す。0: 渡せない (捨てる)
  */
 int a64_aot_recycle(void);
-/* このプロセスの共有キャッシュの場所 (dyld の聞いた番地)。数えるのに使う */
+/* このプロセスの共有キャッシュの場所 (dyld の聞いた番地)。数えるのと、共有キャッシュの分のファイルを開くのに使う */
 void a64_aot_region(uint64_t va);
+/*
+ * 共有キャッシュの分のファイル (<dir>\<UUID>.aot。先に変換する道具が作る。鍵は UUID とページの番号で、a64.aot より小さい)。
+ * a64_dsc_dir: 置き場を決める (開くのは、共有キャッシュの場所が分かった時)。a64_dsc_attach: path を、頭が va の共有キャッシュ (uuid) の分として開く (試験)。
+ * 作る側 (道具と試験): a64_dsc_create、変換してから a64_dsc_save (何度でも)、終わりに a64_dsc_finish。
+ * a64_dsc_vdir: 置き場の根 (ふつうは build\aot。ydkd-xnu が YDK_A64_AOTROOT で渡す) の下の、この変換器の分のフォルダ <根>\v<stamp>-<feat>\dsc を out に。
+ * 変換器を作り直すとフォルダが替わるので、前のファイルを同じ名前で上書きしない (ydkproc が写していても作れる)。a64_jit_init の後で
+ */
+int a64_dsc_vdir(const char *root, char *out, size_t n);
+void a64_dsc_dir(const char *dir);
+int a64_dsc_attach(const char *path, uint64_t va, const uint8_t *uuid);
+int a64_dsc_create(const char *path, const uint8_t *uuid, uint64_t base, uint32_t npages);
+int a64_dsc_save(void);
+int a64_dsc_finish(void);
 void a64_aot_count(void);
 
 /* 数えたもの。wall は rdtsc の数 */
 struct a64_jstat {
 	uint64_t blocks, insns, code, trans_tsc, resolves, links, steps, invals, full, tbi;
 	uint64_t aot_pages, aot_blocks, aot_miss, aot_saved, aot_tsc, hot_pages;
+	uint64_t rasfull;   /* BL / BLR が戻り番地を積みすぎて、積んだものを捨てた回数 (a64_jit_priv) */
+	uint64_t dead_ret;  /* 捨てたコードへ ret で戻った回数 (同じく) */
+	uint64_t traps;     /* BRK / UDF を通った回数 (同じく) */
+	uint64_t dsc_pages; /* aot_pages のうち、共有キャッシュの分のファイルから */
+	uint64_t dsc_added; /* そのページに、実行中に足したブロック (先に変換した時の入口に無かった所。a64.aot に書かないので、毎回変換する) */
 };
 extern struct a64_jstat a64_jstat;
 /* 1 なら、インタプリタに渡した命令を種類ごとに数える (a64_jit_print で出す) */
@@ -92,3 +133,18 @@ void a64_jit_print(void *file);
  * (環境変数 YDK_A64_BISECT=<から>-<まで>、a64run.c)
  */
 extern uint32_t a64_jit_lo, a64_jit_hi;
+/*
+ * 先に変換する道具 (aottool.c) と試験だけが入れる: pc が入口なら 0 でない値を返す。入っている間、変換器はページの入口から終わりまでを 1 つの
+ * ブロックにまとめ、中の入口へ前向きに飛ぶ分岐を作る時に結ぶ (jit_int.h の JIT_MAXP)。走らせる時は NULL。
+ * 返す値のビット 1 (値 2) は「呼ばれる入口」: a64_jit_scan が call を 1 にして印を付けた所 (BL の先)。これを返すと、変換器は、そこへの BL の前で
+ * 戻り番地の積みすぎを見ず、その入口の頭で見る (jit.c の ras_check)。BL の先のページが必ず同じ印で変換される時だけ返してよい: 共有キャッシュの分の
+ * ファイル (a64_dsc_create。読む側は a64_dsc_attach が範囲を覚える) と試験。中身が鍵の a64.aot に書く時は返さない
+ */
+extern int (*a64_jit_cut)(uint64_t pc);
+/* 試験だけが入れる: まとめる命令の数の上限 (0 は上限のまま)。小さくして、数の限りで切る道と、切った続きのブロックを通す */
+extern unsigned a64_jit_pmax;
+/*
+ * a64_jit_cut に答えるための入口の印を付ける: code (番地 va から size バイトの命令) を見て、入口 (終わりの命令の次、直接の分岐の先、PACIBSP と BTI c、前のページから続いて来るページの頭)
+ * ごとに mark を呼ぶ。分岐の先は in_code が 0 でない所だけ。call は、BL の先の時に 1 (a64_jit_cut のビット 1 に使う)
+ */
+void a64_jit_scan(const uint8_t *code, uint64_t va, uint64_t size, void (*mark)(uint64_t pc, int call), int (*in_code)(uint64_t pc));

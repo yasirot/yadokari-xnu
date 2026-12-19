@@ -34,13 +34,14 @@ static inline struct opd Mem(int base, i32 disp)
 	return (struct opd){.reg = -1, .base = base, .idx = -1, .disp = disp};
 }
 
-#define MAXREL 1024
+#define MAXREL 4096 /* ページをまとめた 1 ブロック (JIT_MAXP 命令) の分 */
 struct as {
 	u8 *p, *start;
 	const u8 *pool; /* 共通の部分の頭 */
 	u32 rel[MAXREL]; /* 置く番地で直す所 (頭からの位置。REL_PC: ゲストのページの番地を含む 8 バイト、REL_S: 共通の部分への差の 4 バイト) */
 	u32 nrel;
 	int over;
+	u64 bb; /* 0 でなければ: 基点 (jit.h の a64_jit_bbase)。ここから 8 GB の内のゲストの番地は、基点に足して作る (jit.c の movpc) */
 };
 #define REL_PC 0x80000000u
 
@@ -175,7 +176,7 @@ static void x_movi(struct as *a, int d, u64 v)
 		e64(a, v);
 	}
 }
-/* ゲストの番地 (ページの番地 + 差)。いつも 10 バイトで書き、直す所として覚える */
+/* ゲストの番地 (ページの番地 + 差)。いつも 10 バイトで書き、直す所として覚える (コードは、ページの番地によらない)。基点から作る形は jit.c の movpc */
 static void x_movpc(struct as *a, int d, u64 v)
 {
 	e8(a, 0x48 | (d >= 8));

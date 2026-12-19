@@ -22,6 +22,7 @@ t sort -n -k2
 t sort -R --random-source=/tmp/in
 t awk '{s+=$2; n[$2%7]++} END {print s, n[3], sin(1), exp(2.5), log(10)/3}'
 t awk 'BEGIN {for(i=0;i<20000;i++) x=(x*31+i)%1000003; printf "%d %.15g\n", x, x/7}'
+t awk 'function f(n) {return n ? f(n-1)+1 : 0} BEGIN {print f(3000)}' # 深い呼び出し (JIT が戻り番地を積みすぎて捨てる道を通る)
 t grep -nE 'line (1|22|3[0-9]+) .*[05]$'
 t sed -n 's/alpha \(beta\)/\1-\1/p;20q'
 t find /usr /bin -type f

@@ -134,6 +134,31 @@ T(i_switch)
 static NI u64 fib(u64 n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 static NI u64 many(u64 a, u32 b, u16 c, u8 d, i64 e, i32 f, i16 g, i8 h, u64 i, u32 j, u8 k) { return a + b * 2u + c * 3u + d * 5u + (u64)e * 7 + (u64)(i64)f * 11 + (u64)(i64)g * 13 + (u64)(i64)h * 17 + i * 19 + j * 23u + k * 29u; }
 T(i_call) { return fib(a % 15) + many(a, (u32)b, (u16)c, (u8)a, (i64)b, (i32)c, (i16)a, (i8)b, c, (u32)a, (u8)c); }
+/* 深い呼び出し (JIT の戻り番地の置き場 2,048 段を超える)。BL と BLR を交互に。呼んだ後に volatile へ書くので、ループには直されない */
+static NI u64 deep(u64 n, u64 x, volatile u64 *p)
+{
+	u64 (*volatile f)(u64, u64, volatile u64 *) = deep;
+	if (!n)
+		return x;
+	u64 r = n & 1 ? f(n - 1, x * 31 + n, p) : deep(n - 1, x * 31 + n, p);
+	*p += r ^ n;
+	return r + (n << 3);
+}
+T(i_deep) { volatile u64 s = b; u64 r = deep(2500 + a % 2000, c, &s); return r ^ s; }
+/* BL だけの深い呼び出し: 共有キャッシュの分のファイルの形では、積みすぎを呼ぶ側でなく呼ばれる入口で見る (jit.c の ras_check)。run.sh が、受けた数も見る */
+static NI u64 deepbl(u64 n, u64 x, volatile u64 *p)
+{
+	if (!n)
+		return x;
+	u64 r = deepbl(n - 1, x * 31 + n, p);
+	*p += r ^ n;
+	return r + (n << 3);
+}
+T(i_deepbl) { volatile u64 s = b; u64 r = deepbl(2500 + a % 2000, c, &s); return r ^ s; }
+/* 大域の変数を読む: adrp と、同じレジスタへの ldr の組 (基点から作る形では、番地をレジスタに作らずに基点から直に読む。jit.c の dp_imm) */
+static volatile u64 g_one = 0x0123456789abcdefull;
+static volatile u32 g_two = 0x89abcdefu;
+T(i_global) { u64 x = g_one; u32 y = g_two; return (x ^ a) + (y ^ (u32)b) * c; }
 static u64 op_add(u64 a, u64 b) { return a + b; }
 static u64 op_xor(u64 a, u64 b) { return a ^ b * 3; }
 static u64 op_rsb(u64 a, u64 b) { return b - a; }
@@ -478,7 +503,7 @@ T(n_half)
 }
 
 #define CASES(X) \
-	X(i_arith) X(i_arith32) X(i_flags) X(i_overflow) X(i_div) X(i_mul128) X(i_mull) X(i_shift) X(i_bitfield) X(i_bits) X(i_ext) X(i_csel) X(i_switch) X(i_call) X(i_fnptr) X(i_crc) \
+	X(i_arith) X(i_arith32) X(i_flags) X(i_overflow) X(i_div) X(i_mul128) X(i_mull) X(i_shift) X(i_bitfield) X(i_bits) X(i_ext) X(i_csel) X(i_switch) X(i_call) X(i_deep) X(i_deepbl) X(i_global) X(i_fnptr) X(i_crc) \
 	X(m_sizes) X(m_struct) X(m_sort) X(m_string) X(m_atomic) X(m_atomicmm) X(m_wide) \
 	X(v_u8) X(v_i8) X(v_u16) X(v_i16) X(v_u32) X(v_i32) X(v_u64) X(v_i64) X(v_widen) X(v_narrow) X(v_shuffle) X(v_minmax) \
 	X(f_arith) X(f_arithf) X(f_cmp) X(f_conv) X(f_round) X(f_minmax) X(f_loop) X(f_loopd) X(f_call) \

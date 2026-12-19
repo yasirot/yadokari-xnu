@@ -253,7 +253,7 @@ static void fcmp_flags(struct tr *t, unsigned sz, unsigned rn, unsigned rm, int 
 {
 	/* 次に使う条件を見て、1 つの jcc で済む向きに比べる */
 	int swap = 0;
-	for (u32 j = t->k + 1; j < t->n; j++) {
+	for (u32 j = t->k + 1; j < t->lim; j++) {
 		u32 i = t->code[j];
 		if (t->cls[j] & 1) {
 			unsigned cond = i >> 24 == 0x54 ? BITS(i, 3, 0) : BITS(i, 15, 12);
@@ -643,7 +643,7 @@ static void v_qc(struct tr *t, int x)
 {
 	v_op(&t->a, 0, 0, 0x660217, x, 0, R(x), 0); /* vptest */
 	u8 *e = x_jshort(&t->a, CC_E);
-	x_alui(&t->a, 0, A_OR, Mem(RBP, (i32)offsetof(struct a64_cpu, fpsr)), 1 << 27);
+	x_alui(&t->a, 0, A_OR, Mem(RBP, JO(cpu.fpsr)), 1 << 27);
 	x_here(&t->a, e);
 }
 /* (x >> (n - 1)) & 1 をレーンごとに (丸めで足すもの。sz は 1〜3)。d と x は同じでもよい */
@@ -1768,7 +1768,7 @@ static int aes(struct tr *t, u32 i)
 		v3(t, 0x6602db, T0, 0, V(rn));
 	} else {
 		v_zero(t, T1);
-		u32 j = t->k + 1 < t->n ? t->code[t->k + 1] : 0;
+		u32 j = t->k + 1 < t->lim ? t->code[t->k + 1] : 0;
 		if (op < 6 && j == (0x4e286800 | (op - 4) << 12 | rd << 5 | rd)) { /* 続く AESMC / AESIMC と合わせて x86 の 1 段 */
 			v3(t, VPXOR, T0, vreg(t, rd, T0), V(rn));
 			v3(t, op == 4 ? 0x6602dc : 0x6602de, T0, T0, R(T1));
