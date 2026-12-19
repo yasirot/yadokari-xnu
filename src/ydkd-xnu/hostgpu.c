@@ -361,6 +361,17 @@ static void on_cursor_move(void *ctx)
 	lat_sum_ms += ms; /* callback は 1 本のスレッドから */
 	if (ms > lat_max_ms)
 		lat_max_ms = ms;
+	/* 調べ (YDK_INPUT_WATCH=ms。hostinput.c): その時間を超えた遅れを、時刻つきで 200 行まで */
+	static double watch = -1;
+	static int lines;
+	if (watch < 0) {
+		const char *e = getenv("YDK_INPUT_WATCH");
+		watch = e && *e ? atof(e) : 0;
+	}
+	if (watch > 0 && ms >= watch && lines < 200) {
+		lines++;
+		eprintf("ydkd-xnu: GPU: カーソルが動くまで %.0f ms (起動から %.2f 秒)\n", ms, hostinput_up_sec());
+	}
 }
 
 void hostgpu_cursor_report(void)

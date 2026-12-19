@@ -1340,6 +1340,16 @@ static void panic_dump_cpus(int self)
 	}
 }
 
+/*
+ * 走っている間に全部の CPU の居場所を出す (hostinput.c の YDK_INPUT_WATCH から。入力がカーネルに届かないまま止まった時に、
+ * カーネルが何をしていたかを見る)。panic の時と同じく、止めて写してすぐ戻してから書く
+ */
+void diag_dump_cpus(const char *why)
+{
+	log_line("CPU の様子 (%s)", why);
+	panic_dump_cpus(-1);
+}
+
 static void host_dispatch_body(struct host_call *h);
 static void host_dispatch(void *p)
 {

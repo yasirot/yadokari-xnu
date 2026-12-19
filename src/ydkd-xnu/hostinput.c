@@ -59,9 +59,12 @@ static int wheel_acc, hwheel_acc;
 #define TEST_TIMER 0x7d01
 #define FILE_TIMER 0x7d02
 
+static void hostinput_watch_start(void);
+
 void hostinput_init(void (*wake)(void))
 {
 	wake_cpu = wake;
+	hostinput_watch_start();
 }
 
 volatile int32_t *hostinput_mailbox(void)
@@ -107,6 +110,59 @@ static const double dl_edge[] = {0.5, 1, 2, 5, 10, 20, 50, 100, 1e30};
 static uint64_t dl_hist[2][NDL], dl_n[2];
 static double dl_max[2];
 
+/*
+ * 調べ (YDK_INPUT_WATCH=ms。既定は切る): 入力がその時間を超えてカーネルに届かないままなら、その時の全部の CPU の居場所を出す
+ * (main.c の diag_dump_cpus。1 回の止まりに 1 回、通算 40 回まで)。届いた時にも、遅れと時刻 (ydkd-xnu の起動から) を出す
+ * (200 行まで)。ARM のユーザーランドで入力が数秒届かない訳を見るため (internal/design/arm64.md)
+ */
+void diag_dump_cpus(const char *why);
+static double watch_ms;
+
+double hostinput_up_sec(void)
+{
+	FILETIME c, x, k, u, now;
+	if (!GetProcessTimes(GetCurrentProcess(), &c, &x, &k, &u))
+		return 0;
+	GetSystemTimeAsFileTime(&now);
+	ULARGE_INTEGER a = {.LowPart = c.dwLowDateTime, .HighPart = c.dwHighDateTime};
+	ULARGE_INTEGER b = {.LowPart = now.dwLowDateTime, .HighPart = now.dwHighDateTime};
+	return (double)(b.QuadPart - a.QuadPart) / 1e7;
+}
+
+static DWORD WINAPI watch_thread(LPVOID arg)
+{
+	(void)arg;
+	uint32_t dumped_at = UINT32_MAX;
+	int dumps = 0;
+	while (dumps < 40) {
+		Sleep(20);
+		uint32_t t = __atomic_load_n(&r_tail, __ATOMIC_ACQUIRE);
+		if (t == __atomic_load_n(&r_head, __ATOMIC_ACQUIRE) || t == dumped_at)
+			continue;
+		double ms = (double)(now_ns() - ring[t % RING].time) / 1e6;
+		if (ms < watch_ms)
+			continue;
+		dumped_at = t;
+		dumps++;
+		char why[128];
+		snprintf(why, sizeof why, "入力が %.0f ms カーネルに届いていない、起動から %.2f 秒、溜まり %u", ms, hostinput_up_sec(),
+			 __atomic_load_n(&r_head, __ATOMIC_ACQUIRE) - t);
+		diag_dump_cpus(why);
+	}
+	return 0;
+}
+
+static void hostinput_watch_start(void)
+{
+	const char *e = getenv("YDK_INPUT_WATCH");
+	if (!e || !*e || (watch_ms = atof(e)) <= 0)
+		return;
+	log_line("入力の見張り: %.0f ms を超えて届かなければ CPU の様子を出す (YDK_INPUT_WATCH)", watch_ms);
+	HANDLE t = CreateThread(NULL, 0, watch_thread, NULL, 0, NULL);
+	if (t)
+		CloseHandle(t);
+}
+
 int32_t YDK_SYSV hostinput_poll(struct ydk_input_event *ev)
 {
 	uint32_t t = r_tail;
@@ -116,6 +172,11 @@ int32_t YDK_SYSV hostinput_poll(struct ydk_input_event *ev)
 	__atomic_store_n(&r_tail, t + 1, __ATOMIC_RELEASE);
 	/* 受け取るのはカーネルの 1 本のスレッドなので、数えは錠なしでよい */
 	double ms = (double)(now_ns() - ev->time) / 1e6;
+	static int slow_lines;
+	if (watch_ms > 0 && ms >= watch_ms && slow_lines < 200) {
+		slow_lines++;
+		log_line("入力: %s が %.0f ms 遅れて届いた (起動から %.2f 秒)", ev->kind == YDK_INPUT_KEY ? "キー" : "ポインタ", ms, hostinput_up_sec());
+	}
 	int k = ev->kind == YDK_INPUT_KEY ? 0 : 1;
 	size_t b = 0;
 	while (b + 1 < NDL && ms > dl_edge[b])

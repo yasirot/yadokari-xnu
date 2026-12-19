@@ -28,6 +28,8 @@ void hostinput_test_start(HWND hw);
 void hostinput_request_shutdown(void);
 /* ポインタの動きを送った最初の時刻 (QPC。ゲストのカーソルが動いたら hostgpu.c が 0 に戻して差を数える) */
 extern volatile LONG64 hostinput_ptr_t;
+/* ydkd-xnu の起動からの秒 (調べの記録の時刻) */
+double hostinput_up_sec(void);
 /* Reims の DLL の窓 (YDK_GPU_WINDOW=1。hostgpu.c) からの入力: ゲストの画素の絶対の位置、ホイールの刻み、USB HID の usage */
 void hostinput_ext_pointer(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t buttons);
 void hostinput_ext_wheel(int dy, int dx);
