@@ -46,6 +46,7 @@
 #include <vm/vm_shared_region_xnu.h>
 #include <vm/vm_shared_region_internal.h>
 #include <vm/vm_object_internal.h> /* simshadow: 地図の項目の object がファイルのものか */
+#include <vm/vm_page_internal.h>
 #include <kern/misc_protos.h>      /* copyin */
 #include <ydk_xnu/host.h>
 #include <ydk_xnu/window.h>
@@ -95,7 +96,9 @@ static struct sh_sid {
 	uint64_t slide; /* 版 26: スライドを当てた __DATA_CONST の中身はスライドで決まるので、UUID とスライドで引く */
 	int32_t sid;   /* > 0 使える、0 まだ (ホストが作っている)、-1 使えない */
 	/* __DATA_CONST の影: 見本を確かめたか、違っていたので使わない (全部の粒を穴にする) か */
-	uint8_t dc_checked, dc_bad;
+	uint8_t dc_checked, dc_bad, dc_verifying;
+	/* ydk_a64_tbfix_k=1: ホスト側の arm64e 影にも TBFIX が当たっているか (0 未確認、1 当たっている、2 当たっていない) */
+	uint8_t tb_shadow_state;
 	struct ydk_shadow_desc d;
 	uint32_t ubase[YDK_SHADOW_MAXMAPS]; /* mapping ごとの最初の単位の番号 (遅延の置き) */
 	uint32_t nunits;
@@ -309,6 +312,14 @@ ydk_shadow_of(pmap_t pmap)
 		}
 	}
 	return NULL;
+}
+
+/* [lo, hi) が影の範囲 [s->lo, s->hi) と重なるか (arm64 の影は 0x180000000 帯にあり、64KB 一括配置が影を跨がないようにする) */
+int ydk_shadow_overlaps(const struct ydk_shadow_pm *s, uint64_t lo, uint64_t hi);
+int
+ydk_shadow_overlaps(const struct ydk_shadow_pm *s, uint64_t lo, uint64_t hi)
+{
+	return s != NULL && !s->dead && hi > s->lo && lo < s->hi;
 }
 
 static int
@@ -858,10 +869,113 @@ prof_note(int sidx, uint32_t un)
  */
 extern int ydk_band_ready(int sidx, uint32_t g); /* band_ydk.c: band の粒が揃い、ビューにしてよいか */
 
+/*
+ * 起動の引数 ydk_sh_late=1 (既定 0): 初回の shared_region_attached でホストの影がまだ準備中 (shadow_open == 0) だった
+ * プロセス (launchd / ubench など) を覚えておき、準備が終わった後の最初の共有キャッシュフォルトで影を後付けする (2026-12-20)
+ */
+static int sh_late = -1;
+static int
+sh_late_on(void)
+{
+	if (sh_late < 0) {
+		uint32_t v = 0;
+		(void)PE_parse_boot_argn("ydk_sh_late", &v, sizeof(v));
+		sh_late = v != 0;
+	}
+	return sh_late;
+}
+#define SH_NOSID_MAX 16
+static pmap_t volatile nosid_pmaps[SH_NOSID_MAX];
+static volatile int nosid_count;
+
+static void
+nosid_add(pmap_t pmap)
+{
+	for (int i = 0; i < SH_NOSID_MAX; i++) {
+		if (__atomic_load_n(&nosid_pmaps[i], __ATOMIC_ACQUIRE) == pmap) {
+			return;
+		}
+	}
+	for (int i = 0; i < SH_NOSID_MAX; i++) {
+		pmap_t z = NULL;
+		if (__atomic_compare_exchange_n(&nosid_pmaps[i], &z, pmap, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			__atomic_fetch_add(&nosid_count, 1, __ATOMIC_RELEASE);
+			return;
+		}
+	}
+}
+
+static void
+nosid_del(pmap_t pmap)
+{
+	for (int i = 0; i < SH_NOSID_MAX; i++) {
+		pmap_t cur = __atomic_load_n(&nosid_pmaps[i], __ATOMIC_ACQUIRE);
+		if (cur == pmap &&
+		    __atomic_compare_exchange_n(&nosid_pmaps[i], &cur, NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			__atomic_fetch_sub(&nosid_count, 1, __ATOMIC_RELEASE);
+			return;
+		}
+	}
+}
+
+static int
+nosid_has(pmap_t pmap)
+{
+	for (int i = 0; i < SH_NOSID_MAX; i++) {
+		if (__atomic_load_n(&nosid_pmaps[i], __ATOMIC_ACQUIRE) == pmap) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+void ydk_shadow_new_pmap(pmap_t pmap, int32_t upid);
+
+static void
+nosid_maybe_attach(pmap_t pmap)
+{
+	if (!nosid_has(pmap)) {
+		return;
+	}
+	task_t task = current_task();
+	vm_map_t map = current_map();
+	if (task == TASK_NULL || map == VM_MAP_NULL || vm_map_pmap(map) != pmap) {
+		return;
+	}
+	if (ydk_shadow_of(pmap) != NULL) {
+		nosid_del(pmap);
+		return;
+	}
+	int32_t upid = ydk_upid_of(pmap);
+	if (upid <= 0) {
+		return;
+	}
+	ydk_shadow_new_pmap(pmap, upid);
+	if (ydk_shadow_of(pmap) != NULL) {
+		nosid_del(pmap);
+		return;
+	}
+	/* 準備中 (sid == 0) のエントリが無ければ失敗確定なので以後再試行しない */
+	int building = 0;
+	for (int i = 0; i < nsids; i++) {
+		if (sids[i].sid == 0) {
+			building = 1;
+			break;
+		}
+	}
+	if (!building) {
+		nosid_del(pmap);
+	}
+}
+
 int ydk_shadow_fault(pmap_t pmap, uint64_t va);
 int
 ydk_shadow_fault(pmap_t pmap, uint64_t va)
 {
+	if (__improbable(__atomic_load_n(&nosid_count, __ATOMIC_ACQUIRE) > 0) && pmap != kernel_pmap &&
+	    va >= SHARED_REGION_BASE_X86_64 && va < SHARED_REGION_BASE_X86_64 + SHARED_REGION_SIZE_X86_64) {
+		nosid_maybe_attach(pmap);
+	}
 	if (sh_active == 0 || !sh_in(va, va + 1) || pmap == kernel_pmap || sh_lazy == 0) {
 		return 0;
 	}
@@ -1198,9 +1312,10 @@ place(pmap_t pmap, int32_t upid, int sidx, uint64_t slide, const struct sh_bad *
 	/*
 	 * arm64e の cache (ydk_a64_shadow): TBFIX (src/a64/tbfix.h。ydkproc がプロセスの写しの上で時刻の定数を直す) のある粒は初めから穴にする。影に
 	 * 直した中身を置くと、後で同じ粒が穴になった時 (隣のページの VM_PROT_COPY など) に XNU の直していないページが見え (tests/a64/ttbfix.c)、
-	 * 直す時の写しが粒を切ると、残りのページが 1 つずつ fault する (replay は影の覆うページを先に入れないので)。決まった数なので「影をやめる」の数に入れない
+	 * 直す時の写しが粒を切ると、残りのページが 1 つずつ fault する (replay は影の覆うページを先に入れないので)。決まった数なので「影をやめる」の数に入れない。
+	 * ydk_a64_tbfix_k=1 かつホスト側の影にも TBFIX が当たっている時は、srmap と影の両方が直し済みなので穴にしない
 	 */
-	if (s->lo < SHARED_REGION_BASE_X86_64) {
+	if (s->lo < SHARED_REGION_BASE_X86_64 && sids[sidx].tb_shadow_state != 1) {
 		for (size_t k = 0; k < sizeof(tb_fixes) / sizeof(tb_fixes[0]); k++) {
 			uint64_t va = tb_fixes[k].va + slide;
 			for (uint32_t i = 0; i < d->nmaps; i++) {
@@ -1402,6 +1517,13 @@ dc_verify(task_t task, int sidx, uint64_t slide)
 	if (e->dc_checked || e->dc_bad || e->d.ncheck == 0 || task != current_task()) {
 		return;
 	}
+	if (__atomic_exchange_n(&e->dc_verifying, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	if (e->dc_checked || e->dc_bad) {
+		__atomic_store_n(&e->dc_verifying, 0, __ATOMIC_RELEASE);
+		return;
+	}
 	pmap_t pmap = vm_map_pmap(task->map);
 	uint32_t same = 0, diff = 0;
 	for (uint32_t k = 0; k < e->d.ncheck && k < YDK_SHADOW_MAXCHECK; k++) {
@@ -1430,6 +1552,20 @@ dc_verify(task_t task, int sidx, uint64_t slide)
 		kprintf("ydk: shadow: __DATA_CONST view checked (%u samples match, slide %#llx)\n", same,
 		    (unsigned long long)slide);
 	}
+	__atomic_store_n(&e->dc_verifying, 0, __ATOMIC_RELEASE);
+}
+
+/* 起動の引数 ydk_dc_fork=1 (既定 0): 親が共有キャッシュを初めて貼ったプロセスでも、fork の子で __DATA_CONST の影を確かめて有効化する */
+static int sh_dc_fork = -1;
+static int
+dc_fork_on(void)
+{
+	if (sh_dc_fork < 0) {
+		uint32_t v = 0;
+		(void)PE_parse_boot_argn("ydk_dc_fork", &v, sizeof(v));
+		sh_dc_fork = v != 0;
+	}
+	return sh_dc_fork;
 }
 
 /*
@@ -1448,6 +1584,163 @@ a64_shadow_on(void)
 	return sh_a64;
 }
 
+/*
+ * 起動の引数 ydk_a64_tbfix_k=1 (既定 0): arm64e 共有領域の submap (srmap) に TBFIX (src/a64/tbfix.h) の 18 ページを 1 度だけ
+ * COW + wire で当てておく。プロセスごとの mach_vm_protect (36 回) と 18 ページの COW 写しを無くし、隣のページが VM_PROT_COPY で
+ * 影の穴になっても srmap から直し済みページが見える (tests/a64/ttbfix.c)。ホスト側 (YDK_A64_TBFIX_K=1) と中身が一致すれば影の 17 粒も穴にしない
+ */
+static int sh_a64_tbfix_k = -1;
+static int
+a64_tbfix_k_on(void)
+{
+	if (sh_a64_tbfix_k < 0) {
+		uint32_t v = 0;
+		(void)PE_parse_boot_argn("ydk_a64_tbfix_k", &v, sizeof(v));
+		sh_a64_tbfix_k = v != 0;
+	}
+	return sh_a64_tbfix_k;
+}
+
+static struct {
+	vm_shared_region_t sr;
+	uint64_t pa0;
+	int state; /* 1: 成功、-1: 失敗/不一致 */
+} a64_tbfix_srs[4];
+static int a64_tbfix_nsr;
+
+static LCK_MTX_DECLARE(a64_tbfix_mtx, &ydk_shadow_lck_grp);
+static uint64_t
+a64_tbfix_apply_sr(task_t task, vm_shared_region_t sr)
+{
+	if (!a64_tbfix_k_on() || task == TASK_NULL || task->map == VM_MAP_NULL || sr == NULL) {
+		return 0;
+	}
+	lck_mtx_lock(&a64_tbfix_mtx);
+	for (int i = 0; i < a64_tbfix_nsr; i++) {
+		if (a64_tbfix_srs[i].sr == sr) {
+			uint64_t pa0 = a64_tbfix_srs[i].state == 1 ? a64_tbfix_srs[i].pa0 : 0;
+			lck_mtx_unlock(&a64_tbfix_mtx);
+			return pa0;
+		}
+	}
+	vm_map_t srmap = vm_shared_region_vm_map(sr);
+	uint64_t slide = sr->sr_slide;
+	const size_t nf = sizeof(tb_fixes) / sizeof(tb_fixes[0]);
+	uint64_t pa0 = 0;
+	size_t done = 0, pages = 0, fail = 0;
+	for (size_t i = 0; i < nf;) {
+		uint64_t pg = (tb_fixes[i].va + slide) & ~(uint64_t)PAGE_MASK;
+		size_t j = i;
+		while (j < nf && ((tb_fixes[j].va + slide) & ~(uint64_t)PAGE_MASK) == pg) {
+			j++;
+		}
+		vm_map_ilk_lock_shared(task->map);
+		vm_map_entry_t ent = vm_map_lookup(task->map, (vm_map_address_t)pg);
+		int ok_ent = ent != VM_MAP_ENTRY_NULL && ent->is_sub_map && VME_SUBMAP(ent) == srmap;
+		uint64_t sr_pg = ok_ent ? (pg - ent->vme_start) + VME_OFFSET(ent) : 0;
+		vm_map_ilk_unlock_shared(task->map);
+		if (!ok_ent) {
+			fail++;
+			i = j;
+			continue;
+		}
+		kern_return_t kr = vm_fault(task->map, (vm_map_offset_t)pg, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
+		pt_entry_t *pte = kr == KERN_SUCCESS ? pmap_pte(vm_map_pmap(task->map), pg) : NULL;
+		if (pte == NULL || !(*pte & INTEL_PTE_VALID)) {
+			fail++;
+			i = j;
+			continue;
+		}
+		uint64_t pa = pte_to_pa(*pte);
+		uint8_t *kp = (uint8_t *)(uintptr_t)(YDK_PHYSMAP_BASE_XNU + pa);
+		uint32_t hit = 0, already = 0;
+		for (size_t k = i; k < j; k++) {
+			uint32_t off = (uint32_t)(tb_fixes[k].va & PAGE_MASK);
+			if (k - i < 32 && memcmp(kp + off, tb_fixes[k].old, tb_fixes[k].n * 4) == 0) {
+				hit |= 1u << (k - i);
+			} else if (memcmp(kp + off, tb_fixes[k].put, tb_fixes[k].n * 4) == 0) {
+				already++;
+			}
+		}
+		if (!hit) {
+			done += already;
+			if (i == 0 && already == j - i) {
+				pa0 = pa;
+			}
+			i = j;
+			continue;
+		}
+		/* srmap は vm_map_seal 済みなので地図項目は変えず、共有キャッシュの vm_object の vm_page を 1 枚だけ配線してその場で直す (18 枚 = 72 KB) */
+		vm_object_t obj = VM_OBJECT_NULL;
+		uint64_t obj_off = 0;
+		vm_map_ilk_lock_shared(srmap);
+		vm_map_entry_t se = vm_map_lookup(srmap, (vm_map_address_t)sr_pg);
+		if (se != VM_MAP_ENTRY_NULL && !se->is_sub_map) {
+			obj = VME_OBJECT(se);
+			obj_off = sr_pg - se->vme_start + VME_OFFSET(se);
+		}
+		vm_map_ilk_unlock_shared(srmap);
+		int wired = 0;
+		for (int dep = 0; obj != VM_OBJECT_NULL && dep < 6 && !wired; dep++) {
+			vm_object_lock(obj);
+			vm_page_t m = vm_page_lookup(obj, obj_off);
+			if (m != VM_PAGE_NULL && ((uint64_t)VM_PAGE_GET_PHYS_PAGE(m) << PAGE_SHIFT) == pa) {
+				vm_page_lock_queues();
+				vm_page_wire(m, VM_KERN_MEMORY_OSFMK, TRUE);
+				vm_page_unlock_queues();
+				for (size_t k = i; k < j; k++) {
+					if (!(hit >> (k - i) & 1)) {
+						continue;
+					}
+					uint32_t *w = (uint32_t *)(void *)(kp + (tb_fixes[k].va & PAGE_MASK));
+					for (uint32_t b = 0; b < tb_fixes[k].n; b++) {
+						if (tb_fixes[k].put[b] != tb_fixes[k].old[b]) {
+							w[b] = tb_fixes[k].put[b];
+						}
+					}
+					done++;
+				}
+				wired = 1;
+				vm_object_unlock(obj);
+				break;
+			}
+			vm_object_t next = obj->shadow;
+			if (next != VM_OBJECT_NULL) {
+				obj_off += obj->vo_un2.vou_shadow_offset;
+			}
+			vm_object_unlock(obj);
+			obj = next;
+		}
+		if (!wired) {
+			kprintf("ydk: a64 tbfix_k: vm_page lookup failed pg=%#llx pa=%#llx\n", (unsigned long long)pg, (unsigned long long)pa);
+			fail++;
+			i = j;
+			continue;
+		}
+		if (i == 0) {
+			pa0 = pa;
+		}
+		pages++;
+		i = j;
+	}
+	int ok = fail == 0 && done == nf && pa0 != 0;
+	if (a64_tbfix_nsr < 4) {
+		a64_tbfix_srs[a64_tbfix_nsr].sr = sr;
+		a64_tbfix_srs[a64_tbfix_nsr].pa0 = pa0;
+		a64_tbfix_srs[a64_tbfix_nsr].state = ok ? 1 : -1;
+		a64_tbfix_nsr++;
+	}
+	lck_mtx_unlock(&a64_tbfix_mtx);
+	if (ok) {
+		extern void ydk_a64_comm_set_tbfix(const uint8_t uuid[16]);
+		ydk_a64_comm_set_tbfix(sr->sr_uuid);
+		kprintf("ydk: a64 tbfix_k: patched %zu sites (%zu pages) in shared region srmap\n", done, pages);
+	} else if (pages > 0 || fail > 0) {
+		kprintf("ydk: a64 tbfix_k: incomplete (done=%zu/%zu pages=%zu fail=%zu); falling back to ydkproc\n", done, nf, pages, fail);
+	}
+	return ok ? pa0 : 0;
+}
+
 /* 0021: タスクの地図に共有領域の submap が入った (task の錠の外) */
 void ydk_shared_region_attached(task_t task, vm_shared_region_t sr);
 static void shadow_attached(task_t task, vm_shared_region_t sr);
@@ -1457,7 +1750,17 @@ ydk_shared_region_attached(task_t task, vm_shared_region_t sr)
 	extern void ydk_replay_attach(task_t task);
 	if (sr != NULL && sr->sr_base_address != SHARED_REGION_BASE_X86_64) {
 		extern void ydk_a64_replay_attach(task_t task);
+		uint64_t tb_pa0 = a64_tbfix_apply_sr(task, sr);
 		if (a64_shadow_on()) {
+			if (tb_pa0 != 0) {
+				int sidx = sid_for(sr->sr_uuid, sr->sr_slide);
+				if (sidx >= 0 && sids[sidx].tb_shadow_state == 0) {
+					int same = ydk_host->shadow_same(sids[sidx].sid, tb_fixes[0].va & ~(uint64_t)PAGE_MASK,
+					    YDK_PHYSMAP_BASE + tb_pa0) == 1;
+					sids[sidx].tb_shadow_state = same ? 1 : 2;
+					kprintf("ydk: a64 tbfix_k: host shadow %s TBFIX (sidx=%d)\n", same ? "matches" : "does not match", sidx);
+				}
+			}
 			shadow_attached(task, sr); /* 影を先に置く (ydk_a64_replay_attach は影の覆う所を飛ばす) */
 		}
 		ydk_a64_replay_attach(task); /* arm64 の共有領域 (パッチ 0048)。下の先回りの記録は x86_64 のキャッシュのもの */
@@ -1484,6 +1787,9 @@ shadow_attached(task_t task, vm_shared_region_t sr)
 	int sidx = sid_for(sr->sr_uuid, sr->sr_slide);
 	if (sidx < 0) {
 		sh_stats[ST_NOSID]++;
+		if (sh_late_on() && sr->sr_base_address == SHARED_REGION_BASE_X86_64) {
+			nosid_add(pmap);
+		}
 		return;
 	}
 	if (sr->sr_slide & (SH_GRAN - 1)) {
@@ -1544,6 +1850,9 @@ ydk_shadow_new_pmap(pmap_t pmap, int32_t upid)
 	vm_shared_region_deallocate(sr);
 	if (!ok) {
 		return;
+	}
+	if (dc_fork_on() && !sids[sidx].dc_checked && !sids[sidx].dc_bad) {
+		dc_verify(task, sidx, slide);
 	}
 	sh_stats[ST_FORK]++;
 	place(pmap, upid, sidx, slide, bad, nbad);
@@ -2201,6 +2510,9 @@ void ydk_shadow_pmap_destroyed(pmap_t pmap);
 void
 ydk_shadow_pmap_destroyed(pmap_t pmap)
 {
+	if (__improbable(__atomic_load_n(&nosid_count, __ATOMIC_ACQUIRE) > 0)) {
+		nosid_del(pmap);
+	}
 	if (sh_sim > 0) {
 		sim_forget(pmap);
 	}

@@ -73,7 +73,7 @@ build/ydkproc.exe: build/a64-jit.o src/ydkproc/main.c src/ydkproc/a64run.c src/y
 	$(CC) $(CFLAGS) -o $@ src/ydkproc/main.c src/ydkproc/a64run.c build/a64-interp.o build/a64-simd.o build/a64-jit.o build/a64-aot.o src/ydkd-xnu/gstramp.c src/core/x86dec.c -Wl,--disable-dynamicbase,--disable-high-entropy-va,--image-base=0x7f0000000000
 
 # arm64 のプログラムを前もって変換する道具 (src/a64/aottool.c)。build/ydkproc.exe と同じ jit.o を使う (違えば AOT のファイルが空に戻る)
-build/a64aot.exe: build/ydkproc.exe src/a64/aottool.c
+build/a64aot.exe: build/ydkproc.exe src/a64/aottool.c src/a64/tbfix.h
 	$(CC) $(CFLAGS) -Wno-unused-function -o $@ src/a64/aottool.c build/a64-interp.o build/a64-simd.o build/a64-jit.o build/a64-aot.o
 
 # ランチャー (src/launcher)。引数なしは GUI、引数ありはコマンド (--print-args、start、stop、status)。ydkd-xnu.exe を直に

@@ -45,6 +45,10 @@ static struct ydk_umailbox *mb;
 static DWORD tls_slot;
 static uint64_t sys_spin_ticks;
 static DWORD hctx_ex_len;
+typedef LONG(NTAPI *nt_set_event_fn)(HANDLE, LONG *);
+typedef LONG(NTAPI *nt_wait_fn)(HANDLE, BOOLEAN, LARGE_INTEGER *);
+static nt_set_event_fn nt_set_event;
+static nt_wait_fn nt_wait;
 
 /* x86 のトラップの番号 (osfmk/i386/trap.h) と、ページフォルトの誤りの印 */
 #define T_DIVIDE_ERROR 0
@@ -125,12 +129,16 @@ void ydk_slot_post(int idx)
 	struct ydk_uslot *s = &sh->slot[idx];
 	s->t_post = tsc_now();
 	InterlockedExchange((volatile LONG *)&s->state, US_PENDING);
-	/* 見張っている CPU がいれば共通の mailbox に触らない (sys_post と同じ。ydk_kslot=1) */
-	if (!InterlockedCompareExchange((volatile LONG *)&s->kernel_watching, 0, 0)) {
+	/* 見張っている CPU がいれば共通の mailbox に触らない (sys_post と同じ。読み専用で監視キャッシュラインを汚さない) */
+	if (!__atomic_load_n(&s->kernel_watching, __ATOMIC_ACQUIRE)) {
 		YDK_PEND_SET(mb, sh->upid);
 		InterlockedIncrement((volatile LONG *)&mb->count);
-		if (!mb->kernel_spinning)
-			SetEvent((HANDLE)(uintptr_t)sh->wake_child);
+		if (!mb->kernel_spinning) {
+			if (nt_set_event)
+				nt_set_event((HANDLE)(uintptr_t)sh->wake_child, NULL);
+			else
+				SetEvent((HANDLE)(uintptr_t)sh->wake_child);
+		}
 	}
 }
 
@@ -146,8 +154,12 @@ void ydk_slot_wait(int idx)
 		} while (s->state != US_USER && tsc_now() - t0 < sys_spin_ticks);
 		InterlockedExchange((volatile LONG *)&s->child_spinning, 0);
 	}
-	while (s->state != US_USER)
-		WaitForSingleObject((HANDLE)(uintptr_t)s->ev_child, INFINITE);
+	while (s->state != US_USER) {
+		if (nt_wait)
+			nt_wait((HANDLE)(uintptr_t)s->ev_child, FALSE, NULL);
+		else
+			WaitForSingleObject((HANDLE)(uintptr_t)s->ev_child, INFINITE);
+	}
 	if (s->t_run && s->t_post) {
 		s->n_trips++;
 		s->sum_wait += s->t_pick - s->t_post;
@@ -557,12 +569,8 @@ static struct ydk_sysblk sysblk[YDK_USLOTS];
 static uint32_t xsave_size;
 /* 浮動小数点の初めの形 (xsave の形。XSTATE_BV が 0 で、MXCSR だけ 0x1F80)。使い回したスレッドの最初の戻りで xrstor する */
 static uint8_t *fresh_xsave;
-typedef LONG(NTAPI *nt_set_event_fn)(HANDLE, LONG *);
-typedef LONG(NTAPI *nt_wait_fn)(HANDLE, BOOLEAN, LARGE_INTEGER *);
 typedef BOOL(WINAPI *wait_on_addr_fn)(volatile VOID *, PVOID, SIZE_T, DWORD);
 typedef VOID(WINAPI *wake_by_addr_fn)(PVOID);
-static nt_set_event_fn nt_set_event;
-static nt_wait_fn nt_wait;
 static wait_on_addr_fn fn_wait_on_addr;
 static wake_by_addr_fn fn_wake_single;
 static wake_by_addr_fn fn_wake_all;
@@ -936,6 +944,32 @@ __attribute__((used)) void sys_slow(struct ydk_sysblk *b, int op)
 	s->n_fast_slept++;
 	while (s->state != US_USER)
 		nt_wait((HANDLE)(uintptr_t)s->ev_child, FALSE, NULL);
+}
+
+/* YDK_A64_ULOCK=1: arm64 の ulock_wait/ulock_wake/ulock_wait2 を x86_64 と同じプロセス内経路 (YDK_ULOCK_LOCAL) で試す */
+int ydk_a64_try_ulock(int idx, const struct ydk_uregs *q, struct ydk_uregs *out)
+{
+	if (!sh || !sh->ulock_local)
+		return 0;
+	struct ydk_uslot *s = &sh->slot[idx];
+	uint64_t gs = s->regs.gsbase;
+	s->regs = *q;
+	s->regs.gsbase = gs;
+	s->regs.rflags = 0x202;
+	struct ydk_sysblk b = {.slot = s, .spin_ticks = sys_spin_ticks};
+	int rc = sys_try_local(&b);
+	if (rc == 1) {
+		*out = s->regs;
+		return 1;
+	}
+	if (rc == 2) {
+		sys_slow(&b, 3);
+		if (b.local_ok) {
+			*out = s->regs;
+			return 1;
+		}
+	}
+	return 0;
 }
 
 /* 戻る前: 数える、rflags を popfq で入れてよい印だけにする、TSD の基点を TlsSlots[63] に */

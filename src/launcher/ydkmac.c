@@ -766,7 +766,7 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 	 * Music と TV は x86 の fairplayd の返事を待ち続ける
 	 */
 	if (p->arm)
-		wcscat(ba, L" ydk_a64=1 ydk_a64_ok=@apps,-Music,-TV ydk_a64_dsc=/Volumes/.ydk-arm64");
+		wcscat(ba, L" ydk_a64=1 ydk_a64_ok=@apps,-Music,-TV ydk_a64_dsc=/Volumes/.ydk-arm64 ydk_a64_shadow=1 ydk_a64_tbfix_k=1 ydk_a64_fast=1");
 	if (c->extra_ba[0] && wcslen(ba) + wcslen(c->extra_ba) + 2 < 2048) {
 		ba_drop_same(ba, c->extra_ba);
 		wcscat(ba, L" ");

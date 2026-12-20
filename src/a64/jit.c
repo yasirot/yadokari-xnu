@@ -32,13 +32,14 @@
 SRWLOCK jit_lock = SRWLOCK_INIT;
 u8 *jit_base, *jit_ptr, *jit_end, *jit_stubs_end, *jit_linkcall;
 /* 基点 (jit.h の a64_jit_bbase)。変換したコードは、スレッドの状態にある写し (a64_jthr.bbase) を読む */
-u64 jit_bbase;
+u64 jit_bbase, jit_bbase_bin;
 int jit_bemit;
 /*
  * 0 でなければ: 基点からこの大きさの内が、開いた共有キャッシュの分のファイルの範囲 (a64_dsc_attach が入れる。小さくはならない)。ファイルのコードは、
  * 範囲の内への BL の前で戻り番地の積みすぎを見ないので、ここでふつうに変換するブロックは、頭で見る (ras_check)
  */
 u64 jit_bspan;
+int jit_dmap;
 static u8 *jit_commit;
 struct jpage *jit_pages;
 int jit_feat;
@@ -46,12 +47,15 @@ struct a64_jstat a64_jstat;
 int a64_jit_count;
 u32 a64_jit_lo = 0, a64_jit_hi = 65536;
 int (*a64_jit_cut)(uint64_t pc);
+int (*a64_jit_canlink)(uint64_t pc);
 unsigned a64_jit_pmax;
 static struct a64_jthr *threads;
 static void bbase_set(struct a64_jthr *j)
 {
 	j->bbase[0] = jit_bbase;
 	j->bbase[1] = jit_bbase + ((u64)1 << 32);
+	j->bbase2 = jit_bbase + ((u64)2 << 32);
+	j->bbase_bin = jit_bbase_bin;
 }
 /*
  * 基点を決める (jit.h)。走っているスレッドの写しも、ここで書く: 基点から作ったコードは、この後で置かれる (a64_dsc_attach の後の a64_aot_load) ので、
@@ -66,6 +70,18 @@ void a64_jit_bbase(u64 base, int emit)
 		bbase_set(j);
 	ReleaseSRWLockExclusive(&jit_lock);
 }
+void a64_jit_bbase_bin(u64 base)
+{
+	AcquireSRWLockExclusive(&jit_lock);
+	const int changed = jit_bbase_bin != base;
+	jit_bbase_bin = base;
+	for (struct a64_jthr *j = threads; j; j = j->next) {
+		j->bbase_bin = base;
+		if (changed)
+			memset(j->jc, 0, sizeof j->jc);
+	}
+	ReleaseSRWLockExclusive(&jit_lock);
+}
 
 #define FEAT_GFNI 1
 #define FEAT_SHA 2
@@ -73,7 +89,29 @@ void a64_jit_bbase(u64 base, int emit)
 #define FEAT_CLMUL 8
 
 /* 共通の部分 (置き場の頭) の中の番地 */
-static u8 *S_enter, *S_interp, *S_interpf, *S_link, *S_miss, *S_retmiss, *S_retmiss30, *S_stop, *S_stopk, *S_svc, *S_tbi;
+static u8 *S_enter, *S_interp, *S_interpf, *S_link, *S_miss, *S_retmiss, *S_retmiss30, *S_stop, *S_stopk, *S_svc, *S_tbi, *S_callmiss;
+static void stubs_set(struct a64_jthr *j)
+{
+	j->stubs[JS_INTERP] = (u64)(uintptr_t)S_interp;
+	j->stubs[JS_INTERPF] = (u64)(uintptr_t)S_interpf;
+	j->stubs[JS_STOP] = (u64)(uintptr_t)S_stop;
+	j->stubs[JS_STOPK] = (u64)(uintptr_t)S_stopk;
+	j->stubs[JS_SVC] = (u64)(uintptr_t)S_svc;
+	j->stubs[JS_MISS] = (u64)(uintptr_t)S_miss;
+	j->stubs[JS_RETMISS] = (u64)(uintptr_t)S_retmiss;
+	j->stubs[JS_RETMISS30] = (u64)(uintptr_t)S_retmiss30;
+	j->stubs[JS_LINK] = (u64)(uintptr_t)S_link;
+	j->stubs[JS_LINKCALL] = (u64)(uintptr_t)jit_linkcall;
+	j->stubs[JS_CALLMISS] = (u64)(uintptr_t)S_callmiss;
+}
+int jit_stub_id(const u8 *target)
+{
+	u8 *const s[JS_N] = {S_interp, S_interpf, S_stop, S_stopk, S_svc, S_miss, S_retmiss, S_retmiss30, S_link, jit_linkcall, S_callmiss};
+	for (int k = 0; k < JS_N; k++)
+		if (target == s[k])
+			return k;
+	return -1;
+}
 
 /* --- 帳簿 --- */
 #define META_RESERVE ((size_t)1 << 30)
@@ -179,14 +217,47 @@ static void patch32(u8 *at, u32 v)
 {
 	__atomic_store_n((u32 *)(void *)at, v, __ATOMIC_RELEASE); /* 64 バイトの行をまたがない所に置いてある */
 }
-static void link_to(struct jlink *l, struct jent *e)
+/* l の飛び先を host へつなぐ。rel32 が届かない時 (jit_base → direct map の +16 GB) は 14 B の trampoline を経由する */
+static void link_to_host(struct jlink *l, u8 *host, struct jblk *to)
 {
 	u8 *site = l->from->host + l->site;
-	l->to = e->b;
-	l->in_next = e->b->in;
-	e->b->in = l;
-	patch32(site, (u32)(e->host - (site + 4)));
+	i64 diff = (i64)(host - (site + 4));
+	if (diff != (i32)diff) {
+		if (!jit_room(32))
+			return;
+		u8 *tr = (u8 *)(((uintptr_t)jit_ptr + 15) & ~(uintptr_t)15);
+		tr[0] = 0xff;
+		tr[1] = 0x25;
+		memset(tr + 2, 0, 4);
+		u64 addr = (u64)(uintptr_t)host;
+		memcpy(tr + 6, &addr, 8);
+		jit_ptr = tr + 14;
+		diff = (i64)(tr - (site + 4));
+		if (diff != (i32)diff)
+			return;
+	}
+	if (to) {
+		l->to = to;
+		l->in_next = to->in;
+		to->in = l;
+	}
+	patch32(site, (u32)(i32)diff);
 	a64_jstat.links++;
+}
+static void link_to(struct jlink *l, struct jent *e)
+{
+	link_to_host(l, e->host, e->b);
+}
+static int jit_loc_at(const u8 *rip, struct jloc *out)
+{
+	if (rip >= jit_stubs_end && rip < jit_end) {
+		const struct jblk *b = blk_at(rip);
+		if (!b)
+			return 0;
+		*out = (struct jloc){.pc = b->pc, .host = b->host, .size = b->size, .n = b->n, .map = b->map, .dmap = 0};
+		return 1;
+	}
+	return a64_dmap_loc(rip, out);
 }
 static void unlink_site(struct jlink *l)
 {
@@ -230,11 +301,17 @@ void jit_publish(struct jblk *b)
 		pg->nblk++;
 		pg->fresh += !b->from_aot;
 	}
-	for (int k = 0; k < b->nlink; k++) {
-		struct jent *e = ent_find(b->link[k].target);
-		if (e)
-			link_to(&b->link[k], e);
-	}
+	if (!jit_dmap)
+		for (int k = 0; k < b->nlink; k++) {
+			struct jent *e = ent_find(b->link[k].target);
+			if (e)
+				link_to(&b->link[k], e);
+			else if (a64_dmap_active()) {
+				u8 *dh = a64_dmap_find(b->link[k].target);
+				if (dh)
+					link_to_host(&b->link[k], dh, NULL);
+			}
+		}
 	a64_jstat.blocks++;
 	a64_jstat.insns += b->n;
 	a64_jstat.code += b->size;
@@ -330,6 +407,12 @@ void a64_jit_inval(u64 va, u64 len)
 		return;
 	u64 lo = va & ~0xfffull, hi = (va + len + 0xfff) & ~0xfffull;
 	int any = 0, excl = 0;
+	if (a64_dmap_inval(lo, hi)) {
+		AcquireSRWLockExclusive(&jit_lock);
+		thr_flush();
+		a64_jstat.invals++;
+		ReleaseSRWLockExclusive(&jit_lock);
+	}
 	if (!reg_maybe(lo, hi))
 		return;
 	if (a64_hot_state == 1 && lo < a64_hot_hi && hi > a64_hot_lo && InterlockedCompareExchange(&a64_hot_state, 0, 1) == 1) {
@@ -513,7 +596,7 @@ struct tr {
 	} cold[MAXCOLD];
 	u32 ncold;
 };
-enum { COLD_INTERP, COLD_STOP, COLD_MISSCALL };
+enum { COLD_INTERP, COLD_STOP, COLD_MISSCALL, COLD_MISS };
 
 static inline u64 pc_of(const struct tr *t, u32 k)
 {
@@ -544,6 +627,13 @@ static struct opd gopd(struct tr *t, unsigned n, int scratch)
 		return R(scratch);
 	}
 	return G(n);
+}
+static void gload(struct tr *t, int w, int d, unsigned n)
+{
+	if (n == 31)
+		x_movi(&t->a, d, 0);
+	else
+		x_mov(&t->a, w, d, G(n));
 }
 static int dreg(unsigned n, int scratch)
 {
@@ -689,21 +779,67 @@ static void clob(struct tr *t)
  * (d が rax〜rdi なら 9 バイト、r8〜r15 なら 10 バイト。直す所が要らない)。基点の 2 つは、スレッドの状態の頭 (rbp - 112、rbp - 104) にある。
  * add は EFLAGS を壊すので、ゲストのフラグが EFLAGS にあって後で使う時は、movabs (x_movpc) のまま
  */
+static void x_movpc_bb(struct as *a, int d, u64 v, int keep_fl)
+{
+	const u64 off = v - a->bb;
+	if (a->dmap == 2) {
+		if (!keep_fl && !(off >> 32)) {
+			if (d >= 8)
+				e8(a, 0x41);
+			e8(a, 0xb8 | (d & 7));
+			e32(a, (u32)off);
+			x_op(a, W1, 0x03, d, Mem(RBP, JO(bbase_bin)), 0);
+			return;
+		}
+		if ((i64)off >= -0x80000000ll && (i64)off <= 0x7fffffffll) {
+			x_mov(a, W1, d, Mem(RBP, JO(bbase_bin)));
+			if (off)
+				x_lea(a, W1, d, Mem(d, (i32)off));
+			return;
+		}
+		x_movi(a, d, off);
+		x_alu(a, W1, A_ADD, d, Mem(RBP, JO(bbase_bin)));
+		return;
+	}
+	if (!keep_fl && !(off >> 33)) {
+		if (d >= 8)
+			e8(a, 0x41);
+		e8(a, 0xb8 | (d & 7));
+		e32(a, (u32)off);
+		x_op(a, W1, 0x03, d, Mem(RBP, JO(bbase) + 8 * (i32)(off >> 32)), 0);
+		return;
+	}
+	if (off < (10ull << 30)) {
+		const u64 hi = (off + 0x80000000ull) >> 32;
+		const i32 lo = (i32)off;
+		x_mov(a, W1, d, Mem(RBP, hi < 2 ? JO(bbase) + 8 * (i32)hi : JO(bbase2)));
+		if (lo)
+			x_lea(a, W1, d, Mem(d, lo));
+		return;
+	}
+	x_movi(a, d, off);
+	x_alu(a, W1, A_ADD, d, Mem(RBP, JO(bbase)));
+}
 static void movpc(struct tr *t, int d, u64 v)
 {
 	struct as *a = &t->a;
 	const u64 off = v - a->bb;
-	if (!a->bb || off >> 33 || (t->fl && t->live[t->k])) {
+	if ((!a->bb && a->dmap != 2) || (!a->dmap && (off >> 33 || (t->fl && t->live[t->k])))) {
 		x_movpc(a, d, v);
 		return;
 	}
-	FL_SKIP_K(t);
+	if (t->fl && t->live[t->k]) {
+		const int ok_lea = a->dmap == 2 ? ((i64)off >= -0x80000000ll && (i64)off <= 0x7fffffffll) : (off < (10ull << 30));
+		if (ok_lea) {
+			x_movpc_bb(a, d, v, 1); /* EFLAGS を壊さずに作る (REL_PC 無し) */
+			return;
+		}
+		fl_save(t);
+	} else {
+		FL_SKIP_K(t);
+	}
 	t->fl = F_NONE;
-	if (d >= 8)
-		e8(a, 0x41);
-	e8(a, 0xb8 | (d & 7));
-	e32(a, (u32)off);
-	x_op(a, W1, 0x03, d, Mem(RBP, JO(bbase) + 8 * (i32)(off >> 32)), 0);
+	x_movpc_bb(a, d, v, 0);
 }
 static void fl_set(struct tr *t, int kind)
 {
@@ -845,6 +981,8 @@ static u8 *link_site(struct tr *t, u64 target)
 	return a->p;
 }
 /* つなぎ替えられる jmp / jcc / call。rel32 が 64 バイトの行をまたがないようにする */
+static int cold(struct tr *t, int kind);
+static void x_jcold(struct tr *t, int cc, int c);
 static void x_link(struct tr *t, int cc, u64 target)
 {
 	struct as *a = &t->a;
@@ -866,9 +1004,23 @@ static void x_link(struct tr *t, int cc, u64 target)
 		e32(a, 0);
 		return;
 	}
-	unsigned op = cc >= 0 ? 2 : 1, at = (unsigned)((uintptr_t)a->p + op) & 63;
-	if (at > 60)
-		x_nop(a, 64 - at);
+	if (t->a.dmap && (t->nobind || !a64_jit_canlink || !a64_jit_canlink(target))) {
+		/* direct map で事前結合できない先 (TBFIX ページ、ISB、範囲外): S_miss 経由で解決 (パッチ不要) */
+		if (cc < 0) {
+			x_movpc_bb(a, RAX, target, 1);
+			x_jmps(a, S_miss);
+		} else {
+			int c = cold(t, COLD_MISS);
+			t->cold[c].pc = target;
+			x_jcold(t, cc, c);
+		}
+		return;
+	}
+	if (!t->a.dmap) {
+		unsigned op = cc >= 0 ? 2 : 1, at = (unsigned)((uintptr_t)a->p + op) & 63;
+		if (at > 60)
+			x_nop(a, 64 - at);
+	}
 	if (cc >= 0) {
 		e8(a, 0x0f);
 		e8(a, 0x80 | cc);
@@ -1028,13 +1180,21 @@ static int dp_imm(struct tr *t, u32 i)
 			 * ADRP + 同じレジスタへの LDR (番地の表から読む形: adrp x8, …; ldr x8, [x8, #…]): 番地はレジスタに作らず、基点から直に読む
 			 * (mov rax, [基点]; mov r, [rax + 差]。フラグも壊さない)。差が 32 ビットに収まるように、基点から 2 GB までは 1 つ目、6 GB までは 2 つ目 (+ 4 GB) から
 			 */
-			if (a->bb && ((j & 0xffc00000) == 0xf9400000 || (j & 0xffc00000) == 0xb9400000) && BITS(j, 4, 0) == rd && BITS(j, 9, 5) == rd) {
+			if ((a->bb || a->dmap == 2) && ((j & 0xffc00000) == 0xf9400000 || (j & 0xffc00000) == 0xb9400000) && BITS(j, 4, 0) == rd && BITS(j, 9, 5) == rd) {
 				const u64 off = v + ((u64)BITS(j, 21, 10) << BITS(j, 31, 30)) - a->bb;
-				const int hi = off >= 0x80000000ull;
-				if (off < 0x180000000ull) {
-					x_mov(a, W1, RAX, Mem(RBP, JO(bbase) + 8 * hi));
-					one(t, j, Mem(RAX, (i32)(u32)(off - ((u64)hi << 32))));
-					return 2;
+				if (a->dmap == 2) {
+					if ((i64)off >= -0x80000000ll && (i64)off <= 0x7fffffffll) {
+						x_mov(a, W1, RAX, Mem(RBP, JO(bbase_bin)));
+						one(t, j, Mem(RAX, (i32)off));
+						return 2;
+					}
+				} else {
+					const int hi = off >= 0x80000000ull;
+					if (off < 0x180000000ull) {
+						x_mov(a, W1, RAX, Mem(RBP, JO(bbase) + 8 * hi));
+						one(t, j, Mem(RAX, (i32)(u32)(off - ((u64)hi << 32))));
+						return 2;
+					}
 				}
 			}
 		}
@@ -1047,8 +1207,13 @@ static int dp_imm(struct tr *t, u32 i)
 		unsigned n = rn == 31 ? SP : rn;
 		if (!s) {
 			unsigned d0 = rd == 31 ? SP : rd;
-			int d = dreg(d0, RAX);
 			struct opd o = G(n);
+			if (w && d0 == n && o.reg < 0 && imm && (!t->fl || !t->live[t->k])) {
+				clob(t);
+				x_alui(a, W1, sub ? A_SUB : A_ADD, o, imm);
+				return 1;
+			}
+			int d = dreg(d0, RAX);
 			if (o.reg < 0) {
 				x_mov(a, w, d, o);
 				o = R(d);
@@ -1067,6 +1232,8 @@ static int dp_imm(struct tr *t, u32 i)
 				x_test(a, w, o.reg, o.reg);
 			else
 				x_alui(a, w, A_CMP, o, imm);
+		} else if (w && rd == n && rd != 31 && G(rd).reg < 0) {
+			x_alui(a, W1, sub ? A_SUB : A_ADD, G(rd), imm);
 		} else {
 			int d = dreg(rd, RAX);
 			x_mov(a, w, d, G(n));
@@ -1102,6 +1269,13 @@ static int dp_imm(struct tr *t, u32 i)
 		if (opc == 3 && rd == 31 && fits) {
 			x_op(a, w, 0xf7, 0, gopd(t, rn, RAX), 4);
 			e32(a, (u32)m);
+		} else if (w && d0 == rn && d0 != 31 && G(d0).reg < 0) {
+			if (fits) {
+				x_alui(a, W1, op, G(d0), (i32)m);
+			} else {
+				x_movi(a, RCX, m);
+				x_alu_mr(a, W1, op, G(d0), RCX);
+			}
 		} else {
 			int d = dreg(d0, RAX);
 			if (!fits)
@@ -1291,7 +1465,7 @@ static struct opd shifted(struct tr *t, int w, unsigned rm, unsigned type, unsig
 		return R(scratch);
 	}
 	static const u8 op[3] = {4, 5, 7};
-	x_op(a, w, 0x8b, scratch, gopd(t, rm, scratch), 0);
+	gload(t, w, scratch, rm);
 	x_shi(a, w, op[type], scratch, n);
 	return R(scratch);
 }
@@ -1299,6 +1473,17 @@ static struct opd shifted(struct tr *t, int w, unsigned rm, unsigned type, unsig
 static void alu3(struct tr *t, int w, int op, unsigned rd, unsigned rn, struct opd b)
 {
 	struct as *a = &t->a;
+	if (w && rd != 31 && G(rd).reg < 0) {
+		struct opd m = G(rd);
+		if (rd == rn && b.reg >= 0) {
+			x_alu_mr(a, W1, op, m, b.reg);
+			return;
+		}
+		if (op != A_SUB && rn != 31 && G(rn).reg >= 0 && b.reg < 0 && b.base == RBP && b.disp == m.disp) {
+			x_alu_mr(a, W1, op, m, G(rn).reg);
+			return;
+		}
+	}
 	int d = dreg(rd, RAX);
 	if (b.reg == d && d != RAX) {
 		struct opd n = G(rn == 31 ? 0 : rn);
@@ -1399,8 +1584,8 @@ static int dp_2src(struct tr *t, u32 i)
 		if (rd == 31)
 			return 1;
 		clob(t);
-		x_op(a, w, 0x8b, RAX, gopd(t, rn, RAX), 0);
-		x_op(a, w, 0x8b, RCX, gopd(t, rm, RCX), 0);
+		gload(t, w, RAX, rn);
+		gload(t, w, RCX, rm);
 		if (op == 2) {
 			x_test(a, w, RCX, RCX);
 			u8 *nz = x_jshort(a, CC_NE);
@@ -1439,8 +1624,8 @@ static int dp_2src(struct tr *t, u32 i)
 		if (rd == 31)
 			return 1;
 		clob(t);
-		x_op(a, w, 0x8b, RCX, gopd(t, rm, RCX), 0);
-		x_op(a, w, 0x8b, RAX, gopd(t, rn, RAX), 0);
+		gload(t, w, RCX, rm);
+		gload(t, w, RAX, rn);
 		x_op(a, w, 0xd3, 1, R(RAX), 0);
 		dput(t, rd, W1, RAX);
 		return 1;
@@ -1448,7 +1633,7 @@ static int dp_2src(struct tr *t, u32 i)
 		unsigned sz = op & 3;
 		if ((sz == 3) != w)
 			return 0;
-		x_op(a, 0, 0x8b, RAX, gopd(t, rn, RAX), 0);
+		gload(t, 0, RAX, rn);
 		int s = greg(t, rm, W1, RCX);
 		if (sz == 1)
 			e8(a, 0x66);
@@ -1472,8 +1657,12 @@ static int dp_reg(struct tr *t, u32 i)
 		if (opc != 3 && rd == 31)
 			return 1;
 		if (opc == 1 && rn == 31 && !n) { /* MOV、MVN */
+			if (rm == 31) {
+				dputi(t, rd, inv ? (w ? ~0ull : 0xffffffffu) : 0);
+				return 1;
+			}
 			int d = dreg(rd, RAX);
-			x_op(a, w, 0x8b, d, gopd(t, rm, RAX), 0);
+			x_mov(a, w, d, G(rm));
 			if (inv)
 				x_op(a, w, 0xf7, 2, R(d), 0); /* not はフラグを変えない */
 			dput(t, rd, W1, d);
@@ -1482,8 +1671,12 @@ static int dp_reg(struct tr *t, u32 i)
 		clob(t);
 		if (opc == 3 && rd == 31 && !inv) {
 			struct opd b = shifted(t, w, rm, type, n, RCX);
-			int x = greg(t, rn, w, RAX);
-			x_op(a, w, 0x85, x, b, 0);
+			if (rn != 31 && G(rn).reg < 0 && b.reg >= 0) {
+				x_op(a, w, 0x85, b.reg, G(rn), 0);
+			} else {
+				int x = greg(t, rn, w, RAX);
+				x_op(a, w, 0x85, x, b, 0);
+			}
 		} else {
 			struct opd b = shifted(t, w, rm, type, n, RCX);
 			if (inv) {
@@ -1527,7 +1720,10 @@ static int dp_reg(struct tr *t, u32 i)
 			if (sh)
 				x_shi(a, w, 4, RCX, sh);
 			if (s && sub && rd == 31) {
-				x_alu(a, w, A_CMP, greg(t, n, w, RAX), R(RCX));
+				if (G(n).reg < 0)
+					x_alu_mr(a, w, A_CMP, G(n), RCX);
+				else
+					x_alu(a, w, A_CMP, greg(t, n, w, RAX), R(RCX));
 			} else {
 				alu3(t, w, sub ? A_SUB : A_ADD, d0, n, R(RCX));
 			}
@@ -1549,7 +1745,10 @@ static int dp_reg(struct tr *t, u32 i)
 		clob(t);
 		b = shifted(t, w, rm, type, sh, RCX);
 		if (s && sub && rd == 31) {
-			x_alu(a, w, A_CMP, greg(t, rn, w, RAX), b);
+			if (rn != 31 && G(rn).reg < 0 && b.reg >= 0)
+				x_alu_mr(a, w, A_CMP, G(rn), b.reg);
+			else
+				x_alu(a, w, A_CMP, greg(t, rn, w, RAX), b);
 		} else if (sub && rn == 31) { /* NEG */
 			int d = dreg(rd, RAX);
 			x_op(a, w, 0x8b, d, b, 0);
@@ -1572,7 +1771,7 @@ static int dp_reg(struct tr *t, u32 i)
 			if (rd == 31)
 				return 1;
 			clob(t);
-			x_op(a, W1, 0x8b, RAX, gopd(t, rn, RAX), 0);
+			gload(t, W1, RAX, rn);
 			x_op(a, W1, 0xf7, op == 2 ? 5 : 4, gopd(t, rm, RCX), 0);
 			dput(t, rd, W1, RDX);
 			return 1;
@@ -1583,7 +1782,7 @@ static int dp_reg(struct tr *t, u32 i)
 			return 1;
 		clob(t);
 		if (op == 0) {
-			x_op(a, w, 0x8b, RAX, gopd(t, rn, RAX), 0);
+			gload(t, w, RAX, rn);
 			x_op(a, w, 0x01af, RAX, gopd(t, rm, RCX), 0);
 		} else {
 			int sg = op == 1;
@@ -1622,7 +1821,7 @@ static int dp_reg(struct tr *t, u32 i)
 		if (!s && t->live[t->k + 1])
 			fl_save(t);
 		struct opd m = gopd(t, rm, RCX);
-		x_op(a, w, 0x8b, RAX, gopd(t, rn, RAX), 0);
+		gload(t, w, RAX, rn);
 		if ((t->fl == F_ADD) == sub) /* adc は CF = C、sbb は CF = C の逆が要る */
 			e8(a, 0xf5);
 		x_alu(a, w, sub ? A_SBB : A_ADC, RAX, m);
@@ -1656,15 +1855,18 @@ static int dp_reg(struct tr *t, u32 i)
 			if (sub && rn != 31) {
 				x_alui(a, w, A_CMP, G(rn), (i32)rm);
 			} else {
-				x_op(a, w, 0x8b, RAX, gopd(t, rn, RAX), 0);
+				gload(t, w, RAX, rn);
 				x_alui(a, w, sub ? A_CMP : A_ADD, R(RAX), (i32)rm);
 			}
 		} else {
 			struct opd m = gopd(t, rm, RCX);
 			if (sub) {
-				x_alu(a, w, A_CMP, greg(t, rn, w, RAX), m);
+				if (rn != 31 && G(rn).reg < 0 && m.reg >= 0)
+					x_alu_mr(a, w, A_CMP, G(rn), m.reg);
+				else
+					x_alu(a, w, A_CMP, greg(t, rn, w, RAX), m);
 			} else {
-				x_op(a, w, 0x8b, RAX, gopd(t, rn, RAX), 0);
+				gload(t, w, RAX, rn);
 				x_alu(a, w, A_ADD, RAX, m);
 			}
 		}
@@ -1693,7 +1895,7 @@ static int dp_reg(struct tr *t, u32 i)
 			return 1;
 		if (cond >= 14) {
 			int d = dreg(rd, RAX);
-			x_op(a, w, 0x8b, d, gopd(t, rn, RAX), 0);
+			gload(t, w, d, rn);
 			dput(t, rd, W1, d);
 			return 1;
 		}
@@ -1711,24 +1913,35 @@ static int dp_reg(struct tr *t, u32 i)
 				return 1;
 			}
 		}
-		/* 偽の時の値を rax に */
-		x_op(a, w, 0x8b, RAX, gopd(t, rm, RAX), 0);
+		if (!par && !inv && !inc && G(rd).reg >= 0 && rd == rn) {
+			int d = G(rd).reg;
+			if (rd == rm) {
+				if (!w)
+					x_mov(a, 0, d, R(d));
+				return 1;
+			}
+			CMOV(a, w, cc ^ 1, d, gopd(t, rm, RCX));
+			return 1;
+		}
+		/* 偽の時の値を d に (rd が常駐で rn と重ならず par==0 なら直接 rd へ) */
+		int d = !par && G(rd).reg >= 0 && rd != rn ? G(rd).reg : RAX;
+		gload(t, w, d, rm);
 		if (inv)
-			x_op(a, w, 0xf7, 2, R(RAX), 0);
+			x_op(a, w, 0xf7, 2, R(d), 0);
 		if (inc)
-			x_lea(a, w, RAX, Mem(RAX, 1));
+			x_lea(a, w, d, Mem(d, 1));
 		struct opd n = gopd(t, rn, RCX);
 		if (par == 1) { /* ZF かつ PF でない時に n */
 			x_op(a, w, 0x8b, RDX, n, 0);
-			CMOV(a, w, CC_NE, RDX, R(RAX));
-			CMOV(a, w, CC_P, RDX, R(RAX));
+			CMOV(a, w, CC_NE, RDX, R(d));
+			CMOV(a, w, CC_P, RDX, R(d));
 			dput(t, rd, W1, RDX);
 			return 1;
 		}
-		CMOV(a, w, cc, RAX, n);
+		CMOV(a, w, cc, d, n);
 		if (par == 2)
-			CMOV(a, w, CC_P, RAX, n);
-		dput(t, rd, W1, RAX);
+			CMOV(a, w, CC_P, d, n);
+		dput(t, rd, W1, d);
 		return 1;
 	}
 	case 6:
@@ -1822,24 +2035,38 @@ static void pair_x(struct tr *t, struct opd m, unsigned rt, unsigned rt2, int lo
 {
 	struct as *a = &t->a;
 	if (load) {
-		int d0 = dreg(rt, RCX), d1 = dreg(rt2, RDX);
-		v_op(a, 0, 0, 0xf3016f, 12, 0, m, 0);       /* vmovdqu xmm12, m */
-		v_op(a, 1, 0, 0x66017e, 12, 0, R(d0), 0);   /* vmovq d0, xmm12 */
-		v_op(a, 1, 0, 0x660316, 12, 0, R(d1), 1);   /* vpextrq d1, xmm12, 1 */
-		e8(a, 1);
-		dput(t, rt, W1, d0);
-		dput(t, rt2, W1, d1);
+		v_op(a, 0, 0, 0xf3016f, 12, 0, m, 0); /* vmovdqu xmm12, m */
+		if (rt != 31) {
+			struct opd o0 = G(rt);
+			if (o0.reg >= 0)
+				v_op(a, 1, 0, 0x66017e, 12, 0, o0, 0); /* vmovq d0, xmm12 */
+			else
+				v_op(a, 0, 0, 0x6601d6, 12, 0, o0, 0); /* vmovq [rbp+off], xmm12 */
+		}
+		if (rt2 != 31) {
+			v_op(a, 1, 0, 0x660316, 12, 0, G(rt2), 1);     /* vpextrq d1/[rbp+off], xmm12, 1 */
+			e8(a, 1);
+		}
 		return;
 	}
 	if (rt == 31 && rt2 == 31) {
-		v_op(a, 0, 0, 0x6601ef, 12, 12, R(12), 0);  /* vpxor */
+		v_op(a, 0, 0, 0x6601ef, 12, 12, R(12), 0); /* vpxor */
 	} else {
-		int s0 = greg(t, rt, W1, RCX), s1 = greg(t, rt2, W1, RDX);
-		v_op(a, 1, 0, 0x66016e, 12, 0, R(s0), 0);   /* vmovq xmm12, s0 */
-		v_op(a, 1, 0, 0x660322, 12, 12, R(s1), 1);  /* vpinsrq xmm12, xmm12, s1, 1 */
-		e8(a, 1);
+		if (rt == 31) {
+			v_op(a, 0, 0, 0x6601ef, 12, 12, R(12), 0);
+		} else {
+			struct opd o0 = G(rt);
+			if (o0.reg >= 0)
+				v_op(a, 1, 0, 0x66016e, 12, 0, o0, 0); /* vmovq xmm12, s0 */
+			else
+				v_op(a, 0, 0, 0xf3017e, 12, 0, o0, 0); /* vmovq xmm12, [rbp+off] */
+		}
+		if (rt2 != 31) {
+			v_op(a, 1, 0, 0x660322, 12, 12, G(rt2), 1);    /* vpinsrq xmm12, xmm12, s1/[rbp+off], 1 */
+			e8(a, 1);
+		}
 	}
-	v_op(a, 0, 0, 0xf3017f, 12, 0, m, 0);               /* vmovdqu m, xmm12 */
+	v_op(a, 0, 0, 0xf3017f, 12, 0, m, 0); /* vmovdqu m, xmm12 */
 }
 /* w の 2 つ組を 8 バイト 1 回で (訳は上と同じ)。フラグは壊さない */
 static void pair_w(struct tr *t, struct opd m, unsigned rt, unsigned rt2, int load, int sign)
@@ -2233,10 +2460,18 @@ static int branch(struct tr *t, u32 i)
 			return -1;
 		}
 		clob(t);
+		if (t->a.dmap && (!a64_jit_canlink || !a64_jit_canlink(to))) {
+			ras_push(t, 1);
+			x_movpc_bb(a, RAX, to, 0);
+			x_calls(a, S_callmiss);
+			ras_land(t, JMAP_CALLR);
+			return 1;
+		}
 		ras_push(t, !(t->pm && (a64_jit_cut(to) & 2)));
-		/* rel32 が 64 バイトの行をまたがない所に (つなぐ時に書き換える) */
-		while (((uintptr_t)a->p + 1) % 64 > 60)
-			x_nop(a, 1);
+		/* rel32 が 64 バイトの行をまたがない所に (つなぐ時に書き換える。direct map は実行時に書き換えないので不要) */
+		if (!t->a.dmap)
+			while (((uintptr_t)a->p + 1) % 64 > 60)
+				x_nop(a, 1);
 		e8(a, 0xe8);
 		link_site(t, to);
 		ras_land(t, JMAP_CALL);
@@ -2522,7 +2757,7 @@ static void calc_live(struct tr *t, u64 pc, u32 n, u8 *live)
 	u32 first = (u32)(pc & 0xfff) / 4, max = !pm ? JIT_MAXI : a64_jit_pmax && a64_jit_pmax < JIT_MAXP ? a64_jit_pmax : JIT_MAXP;
 retry:
 	jit_ptr = (u8 *)(((uintptr_t)jit_ptr + 15) & ~(uintptr_t)15);
-	t->a = (struct as){.p = jit_ptr, .start = jit_ptr, .pool = jit_base, .bb = jit_bemit ? jit_bbase : 0};
+	t->a = (struct as){.p = jit_ptr, .start = jit_ptr, .pool = jit_base, .bb = jit_bemit ? jit_bbase : 0, .dmap = jit_dmap};
 	t->page = page;
 	t->code = page + first;
 	t->pc0 = pc;
@@ -2698,7 +2933,10 @@ retry:
 		}
 		switch (t->cold[c].kind) {
 		case COLD_INTERP:
-			x_movpc(a, RAX, t->cold[c].pc);
+			if (a->dmap)
+				x_movpc_bb(a, RAX, t->cold[c].pc, 1);
+			else
+				x_movpc(a, RAX, t->cold[c].pc);
 			x_calls(a, t->cls[t->cold[c].k] ? S_interpf : S_interp); /* フラグも書く命令 (FJCVTZS) */
 			e8(a, 0xe9);
 			e32(a, (u32)(t->cold[c].back - (a->p + 4)));
@@ -2713,6 +2951,10 @@ retry:
 			e8(a, 0xe9);
 			e32(a, (u32)(t->cold[c].back - (a->p + 4)));
 			break;
+		case COLD_MISS:
+			x_movpc_bb(a, RAX, t->cold[c].pc, 1);
+			x_jmps(a, S_miss);
+			break;
 		}
 	}
 	struct jlink *lk = t->nlink ? jit_meta(t->nlink * sizeof *lk) : NULL;
@@ -2726,7 +2968,10 @@ retry:
 			u32 stub = 0, d;
 			if (jlink_is_call(a->start, site) != call)
 				continue;
-			if (call) {
+			if (t->a.dmap) {
+				/* direct map: Pass 2 でファイル内の rel32 を直に結ぶので、末尾のつなぐ口は置かない */
+				d = 0;
+			} else if (call) {
 				/* BL: 口を作らず、共通の口へ (jit_resolve_call が、積んである戻り番地から site を出す)。rel にも書かない (置く時に link から直す) */
 				d = (u32)(jit_linkcall - (a->start + site + 4));
 			} else {
@@ -2885,6 +3130,21 @@ static u8 *find(struct a64_jthr *j, u64 pc, struct jlink *l)
 		a64_hot_check();
 	if (a64_dsc_state == 1)
 		a64_dsc_probe(pc);
+	if (a64_dmap_active()) {
+		u8 *dh = a64_dmap_find(pc);
+		if (dh) {
+			if (l) {
+				AcquireSRWLockExclusive(&jit_lock);
+				if (!l->from->dead && !l->to && l->target == pc)
+					link_to_host(l, dh, NULL);
+				ReleaseSRWLockExclusive(&jit_lock);
+			} else {
+				j->jc[pc >> 2 & (A64_JC_N - 1)].host = (u64)(uintptr_t)dh;
+				__atomic_store_n(&j->jc[pc >> 2 & (A64_JC_N - 1)].pc, pc, __ATOMIC_RELEASE);
+			}
+			return dh;
+		}
+	}
 	AcquireSRWLockShared(&jit_lock);
 	struct jent *e = ent_find(pc);
 	if (e)
@@ -3014,14 +3274,14 @@ static __attribute__((used)) u8 *jit_resolve_call(struct a64_jthr *j, const u8 *
 /* 共通の部分 S_stopk から: data (めったに通らない所の call の後ろ) の命令の数とブロックの pc から、続ける pc を cpu.pc に入れる */
 static __attribute__((used)) void jit_stopk(struct a64_jthr *j, const u8 *data)
 {
-	const struct jblk *b = blk_at(data);
+	struct jloc loc;
 	i32 d;
 	memcpy(&d, data, 4);
-	if (!b) {
+	if (!jit_loc_at(data, &loc)) {
 		fprintf(stderr, "a64jit: 止まる所のブロックが見つからない (%p)\n", (const void *)data);
 		abort();
 	}
-	j->cpu.pc = b->pc + (u64)((i64)d * 4);
+	j->cpu.pc = loc.pc + (u64)((i64)d * 4);
 }
 
 void a64_jit_abandon(struct a64_jthr *j)
@@ -3052,7 +3312,8 @@ enum a64_stop a64_jit_run(struct a64_jthr *j)
 		return A64_ALIGN;
 	if (*j->stop)
 		return A64_LIMIT;
-	u8 *h = find(j, c->pc, NULL);
+	const u32 jci = (u32)(c->pc >> 2) & (A64_JC_N - 1);
+	u8 *h = j->jc[jci].pc == c->pc ? (u8 *)(uintptr_t)j->jc[jci].host : find(j, c->pc, NULL);
 	if (!h)
 		return a64_run(c, 4096);
 	j->jf = to_jf(c->nzcv);
@@ -3077,20 +3338,18 @@ int a64_jit_fault(struct a64_jthr *j, const void *context)
 	const u8 *rip = (const u8 *)(uintptr_t)x->Rip;
 	c->nzcv = to_nzcv(j->jf);
 	c->fpsr |= mx_sticky(x->MxCsr);
-	if (rip < jit_stubs_end || rip >= jit_end)
+	struct jloc loc;
+	if (!jit_loc_at(rip, &loc))
 		return 0; /* 共通の部分から呼んだ関数の中: cpu は揃っている */
-	const struct jblk *b = blk_at(rip);
-	if (!b)
-		return 0;
-	u32 off = (u32)(rip - b->host), at = 0, k = 0, form = 0;
-	struct jmit mp = {b->map, 0};
-	for (; k < b->n; k++) {
+	u32 off = (u32)(rip - loc.host), at = 0, k = 0, form = 0;
+	struct jmit mp = {(u8 *)(uintptr_t)loc.map, 0};
+	for (; k < loc.n; k++) {
 		u32 len = jmap_get(&mp, &form);
 		if (at + len > off)
 			break;
 		at += len;
 	}
-	if (k == b->n)
+	if (k == loc.n)
 		return 0;
 	u32 f = (u32)x->EFlags, cf = f & 1, pf = f >> 2 & 1, zf = f >> 6 & 1, jf = (f >> 7 & 1) << 15 | zf << 14 | (f >> 11 & 1);
 	switch (form) {
@@ -3099,7 +3358,7 @@ int a64_jit_fault(struct a64_jthr *j, const void *context)
 	case F_FPA: c->nzcv = to_nzcv(pf ? 1 : zf ? 0x4000 : cf ? 0x8100 : 0); break;
 	case F_FPB: c->nzcv = to_nzcv(pf ? 1 : zf ? 0x4000 : cf ? 0 : 0x8100); break;
 	}
-	c->pc = b->pc + 4ull * k;
+	c->pc = loc.pc + 4ull * k;
 	const DWORD64 *g = &x->Rax;
 	for (int r = 0; r < 32; r++) {
 		if (gmap[r] >= 0)
@@ -3122,27 +3381,25 @@ int a64_jit_priv(struct a64_jthr *j, void *context)
 	 * 3. BRK / UDF の代わりの 1 バイト (JTRAP)。その命令のコードの終わりにある。メモリを触る命令のフォルトと同じに状態を揃えて、1 命令をインタプリタに渡す
 	 */
 	static const u8 full[6] = {0x0f, 0xba, 0xe4, RAS_BIT, 0x70 | CC_AE, 0xfc};
-	if (!j->in_jit || rip < jit_stubs_end || rip >= jit_end)
+	struct jloc loc;
+	if (!j->in_jit || !jit_loc_at(rip, &loc))
 		return 0;
-	/* 2 バイト前から見比べるのは 1 だけ (2 と 3 は、コードの置き場の頭のブロックの頭の命令でもありうる。前はここで断っていた) */
-	const int ras = rip >= jit_stubs_end + 2 && rip + 4 <= jit_end && !memcmp(rip - 2, full, 6);
+	/* 2 バイト前から見比べるのは 1 だけ (2 と 3 は、ブロックの頭の命令でもありうる) */
+	const int ras = rip >= loc.host + 2 && rip + 4 <= loc.host + loc.size && !memcmp(rip - 2, full, 6);
 	if (!ras && *rip != JLAND_DEAD && *rip != JTRAP)
 		return 0;
 	/* どの命令か (a64_jit_fault と同じ引き方)。end は、その命令のコードの終わり */
-	const struct jblk *b = blk_at(rip);
-	if (!b)
-		return 0;
-	u32 off = (u32)(rip - b->host), end = 0, k = 0, form = 0;
-	struct jmit mp = {b->map, 0};
-	for (; k < b->n; k++) {
+	u32 off = (u32)(rip - loc.host), end = 0, k = 0, form = 0;
+	struct jmit mp = {(u8 *)(uintptr_t)loc.map, 0};
+	for (; k < loc.n; k++) {
 		end += jmap_get(&mp, &form);
 		if (end > off)
 			break;
 	}
-	if (k == b->n)
+	if (k == loc.n)
 		return 0;
 	if (ras) { /* その命令の pc を rax に入れて S_stop へ: レジスタを cpu に揃えて A64_LIMIT で抜け、同じ命令から入り直す */
-		x->Rax = b->pc + 4ull * k;
+		x->Rax = loc.pc + 4ull * k;
 		x->Rip = (u64)(uintptr_t)S_stop;
 		a64_jstat.rasfull++;
 		return 1;
@@ -3159,7 +3416,7 @@ int a64_jit_priv(struct a64_jthr *j, void *context)
 		return 0;
 	/* pop の代わりに積んだ戻り番地を捨て、次の命令の pc を rax に入れて S_miss へ (続きを探して、新しいコードで走る) */
 	x->Rsp += 8;
-	x->Rax = b->pc + 4ull * (k + 1);
+	x->Rax = loc.pc + 4ull * (k + 1);
 	x->Rip = (u64)(uintptr_t)S_miss;
 	a64_jstat.dead_ret++;
 	return 1;
@@ -3186,7 +3443,7 @@ u64 jit_stamp(void)
 	u64 h = 0xcbf29ce484222325ull;
 	for (const char *p = when; *p; p++)
 		h = (h ^ (u8)*p) * 0x100000001b3ull;
-	u8 *const s[] = {S_interp, S_interpf, S_link, S_miss, S_retmiss, S_retmiss30, S_stop, S_stopk, S_svc, jit_linkcall};
+	u8 *const s[] = {S_interp, S_interpf, S_link, S_miss, S_retmiss, S_retmiss30, S_stop, S_stopk, S_svc, jit_linkcall, S_callmiss};
 	for (size_t k = 0; k < sizeof s / sizeof *s; k++)
 		h = (h ^ (u64)(s[k] - jit_base)) * 0x100000001b3ull;
 	return h;
@@ -3350,6 +3607,14 @@ static void make_stubs(void)
 	x_movi(a, RDX, 0);
 	x_jmps(a, go);
 	a->p = (u8 *)(((uintptr_t)a->p + 15) & ~(uintptr_t)15);
+	S_callmiss = a->p; /* rax = 呼び先 (direct map で未結合の BL)。jc を引いて当たれば直に飛び、外れたら S_miss へ */
+	x_jcidx(a);
+	x_alu(a, W1, A_CMP, RAX, jc_opd(JC_PC));
+	u8 *cm = x_jshort(a, CC_NE);
+	x_op(a, 0, 0xff, 4, jc_opd(JC_HOST), 0);
+	x_here(a, cm);
+	x_jmps(a, S_miss);
+	a->p = (u8 *)(((uintptr_t)a->p + 15) & ~(uintptr_t)15);
 	S_tbi = a->p; /* a64_jit_tbi が例外から向ける。cpu は揃っている: 1 命令をインタプリタで進め、続きを探す */
 	x_lea(a, W1, RSP, Mem(RSP, -32));
 	call_c(a, (const void *)jit_stepf);
@@ -3363,6 +3628,18 @@ static void make_stubs(void)
 	if (a->over == 2)
 		abort();
 	jit_stubs_end = jit_ptr = (u8 *)(((uintptr_t)a->p + 63) & ~(uintptr_t)63);
+}
+void jit_island_emit(u8 *out)
+{
+	_Static_assert(sizeof pool_data == JIT_ISLAND_POOL, "pool_data size");
+	memset(out, 0xcc, JIT_ISLAND_SIZE);
+	memcpy(out, pool_data, sizeof pool_data);
+	for (int s = 0; s < JS_N; s++) {
+		struct as A = {.p = out + JIT_ISLAND_STUB(s), .start = out};
+		x_op(&A, 0, 0xff, 4, Mem(RBP, JO(stubs) + 8 * s), 0);
+		if (A.p - (out + JIT_ISLAND_STUB(s)) > 8)
+			abort();
+	}
 }
 
 int a64_jit_init(u64 hint, size_t size)
@@ -3414,6 +3691,7 @@ void a64_jit_thread(struct a64_jthr *j, const volatile int32_t *stop)
 	for (int k = 0; k < A64_JC_N; k++)
 		j->jc[k].pc = 1;
 	bbase_set(j);
+	stubs_set(j);
 	if (!j->listed) {
 		j->listed = 1;
 		j->next = threads;
@@ -3472,15 +3750,36 @@ int a64_jit_rewind(int keep)
 	keep = keep && !keep0.broken;
 	if (keep) {
 #define NEWER(p) ((const u8 *)(p) >= keep0.meta)
-		/* 表も一覧も頭に足していくので、新しいものは頭に固まっている */
-		for (u32 h = 0; h < ENT_N; h++)
-			while (ents[h] && NEWER(ents[h]))
-				ents[h] = ents[h]->next;
-		for (u32 h = 0; h < PG_N; h++)
-			while (pgs[h] && NEWER(pgs[h]))
-				pgs[h] = pgs[h]->next;
-		while (jit_pages && NEWER(jit_pages))
-			jit_pages = jit_pages->all;
+		/* 表も一覧も頭に足していくので、新しいものは頭に固まっている。増えたブロックが少なければ触った桶だけを戻す */
+		if (nblk - keep0.nblk <= 2048) {
+			for (size_t i = keep0.nblk; i < nblk; i++) {
+				const struct jblk *b = blks[i];
+				for (u32 k = 0; k < b->n; k++)
+					if (b->ent[k >> 3] >> (k & 7) & 1) {
+						u32 h = hent(b->pc + 4ull * k);
+						while (ents[h] && NEWER(ents[h]))
+							ents[h] = ents[h]->next;
+					}
+			}
+			while (jit_pages && NEWER(jit_pages)) {
+				u64 base = jit_pages->base;
+				u32 h = (u32)((base >> 12) * 0x9e3779b97f4a7c15ull >> 52);
+				while (pgs[h] && NEWER(pgs[h]))
+					pgs[h] = pgs[h]->next;
+				regs[base >> 21 & (REG_N - 1)] = 0;
+				jit_pages = jit_pages->all;
+			}
+		} else {
+			for (u32 h = 0; h < ENT_N; h++)
+				while (ents[h] && NEWER(ents[h]))
+					ents[h] = ents[h]->next;
+			for (u32 h = 0; h < PG_N; h++)
+				while (pgs[h] && NEWER(pgs[h]))
+					pgs[h] = pgs[h]->next;
+			while (jit_pages && NEWER(jit_pages))
+				jit_pages = jit_pages->all;
+			memset((void *)(uintptr_t)regs, 0, sizeof regs);
+		}
 		for (struct jpage *p = jit_pages; p; p = p->all) {
 			while (p->first && NEWER(p->first))
 				p->first = p->first->page_next;
@@ -3508,13 +3807,13 @@ int a64_jit_rewind(int keep)
 	} else {
 		memset(ents, 0, ENT_N * sizeof *ents);
 		memset(pgs, 0, PG_N * sizeof *pgs);
+		memset((void *)(uintptr_t)regs, 0, sizeof regs);
 		jit_pages = NULL;
 		nblk = 0;
 		jit_ptr = jit_stubs_end;
 		meta_ptr = meta_keep;
 		a64_jstat = (struct a64_jstat){0};
 	}
-	memset((void *)(uintptr_t)regs, 0, sizeof regs);
 	for (struct jpage *p = jit_pages; p; p = p->all)
 		regs[p->base >> 21 & (REG_N - 1)] = 1;
 	threads = NULL;
@@ -3555,8 +3854,13 @@ void a64_jit_print(void *file)
 	fprintf(f, "a64jit: AOT: ページ %llu、ブロック %llu、無かったページ %llu、書いたページ %llu、%.2f ms、前もって入れたページ %llu (状態 %ld)\n", (unsigned long long)s->aot_pages,
 		(unsigned long long)s->aot_blocks, (unsigned long long)s->aot_miss, (unsigned long long)s->aot_saved, (double)s->aot_tsc / 3.9e6,
 		(unsigned long long)s->hot_pages, a64_hot_state);
-	if (a64_dsc_why)
-		fprintf(f, "a64jit: 共有キャッシュの分のファイル: %s、ページ %llu、実行中に足したブロック %llu\n", a64_dsc_why, (unsigned long long)s->dsc_pages, (unsigned long long)s->dsc_added);
+	if (a64_dsc_why) {
+		fprintf(f, "a64jit: 共有キャッシュの分のファイル: %s、ページ %llu、実行中に足したブロック %llu", a64_dsc_why, (unsigned long long)s->dsc_pages,
+			(unsigned long long)s->dsc_added);
+		if (s->dmap_hits)
+			fprintf(f, "、direct map 引いた %llu", (unsigned long long)s->dmap_hits);
+		fprintf(f, "\n");
+	}
 	for (int k = 0; a64_jit_count && k < 40; k++) {
 		int best = -1;
 		for (int h = 0; h < 4096; h++)
@@ -3575,11 +3879,11 @@ int a64_jit_where(const void *rip, struct a64_where *w)
 {
 	const u8 *h = rip;
 	memset(w, 0, sizeof *w);
-	if (!jit_base || h < jit_base || h >= jit_end)
+	if (!jit_base)
 		return 0;
-	if (h < jit_stubs_end) {
-		static const char *const nm[] = {"enter", "interp", "interpf", "link", "miss", "retmiss", "retmiss30", "stop", "stopk", "svc", "tbi", "linkcall"};
-		u8 *const s[] = {S_enter, S_interp, S_interpf, S_link, S_miss, S_retmiss, S_retmiss30, S_stop, S_stopk, S_svc, S_tbi, jit_linkcall};
+	if (h >= jit_base && h < jit_stubs_end) {
+		static const char *const nm[] = {"enter", "interp", "interpf", "link", "miss", "retmiss", "retmiss30", "stop", "stopk", "svc", "tbi", "linkcall", "callmiss"};
+		u8 *const s[] = {S_enter, S_interp, S_interpf, S_link, S_miss, S_retmiss, S_retmiss30, S_stop, S_stopk, S_svc, S_tbi, jit_linkcall, S_callmiss};
 		const u8 *best = NULL;
 		w->stub = "pool";
 		for (size_t k = 0; k < sizeof s / sizeof *s; k++)
@@ -3588,24 +3892,24 @@ int a64_jit_where(const void *rip, struct a64_where *w)
 		return 2;
 	}
 	AcquireSRWLockShared(&jit_lock);
-	const struct jblk *b = blk_at(h);
+	struct jloc loc;
 	int r = 0;
-	if (b) {
-		u32 off = (u32)(h - b->host), at = 0, k = 0, form;
-		struct jmit mp = {b->map, 0};
-		for (; k < b->n; k++) {
+	if (jit_loc_at(h, &loc)) {
+		u32 off = (u32)(h - loc.host), at = 0, k = 0, form;
+		struct jmit mp = {(u8 *)(uintptr_t)loc.map, 0};
+		for (; k < loc.n; k++) {
 			u32 len = jmap_get(&mp, &form);
 			if (at + len > off)
 				break;
 			at += len;
 		}
-		w->bpc = b->pc;
-		w->pc = b->pc + 4ull * (k < b->n ? k : (u32)b->n - 1);
-		w->bhost = b->host;
-		w->bsize = b->size;
-		w->n = b->n;
+		w->bpc = loc.pc;
+		w->pc = loc.pc + 4ull * (k < loc.n ? k : (u32)loc.n - 1);
+		w->bhost = loc.host;
+		w->bsize = loc.size;
+		w->n = loc.n;
 		w->off = off;
-		w->dsc = jit_bbase && b->pc - jit_bbase < jit_bspan;
+		w->dsc = loc.dmap || (jit_bbase && loc.pc - jit_bbase < jit_bspan);
 		r = 1;
 	}
 	ReleaseSRWLockShared(&jit_lock);
@@ -3614,12 +3918,12 @@ int a64_jit_where(const void *rip, struct a64_where *w)
 u32 a64_jit_imap(const u8 *bhost, u32 *off, u32 max)
 {
 	AcquireSRWLockShared(&jit_lock);
-	const struct jblk *b = blk_at(bhost);
+	struct jloc loc;
 	u32 n = 0;
-	if (b && b->host == bhost && b->n < max) {
-		struct jmit mp = {b->map, 0};
+	if (jit_loc_at(bhost, &loc) && loc.host == bhost && loc.n < max) {
+		struct jmit mp = {(u8 *)(uintptr_t)loc.map, 0};
 		u32 at = 0, form;
-		for (; n < b->n; n++) {
+		for (; n < loc.n; n++) {
 			off[n] = at;
 			at += jmap_get(&mp, &form);
 		}

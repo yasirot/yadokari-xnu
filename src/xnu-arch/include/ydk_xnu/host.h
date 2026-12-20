@@ -410,6 +410,8 @@ struct ydk_host_ops {
 	 * - ushadow_sync_units: prof_place / hot_place の複数 2MB 単位を 1 回の host_call で一括確認・配置する
 	 */
 #define YDK_UMAP_F_PREFETCH 1u
+#define YDK_UMAP_F_ASYNC    2u /* 後ろのスレッドに積んで即戻る (同じ upid への順は守る。終わる前に SYNC を呼ぶ) */
+#define YDK_UMAP_F_SYNC     4u /* 残りを積んだ後、この upid の ASYNC が全部終わるまで待つ */
 	int32_t (YDK_SYSV *umap_batch)(int32_t upid, const struct ydk_umap_ent *ents, uint32_t n, uint32_t flags);
 	int32_t (YDK_SYSV *ushadow_sync_units)(const struct ydk_sh_units_req *req);
 	/*
@@ -434,6 +436,8 @@ struct ydk_host_ops {
 };
 
 /* 版 41: umap_batch の 1 項目 */
+#define YDK_UMAP_OP_MAP   0u
+#define YDK_UMAP_OP_UNMAP 1u /* pad に指定: va から size を uunmap する (pa / prot は無視) */
 struct ydk_umap_ent {
 	uint64_t va;
 	uint64_t pa;

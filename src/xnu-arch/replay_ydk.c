@@ -67,9 +67,14 @@ extern int ydk_proc_ppid(void *p);     /* threadname_ydk.c: p_ppid */
 extern int ydk_replay_sync_begin(pmap_t pmap);
 extern void ydk_replay_sync_flush(int slot, pmap_t pmap, uint64_t *vas, uint32_t n);
 extern void ydk_replay_sync_flush_ex(int slot, pmap_t pmap, uint64_t *vas, uint32_t n, int prefetch);
+extern int32_t ydk_replay_pipe_upid(pmap_t pmap);
+extern void ydk_replay_pipe_add(pmap_t pmap, int32_t upid, uint64_t va, struct ydk_umap_ent *buf, uint32_t *nbuf, uint32_t thresh, int *pushed);
+extern void ydk_replay_pipe_finish(int slot, pmap_t pmap, int32_t upid, struct ydk_umap_ent *buf, uint32_t nbuf, int pushed, int prefetch);
 extern void ydk_shadow_covers_batch(pmap_t pmap, const uint64_t *va_fl, uint32_t n, uint8_t *out);
 extern void ydk_tl_note(char kind, uint64_t a, uint64_t b); /* user_ydk.c: 調べの時系列 (ydk_tl の時だけ) */
 extern int ydk_tl_active(void);
+extern bool ydk_a64_self(void);
+extern int ydk_a64_fast_on(void);
 
 #define RP_CAP 384          /* 1 プロセスで覚えるフォルト */
 #define RP_SLOTS 64         /* 同時に記録するプロセス */
@@ -185,6 +190,7 @@ static uint32_t rp_probe = RP_PROBE; /* 確かめの回の間隔 (起動の引�
  */
 #define RP_GROW_MAX 16
 static int rp_grow;
+static int rp_pipe; /* 起動の引数 ydk_fork_pipe (既定 0): 1 で fork_start、2 で attach も vm_fault と umap_batch を並列化 */
 static uint64_t rec_abs;
 
 static bool
@@ -301,9 +307,20 @@ enabled(void)
 		(void)PE_parse_boot_argn("ydk_srreplay_probe", &pr, sizeof(pr));
 		rp_probe = pr > 0 ? pr : RP_PROBE;
 		(void)PE_parse_boot_argn("ydk_srreplay_grow", &rp_grow, sizeof(rp_grow));
+		(void)PE_parse_boot_argn("ydk_fork_pipe", &rp_pipe, sizeof(rp_pipe));
 		rp_on = v;
 	}
 	return rp_on > 0;
+}
+
+int ydk_replay_pipe_on(void);
+int
+ydk_replay_pipe_on(void)
+{
+	if (rp_on < 0) {
+		(void)enabled();
+	}
+	return rp_pipe;
 }
 
 /* 錠の中で: スロットの記録を名前の表に入れ、スロットを空ける */
@@ -496,7 +513,15 @@ ydk_replay_attach(task_t task)
 		}
 	}
 	int dslot = ydk_replay_sync_begin(pmap);
-	uint64_t done[RP_CAP + 1];
+	int use_pipe = rp_pipe >= 2 && dslot >= 0;
+	int32_t pipe_upid = use_pipe ? ydk_replay_pipe_upid(pmap) : 0;
+	if (pipe_upid <= 0) {
+		use_pipe = 0;
+	}
+	struct ydk_umap_ent pbuf[16];
+	uint32_t pnbuf = 0;
+	int ppushed = 0;
+	uint64_t done[RP_CAP + 3];
 	uint32_t ndone = 0;
 	for (uint32_t i = 0; i < n; i++) {
 		uint64_t a = va[i] & ~(uint64_t)PAGE_MASK, fl = va[i] & PAGE_MASK;
@@ -514,7 +539,9 @@ ydk_replay_attach(task_t task)
 		vm_prot_t prot = VM_PROT_READ | ((fl & RP_W) ? VM_PROT_WRITE : 0) | ((fl & RP_X) ? VM_PROT_EXECUTE : 0);
 		if (vm_fault(map, a, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
 			__atomic_fetch_add(&st.pages, 1, __ATOMIC_RELAXED);
-			if (ndone < RP_CAP) {
+			if (use_pipe) {
+				ydk_replay_pipe_add(pmap, pipe_upid, a, pbuf, &pnbuf, 4, &ppushed);
+			} else if (ndone < RP_CAP) {
 				done[ndone++] = a;
 			}
 		} else {
@@ -524,9 +551,17 @@ ydk_replay_attach(task_t task)
 	/* commpage (0x7fffffe00000) も同じ一括同期に乗せる (12-14) */
 	if (!mapped_enough(pmap, 0x00007FFFFFE00000ull, 0) &&
 	    vm_fault(map, 0x00007FFFFFE00000ull, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
-		done[ndone++] = 0x00007FFFFFE00000ull;
+		if (use_pipe) {
+			ydk_replay_pipe_add(pmap, pipe_upid, 0x00007FFFFFE00000ull, pbuf, &pnbuf, 16, &ppushed);
+		} else {
+			done[ndone++] = 0x00007FFFFFE00000ull;
+		}
 	}
-	ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 1);
+	if (use_pipe) {
+		ydk_replay_pipe_finish(dslot, pmap, pipe_upid, pbuf, pnbuf, ppushed, 1);
+	} else {
+		ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 1);
+	}
 }
 
 /* --- ファイルのページ (ydk_srreplay_file=1) --- */
@@ -613,7 +648,7 @@ file_replay(task_t task, vm_map_t map, const struct fp_ent *pl, uint32_t n, bool
 	memset(hit, 0, sizeof(hit));
 	extern int ydk_execband_pa(uint64_t pa);
 	int dslot = ydk_replay_sync_begin(pmap);
-	uint64_t done[FP_CAP + 512];
+	uint64_t done[FP_CAP + 514];
 	uint32_t ndone = 0;
 	uint64_t off = 0;
 	for (int r = 0; r < FP_REGIONS; r++) {
@@ -744,6 +779,15 @@ file_replay(task_t task, vm_map_t map, const struct fp_ent *pl, uint32_t n, bool
 	if (!mapped_enough(pmap, 0x00007FFFFFE00000ull, 0) &&
 	    vm_fault(map, 0x00007FFFFFE00000ull, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
 		done[ndone++] = 0x00007FFFFFE00000ull;
+	}
+	if (ydk_a64_fast_on() && ydk_a64_self()) {
+		static const uint64_t a64_cp[2] = { 0x0000000FFFFFC000ull, 0x0000000FFFFF4000ull };
+		for (int ci = 0; ci < 2; ci++) {
+			if (!mapped_enough(pmap, a64_cp[ci], 0) &&
+			    vm_fault(map, a64_cp[ci], VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
+				done[ndone++] = a64_cp[ci];
+			}
+		}
 	}
 	ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 0);
 }
@@ -993,7 +1037,15 @@ fork_start(task_t task, int32_t ppid)
 		ydk_shadow_covers_batch(pmap, va, n, sh_cov);
 	}
 	int dslot = ydk_replay_sync_begin(pmap);
-	uint64_t done[RP_CAP + 1];
+	int use_pipe = rp_pipe >= 1 && dslot >= 0;
+	int32_t pipe_upid = use_pipe ? ydk_replay_pipe_upid(pmap) : 0;
+	if (pipe_upid <= 0) {
+		use_pipe = 0;
+	}
+	struct ydk_umap_ent pbuf[16];
+	uint32_t pnbuf = 0;
+	int ppushed = 0;
+	uint64_t done[RP_CAP + 3];
 	uint32_t ndone = 0;
 	ydk_tl_note('j', n, 0); /* 調べの時系列: vm_fault の前 (tlfork.py の X → j → k → x) */
 	uint64_t vme_lo = 0, vme_hi = 0;
@@ -1038,6 +1090,9 @@ fork_start(task_t task, int32_t ppid)
 		}
 		if (kr == KERN_SUCCESS) {
 			__atomic_fetch_add(&st.kpages, 1, __ATOMIC_RELAXED);
+			if (use_pipe) {
+				ydk_replay_pipe_add(pmap, pipe_upid, a, pbuf, &pnbuf, 4, &ppushed);
+			}
 			if (ndone < RP_CAP) {
 				done[ndone++] = a;
 			}
@@ -1048,7 +1103,22 @@ fork_start(task_t task, int32_t ppid)
 	/* fork の子も commpage (0x7fffffe00000) を必ず読むので先に置く (12-14) */
 	if (!mapped_enough(pmap, 0x00007FFFFFE00000ull, 0) &&
 	    vm_fault(map, 0x00007FFFFFE00000ull, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
+		if (use_pipe) {
+			ydk_replay_pipe_add(pmap, pipe_upid, 0x00007FFFFFE00000ull, pbuf, &pnbuf, 16, &ppushed);
+		}
 		done[ndone++] = 0x00007FFFFFE00000ull;
+	}
+	if (ydk_a64_fast_on() && ydk_a64_self()) {
+		static const uint64_t a64_cp[2] = { 0x0000000FFFFFC000ull, 0x0000000FFFFF4000ull };
+		for (int ci = 0; ci < 2; ci++) {
+			if (!mapped_enough(pmap, a64_cp[ci], 0) &&
+			    vm_fault(map, a64_cp[ci], VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
+				if (use_pipe) {
+					ydk_replay_pipe_add(pmap, pipe_upid, a64_cp[ci], pbuf, &pnbuf, 16, &ppushed);
+				}
+				done[ndone++] = a64_cp[ci];
+			}
+		}
 	}
 	/*
 	 * 調べの時系列: vm_fault を終えてホストへまとめて置く前。b = 書きで解いたページ << 32 | 64KB の塊の数
@@ -1074,7 +1144,11 @@ fork_start(task_t task, int32_t ppid)
 		kinfo = ((uint64_t)nw << 32) | nblk;
 	}
 	ydk_tl_note('k', ndone, kinfo);
-	ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 1);
+	if (use_pipe) {
+		ydk_replay_pipe_finish(dslot, pmap, pipe_upid, pbuf, pnbuf, ppushed, 1);
+	} else {
+		ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 1);
+	}
 }
 
 /* フォルトの道から: 記録中の fork の子のフォルト (番地を全部)。記録中の子なら 1 */

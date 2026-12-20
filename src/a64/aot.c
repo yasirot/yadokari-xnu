@@ -46,11 +46,62 @@ typedef PVOID(WINAPI *mv3_t)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULON
 #define HEAD ((const struct head *)(const void *)view)
 #define SLOT ((const struct slot *)(const void *)(view + 4096))
 
-static const u8 *dview; /* 共有キャッシュの分のファイル (読む側) */
-static int dsc_writing;  /* 同じく、作っている最中 (a64_dsc_create から a64_dsc_finish まで) */
+static const u8 *dview; /* 共有キャッシュの分のファイル (読む側。YA64DSC9 または direct map の YA64DMA1) */
+static u64 dview_size, dsc_va; /* dsc_va: このプロセスの共有キャッシュの頭 */
+static int dsc_writing;  /* 同じく、作っている最中 (a64_dsc_create / a64_dmap_create から finish まで) */
+static int dmap_want;    /* 1: direct map を使う (YDK_A64_DMAP=1) */
+static int dmap_on;      /* 1: dview が direct map のファイル (PAGE_EXECUTE_READ) */
+static volatile int dmap_dead; /* 1: direct map 対象のページが書き換わった (このプロセスでは使わない) */
+static u64 dmap_code_lo, dmap_code_hi;
+static const struct dmrev *dmap_rev;
+static const u32 *dmap_index;
+static u32 dmap_nrev, dmap_npages;
+/* 単体バイナリ (dyld 等) 用の direct map スロット (jit_base + 76 GB に写し、recycle で保持して bin_va だけ替える) */
+static const u8 *bview;
+static u64 bview_size, bin_va;
+static u8 bin_uuid[16];
+static int bmap_on;
+static volatile int bmap_dead;
+static u64 bmap_code_lo, bmap_code_hi;
+static const struct dmrev *bmap_rev;
+static const u32 *bmap_index;
+static u32 bmap_nrev, bmap_npages;
+static u64 bin_entry_off, bin_entry_sig;
+static int bin_scanned;
+#define DMHEAD ((const struct dmhead *)(const void *)dview)
 int a64_aot_on(void)
 {
-	return view != NULL || dview != NULL || dsc_writing;
+	return view != NULL || dview != NULL || bview != NULL || dsc_writing;
+}
+void a64_dmap_mode(int on)
+{
+	dmap_want = on != 0;
+}
+static inline int dmap_dsc_active(void)
+{
+	return dmap_on && !__atomic_load_n(&dmap_dead, __ATOMIC_ACQUIRE);
+}
+int a64_dmap_bin_active(void)
+{
+	return bmap_on && bin_va && !__atomic_load_n(&bmap_dead, __ATOMIC_ACQUIRE);
+}
+int a64_dmap_active(void)
+{
+	return dmap_dsc_active() || a64_dmap_bin_active();
+}
+static int dmap_has_page(u64 base)
+{
+	if (dmap_on && dview && base >= dsc_va) {
+		const u64 pg = (base - dsc_va) >> 12;
+		if (pg < dmap_npages && dmap_index[pg])
+			return 1;
+	}
+	if (bmap_on && bview && bin_va && base >= bin_va) {
+		const u64 pg = (base - bin_va) >> 12;
+		if (pg < bmap_npages && bmap_index[pg])
+			return 1;
+	}
+	return 0;
 }
 
 /* 表の場所。hash の欄か、空きの欄。無ければ -1 */
@@ -228,7 +279,6 @@ static int load_chunk(struct jpage *pg, const struct chunk *c)
 
 /* --- 共有キャッシュの分のファイル (aot_file.h の dhead)。読むだけ --- */
 static char dsc_dir[MAX_PATH];
-static u64 dview_size, dsc_va; /* dsc_va: このプロセスの共有キャッシュの頭 */
 static u8 dsc_uuid[16];
 volatile long a64_dsc_state; /* 1: 置き場は決まっているが、まだ開いていない (find が a64_dsc_probe を呼ぶ) */
 const char *a64_dsc_why;
@@ -320,13 +370,386 @@ static int dsc_attach_uuid(u64 va, const u8 *uuid)
 	int n = snprintf(path, sizeof path, "%s\\", dsc_dir);
 	for (int k = 0; k < 16; k++)
 		n += snprintf(path + n, sizeof path - (size_t)n, "%02x", uuid[k]);
+	if (dmap_want) {
+		snprintf(path + n, sizeof path - (size_t)n, ".dmaot");
+		if (a64_dmap_attach(path, va, uuid))
+			return 1;
+	}
 	snprintf(path + n, sizeof path - (size_t)n, ".aot");
 	return a64_dsc_attach(path, va, uuid);
+}
+/* direct map 用のファイル (<UUID>.dmaot) を PAGE_EXECUTE_READ で直に写す */
+int a64_dmap_attach(const char *path, u64 va, const u8 *uuid)
+{
+	if (dmap_on && dview && dsc_va == va && !memcmp(dsc_uuid, uuid, 16)) {
+		__atomic_store_n(&dmap_dead, 0, __ATOMIC_RELEASE);
+		return 1;
+	}
+	if (!jit_base)
+		return 0;
+	if (jit_bbase && jit_bbase != va) {
+		a64_dsc_why = "共有キャッシュの番地が前と違う (基点を替えられない)";
+		return 0;
+	}
+	if (dview) {
+		AcquireSRWLockExclusive(&jit_lock);
+		dview = NULL;
+		dmap_on = 0;
+		ReleaseSRWLockExclusive(&jit_lock);
+	}
+	HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) {
+		a64_dsc_why = "この共有キャッシュ (UUID) の direct map ファイルが無い";
+		return 0;
+	}
+	LARGE_INTEGER z;
+	HANDLE m = GetFileSizeEx(f, &z) && z.QuadPart >= (LONGLONG)DSC_INDEX ? CreateFileMappingA(f, NULL, PAGE_EXECUTE_READ, 0, 0, NULL) : NULL;
+	const u8 *v = m ? MapViewOfFileEx(m, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0, jit_base + ((size_t)16 << 30)) : NULL;
+	if (m && !v && (u64)z.QuadPart <= (32ull << 30))
+		v = MapViewOfFileEx(m, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0, jit_base + ((size_t)48 << 30));
+	if (m)
+		CloseHandle(m);
+	CloseHandle(f);
+	const struct dmhead *h = (const struct dmhead *)(const void *)v;
+	if (!v || h->magic != DMAP_MAGIC || h->kind != 0 || h->stamp != jit_stamp() || h->feat != (u32)jit_feat || memcmp(h->uuid, uuid, 16) || h->used > (u64)z.QuadPart ||
+	    dsc_data(h->npages) > h->code_lo || h->code_lo > h->code_hi || h->rev_off < h->code_hi || h->rev_off + 8ull * h->nrev > h->used) {
+		a64_dsc_why = !v ? "direct map を写せない" : h->magic != DMAP_MAGIC ? "direct map の形が違うか、作りかけ" :
+			h->stamp != jit_stamp() || h->feat != (u32)jit_feat ? "変換器が違う (作り直しが要る)" :
+			memcmp(h->uuid, uuid, 16) ? "UUID が違う" : "大きさが合わない";
+		if (v)
+			UnmapViewOfFile(v);
+		return 0;
+	}
+	a64_dsc_why = "direct map で開いた";
+	a64_jit_bbase(va, jit_bemit);
+	const int first = !jit_bspan;
+	if (first) /* dmap_on を立てる前に、開く前に範囲内で変換した古いブロックを捨てる */
+		a64_jit_inval(va, (u64)h->npages << 12);
+	AcquireSRWLockExclusive(&jit_lock);
+	dview = v;
+	dview_size = h->used;
+	dsc_va = va;
+	memcpy(dsc_uuid, uuid, 16);
+	dmap_npages = h->npages;
+	dmap_nrev = h->nrev;
+	dmap_index = (const u32 *)(const void *)(v + DSC_INDEX);
+	dmap_rev = (const struct dmrev *)(const void *)(v + h->rev_off);
+	dmap_code_lo = (u64)(uintptr_t)(v + h->code_lo);
+	dmap_code_hi = (u64)(uintptr_t)(v + h->code_hi);
+	__atomic_store_n(&dmap_dead, 0, __ATOMIC_RELEASE);
+	dmap_on = 1;
+	if (((u64)h->npages << 12) > jit_bspan)
+		jit_bspan = (u64)h->npages << 12;
+	ReleaseSRWLockExclusive(&jit_lock);
+	InterlockedExchange(&a64_dsc_state, 0);
+	return 1;
+}
+/* dsc_dir 内の kind==2 (dyld 等) の .dmaot を 1 つだけ先に写しておく (作り置きの ydkproc や初回 probe で使用) */
+static void dmap_bin_warm(void)
+{
+	if (bin_scanned || !dmap_want || !dsc_dir[0] || !jit_base || bmap_on)
+		return;
+	bin_scanned = 1;
+	char pat[MAX_PATH + 32], path[MAX_PATH * 2 + 4];
+	snprintf(pat, sizeof pat, "%s\\*.dmaot", dsc_dir);
+	WIN32_FIND_DATAA fd;
+	HANDLE fh2 = FindFirstFileA(pat, &fd);
+	if (fh2 == INVALID_HANDLE_VALUE)
+		return;
+	do {
+		if (fd.nFileSizeHigh || fd.nFileSizeLow > (64u << 20))
+			continue; /* 64 MB 超は DSC 本体なので飛ばす */
+		snprintf(path, sizeof path, "%s\\%s", dsc_dir, fd.cFileName);
+		HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+		if (f == INVALID_HANDLE_VALUE)
+			continue;
+		struct dmhead hd = {0};
+		DWORD got = 0;
+		const int ok = ReadFile(f, &hd, sizeof hd, &got, NULL) && got == sizeof hd && hd.magic == DMAP_MAGIC && hd.kind == 2 &&
+			       hd.stamp == jit_stamp() && hd.feat == (u32)jit_feat && hd.entry_sig;
+		if (!ok) {
+			CloseHandle(f);
+			continue;
+		}
+		LARGE_INTEGER z;
+		HANDLE m = GetFileSizeEx(f, &z) && hd.used <= (u64)z.QuadPart && dsc_data(hd.npages) <= hd.code_lo && hd.code_lo <= hd.code_hi &&
+			   hd.rev_off >= hd.code_hi && hd.rev_off + 8ull * hd.nrev <= hd.used ? CreateFileMappingA(f, NULL, PAGE_EXECUTE_READ, 0, 0, NULL) : NULL;
+		const u8 *v = m ? MapViewOfFileEx(m, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0, jit_base + ((size_t)76 << 30)) : NULL;
+		if (m)
+			CloseHandle(m);
+		CloseHandle(f);
+		if (v) {
+			AcquireSRWLockExclusive(&jit_lock);
+			bview = v;
+			bview_size = hd.used;
+			bin_va = 0;
+			memcpy(bin_uuid, hd.uuid, 16);
+			bmap_npages = hd.npages;
+			bmap_nrev = hd.nrev;
+			bmap_index = (const u32 *)(const void *)(v + DSC_INDEX);
+			bmap_rev = (const struct dmrev *)(const void *)(v + hd.rev_off);
+			bmap_code_lo = (u64)(uintptr_t)(v + hd.code_lo);
+			bmap_code_hi = (u64)(uintptr_t)(v + hd.code_hi);
+			bin_entry_off = hd.entry_off;
+			bin_entry_sig = hd.entry_sig;
+			__atomic_store_n(&bmap_dead, 0, __ATOMIC_RELEASE);
+			bmap_on = 1;
+			ReleaseSRWLockExclusive(&jit_lock);
+			break;
+		}
+	} while (FindNextFileA(fh2, &fd));
+	FindClose(fh2);
+}
+/* 単体バイナリ (dyld 等) の direct map ファイル (<UUID>.dmaot、kind==2) を PAGE_EXECUTE_READ で jit_base + 76 GB に写す */
+int a64_dmap_bin_attach(const char *path, u64 va, const u8 *uuid)
+{
+	if (!jit_base || !va)
+		return 0;
+	if (bmap_on && bview && !memcmp(bin_uuid, uuid, 16)) {
+		bin_va = va;
+		a64_jit_bbase_bin(va);
+		__atomic_store_n(&bmap_dead, 0, __ATOMIC_RELEASE);
+		return 1;
+	}
+	HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE)
+		return 0;
+	LARGE_INTEGER z;
+	HANDLE m = GetFileSizeEx(f, &z) && z.QuadPart >= (LONGLONG)DSC_INDEX ? CreateFileMappingA(f, NULL, PAGE_EXECUTE_READ, 0, 0, NULL) : NULL;
+	const u8 *v = m && (u64)z.QuadPart <= (4ull << 30) ? MapViewOfFileEx(m, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0, jit_base + ((size_t)76 << 30)) : NULL;
+	if (m)
+		CloseHandle(m);
+	CloseHandle(f);
+	const struct dmhead *h = (const struct dmhead *)(const void *)v;
+	if (!v || h->magic != DMAP_MAGIC || h->kind != 2 || h->stamp != jit_stamp() || h->feat != (u32)jit_feat || memcmp(h->uuid, uuid, 16) || h->used > (u64)z.QuadPart ||
+	    dsc_data(h->npages) > h->code_lo || h->code_lo > h->code_hi || h->rev_off < h->code_hi || h->rev_off + 8ull * h->nrev > h->used) {
+		if (v)
+			UnmapViewOfFile(v);
+		return 0;
+	}
+	a64_jit_bbase_bin(va);
+	AcquireSRWLockExclusive(&jit_lock);
+	bview = v;
+	bview_size = h->used;
+	bin_va = va;
+	memcpy(bin_uuid, uuid, 16);
+	bmap_npages = h->npages;
+	bmap_nrev = h->nrev;
+	bmap_index = (const u32 *)(const void *)(v + DSC_INDEX);
+	bmap_rev = (const struct dmrev *)(const void *)(v + h->rev_off);
+	bmap_code_lo = (u64)(uintptr_t)(v + h->code_lo);
+	bmap_code_hi = (u64)(uintptr_t)(v + h->code_hi);
+	bin_entry_off = h->entry_off;
+	bin_entry_sig = h->entry_sig;
+	__atomic_store_n(&bmap_dead, 0, __ATOMIC_RELEASE);
+	bmap_on = 1;
+	ReleaseSRWLockExclusive(&jit_lock);
+	return 1;
+}
+/* Mach-O ヘッダ va が arm64 MH_DYLINKER で LC_UUID を持てば、対応する <UUID>.dmaot を結び付ける */
+static int dmap_bin_try_mh(u64 va)
+{
+	const u8 *mh = (const u8 *)(uintptr_t)va;
+	u32 magic, cpu, ftype, ncmds, scmds;
+	memcpy(&magic, mh, 4);
+	if (magic != 0xfeedfacfu)
+		return 0;
+	memcpy(&cpu, mh + 4, 4);
+	memcpy(&ftype, mh + 12, 4);
+	memcpy(&ncmds, mh + 16, 4);
+	memcpy(&scmds, mh + 20, 4);
+	if (cpu != 0x0100000cu || ftype != 7 || scmds > 4096 - 32)
+		return 0;
+	const u8 *lc = mh + 32, *end = lc + scmds;
+	for (u32 i = 0; i < ncmds && lc + 8 <= end; i++) {
+		u32 cmd, sz;
+		memcpy(&cmd, lc, 4);
+		memcpy(&sz, lc + 4, 4);
+		if (sz < 8 || lc + sz > end)
+			break;
+		if (cmd == 0x1bu && sz == 24) {
+			if (bmap_on && bview && !memcmp(bin_uuid, lc + 8, 16)) {
+				bin_va = va;
+				a64_jit_bbase_bin(va);
+				__atomic_store_n(&bmap_dead, 0, __ATOMIC_RELEASE);
+				return 1;
+			}
+			char path[MAX_PATH + 48];
+			int n = snprintf(path, sizeof path, "%s\\", dsc_dir);
+			for (int j = 0; j < 16; j++)
+				n += snprintf(path + n, sizeof path - (size_t)n, "%02x", lc[8 + j]);
+			snprintf(path + n, sizeof path - (size_t)n, ".dmaot");
+			return a64_dmap_bin_attach(path, va, lc + 8);
+		}
+		lc += sz;
+	}
+	return 0;
+}
+/* exec の先頭 pc (dyld の入口) から Mach-O ヘッダと LC_UUID を探し、対応する <UUID>.dmaot があれば直に写す */
+void a64_dmap_bin_probe(u64 pc)
+{
+	static int env = -1;
+	if (env < 0) {
+		const char *e = getenv("YDK_A64_DMAP_BIN");
+		env = !(e && e[0] == '0');
+	}
+	if (!env || !dmap_want || !dsc_dir[0] || pc < 0x100000000ull || (pc & 3))
+		return;
+	if (a64_dmap_bin_active() && pc >= bin_va && ((pc - bin_va) >> 12) < bmap_npages)
+		return;
+	dmap_bin_warm();
+	/* 既知のエントリ命令 8 B とオフセットが一致すれば、page 0 がまだ未マップでも安全に読んで UUID を確かめる */
+	if (bmap_on && bin_entry_sig && pc >= bin_entry_off && !((pc - bin_entry_off) & 0xfffull)) {
+		u64 sig = 0;
+		memcpy(&sig, (const void *)(uintptr_t)pc, 8);
+		if (sig == bin_entry_sig && dmap_bin_try_mh(pc - bin_entry_off))
+			return;
+	}
+	const u64 p0 = pc & ~0xfffull;
+	for (u64 k = 0; k < 16 && p0 >= k * 4096; k++) {
+		const u64 va = p0 - k * 4096;
+		MEMORY_BASIC_INFORMATION mbi;
+		if (VirtualQuery((const void *)(uintptr_t)va, &mbi, sizeof mbi) != sizeof mbi || mbi.State != MEM_COMMIT ||
+		    !(mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)))
+			continue;
+		if (dmap_bin_try_mh(va))
+			return;
+	}
+}
+static inline u32 dmblk_entry_off(const struct dmblk *db, u32 widx, u32 *found)
+{
+	const u32 k = widx - db->idx;
+	const u8 *ent = dmblk_ent(db);
+	if (!(ent[k >> 3] >> (k & 7) & 1)) {
+		*found = 0;
+		return 0;
+	}
+	u32 off = 0, m = 0;
+	struct jmit mp = {(u8 *)(uintptr_t)dmblk_map(db), 0};
+	if (k >= 128) {
+		const struct dmchk *ck = dmblk_chk(db) + ((k >> 7) - 1);
+		off = ck->code_off;
+		mp.p += ck->map_nib >> 1;
+		mp.hi = ck->map_nib & 1;
+		m = k & ~127u;
+	}
+	for (; m < k; m++) {
+		u32 form;
+		off += jmap_get(&mp, &form);
+	}
+	*found = 1;
+	return off;
+}
+static inline u8 *dm_find_in(const u8 *v, u64 base, u32 npages, const u32 *index, u64 pc)
+{
+	if (pc < base)
+		return NULL;
+	const u64 rel = pc - base;
+	const u64 pg = rel >> 12;
+	if (pg >= npages)
+		return NULL;
+	const u32 ci = index[pg];
+	if (!ci)
+		return NULL;
+	const u64 coff = (u64)ci << 6;
+	const struct dmchunk *c = (const struct dmchunk *)(const void *)(v + coff);
+	const u32 widx = (u32)(rel >> 2) & 1023;
+	const u8 *p = (const u8 *)(c + 1);
+	for (u32 k = 0; k < c->nblk; k++) {
+		const struct dmblk *db = (const struct dmblk *)(const void *)p;
+		if (widx >= db->idx && widx < (u32)db->idx + db->n) {
+			u32 ok = 0, off = dmblk_entry_off(db, widx, &ok);
+			if (!ok)
+				return NULL;
+			__atomic_fetch_add(&a64_jstat.dmap_hits, 1, __ATOMIC_RELAXED);
+			return (u8 *)(uintptr_t)(v + coff + c->code_off + db->host + off);
+		}
+		p += dmblk_size(db);
+	}
+	return NULL;
+}
+u8 *a64_dmap_find(u64 pc)
+{
+	if (dmap_dsc_active()) {
+		u8 *h = dm_find_in(dview, dsc_va, dmap_npages, dmap_index, pc);
+		if (h)
+			return h;
+	}
+	if (a64_dmap_bin_active())
+		return dm_find_in(bview, bin_va, bmap_npages, bmap_index, pc);
+	return NULL;
+}
+static int dm_loc_in(const u8 *v, u64 base, u64 clo, u64 chi, const struct dmrev *rev, u32 nrev, const u8 *rip, struct jloc *out)
+{
+	if (!v || (u64)(uintptr_t)rip < clo || (u64)(uintptr_t)rip >= chi || !nrev)
+		return 0;
+	const u64 roff = (u64)(rip - v);
+	u32 lo = 0, hi = nrev;
+	while (lo < hi) {
+		const u32 m = lo + (hi - lo) / 2;
+		if (((u64)rev[m].host_off_q << 4) <= roff)
+			lo = m + 1;
+		else
+			hi = m;
+	}
+	if (!lo)
+		return 0;
+	const struct dmrev *rv = &rev[lo - 1];
+	const u64 coff = (u64)rv->chunk_off_q << 6;
+	const struct dmchunk *c = (const struct dmchunk *)(const void *)(v + coff);
+	const u8 *p = (const u8 *)(c + 1);
+	for (u32 k = 0; k < c->nblk; k++) {
+		const struct dmblk *db = (const struct dmblk *)(const void *)p;
+		const u64 bstart = coff + c->code_off + db->host;
+		if (roff >= bstart && roff < bstart + db->size) {
+			*out = (struct jloc){.pc = base + ((u64)c->pg_idx << 12) + 4ull * db->idx, .host = v + bstart, .size = db->size, .n = db->n, .map = dmblk_map(db), .dmap = 1};
+			return 1;
+		}
+		p += dmblk_size(db);
+	}
+	return 0;
+}
+int a64_dmap_loc(const u8 *rip, struct jloc *out)
+{
+	if (dmap_on && dm_loc_in(dview, dsc_va, dmap_code_lo, dmap_code_hi, dmap_rev, dmap_nrev, rip, out))
+		return 1;
+	if (bmap_on && bin_va && dm_loc_in(bview, bin_va, bmap_code_lo, bmap_code_hi, bmap_rev, bmap_nrev, rip, out))
+		return 1;
+	return 0;
+}
+int a64_dmap_inval(u64 lo, u64 hi)
+{
+	int hit = 0;
+	if (dmap_dsc_active() && dview) {
+		const u64 dlo = dsc_va, dhi = dsc_va + ((u64)dmap_npages << 12);
+		if (hi > dlo && lo < dhi) {
+			const u64 a = lo > dlo ? lo : dlo, b = hi < dhi ? hi : dhi;
+			for (u64 p = a; p < b; p += 4096)
+				if (dmap_index[(p - dlo) >> 12]) {
+					__atomic_store_n(&dmap_dead, 1, __ATOMIC_RELEASE);
+					hit = 1;
+					break;
+				}
+		}
+	}
+	if (a64_dmap_bin_active() && bview) {
+		const u64 blo = bin_va, bhi = bin_va + ((u64)bmap_npages << 12);
+		if (hi > blo && lo < bhi) {
+			const u64 a = lo > blo ? lo : blo, b = hi < bhi ? hi : bhi;
+			for (u64 p = a; p < b; p += 4096)
+				if (bmap_index[(p - blo) >> 12]) {
+					__atomic_store_n(&bmap_dead, 1, __ATOMIC_RELEASE);
+					hit = 1;
+					break;
+				}
+		}
+	}
+	return hit;
 }
 /* ページ base (このプロセスの番地) の塊。中身のハッシュが h のものだけ。jit_lock の中で */
 static const struct chunk *dsc_chunk(u64 base, u64 h)
 {
-	if (!dview || base < dsc_va || (base - dsc_va) >> 12 >= DHEAD->npages)
+	if (!dview || dmap_on || base < dsc_va || (base - dsc_va) >> 12 >= DHEAD->npages)
 		return NULL;
 	u32 i;
 	memcpy(&i, dview + DSC_INDEX + 4 * ((base - dsc_va) >> 12), 4);
@@ -372,8 +795,8 @@ int a64_aot_load(struct jpage *pg, const u8 *bytes)
 	else
 		a64_jstat.aot_miss++;
 	ld_load += __rdtsc() - tf;
-	pg->dsc = dsc && r > 0;
-	a64_jstat.dsc_pages += pg->dsc;
+	pg->dsc = (dsc && r > 0) || dmap_has_page(pg->base);
+	a64_jstat.dsc_pages += dsc && r > 0;
 	a64_jstat.aot_tsc += __rdtsc() - t0;
 	return r;
 }
@@ -415,13 +838,23 @@ int a64_aot_preload(void)
 	u64 va = hot->va, lo = ~0ull, hi = 0;
 	LONG n = hot->n, gen = hot->gen;
 	int got = 0;
-	if (!va || n <= 0)
+	if (!va || (n <= 0 && !dmap_want))
 		return 0;
 	n = n > HOT_N ? HOT_N : n;
 	memcpy(hot_uuid, hot->uuid, 16);
 	/* 共有キャッシュの分のファイルも、一覧の覚えている番地と UUID で先に開く (本当に同じキャッシュかは、a64_hot_check が初めて使う時に見る) */
 	if (dsc_dir[0])
 		dsc_attach_uuid(va, hot_uuid);
+	if (dmap_dsc_active()) {
+		/* direct map はファイル全体が実行可能に写っているので、hot ページのコピーは不要 (初回だけ is_cache で UUID を確かめる) */
+		hot_va = va;
+		a64_hot_lo = va;
+		a64_hot_hi = va + ((u64)dmap_npages << 12);
+		InterlockedExchange(&a64_hot_state, 1);
+		return 0;
+	}
+	if (n <= 0)
+		return 0;
 	AcquireSRWLockExclusive(&jit_lock);
 	for (LONG i = 0; i < n; i++) {
 		const volatile LONG *c = cand_of(hot->list[i].rel, hot->list[i].hash, 0);
@@ -464,7 +897,9 @@ int a64_aot_preload(void)
 /* 新しく作った ydkproc で。HOT_SAMPLE 個に 1 個は数える係にして、何も入れない */
 void a64_aot_warm(void)
 {
-	if (view && hot && InterlockedIncrement(&hot->made) % HOT_SAMPLE)
+	if (dmap_want && dsc_dir[0])
+		dmap_bin_warm();
+	if (view && hot && (dmap_want || InterlockedIncrement(&hot->made) % HOT_SAMPLE))
 		a64_aot_preload();
 }
 int a64_aot_recycle(void)
@@ -474,13 +909,20 @@ int a64_aot_recycle(void)
 		return 0;
 	int keep = !hot_at || (!hot_old && hot->va == hot_va && !memcmp(hot->uuid, hot_uuid, 16) && (u32)(hot->gen - hot_gen) < HOT_STALE);
 	region_va = 0;
+	if (dmap_on)
+		__atomic_store_n(&dmap_dead, 0, __ATOMIC_RELEASE);
+	if (bmap_on) {
+		bin_va = 0;
+		__atomic_store_n(&bmap_dead, 0, __ATOMIC_RELEASE);
+		a64_jit_bbase_bin(0);
+	}
 	keep = a64_jit_rewind(keep);
 	if (keep < 0)
 		return 0;
 	if (!keep)
 		hot_at = 0;
 	hot_old = 0;
-	InterlockedExchange(&a64_hot_state, hot_at ? 1 : 0);
+	InterlockedExchange(&a64_hot_state, hot_at || dmap_on ? 1 : 0);
 	a64_aot_preload();
 	a64_jit_mark();
 	return 1;
@@ -498,6 +940,8 @@ void a64_hot_check(void)
 	if (is_cache(hot_va, hot_uuid)) {
 		InterlockedCompareExchange(&a64_hot_state, 2, 1);
 	} else if (InterlockedCompareExchange(&a64_hot_state, 0, 1) == 1) {
+		if (dmap_on)
+			__atomic_store_n(&dmap_dead, 1, __ATOMIC_RELEASE);
 		a64_jit_inval(a64_hot_lo, a64_hot_hi - a64_hot_lo);
 	}
 }
@@ -531,7 +975,8 @@ void a64_aot_region(u64 va)
 	if (memcmp(h, "dyld_v1  arm64e", 16))
 		return;
 	if (dsc_dir[0])
-		dsc_attach_uuid(va, h + 0x58);
+		if (dsc_attach_uuid(va, h + 0x58) && dmap_dsc_active())
+			InterlockedExchange(&a64_hot_state, 2);
 	if (!view || !hot)
 		return;
 	if (hot->va != va || memcmp(hot->uuid, h + 0x58, 16)) { /* 初めてか、キャッシュが替わった: 数え直す */
@@ -825,7 +1270,7 @@ int a64_aot_save(u64 max)
 	u64 t0 = __rdtsc();
 	u32 fresh = 0;
 	AcquireSRWLockShared(&jit_lock);
-#define SAVED(p) ((p)->bytes && (p)->fresh && !(p)->dsc)
+#define SAVED(p) ((p)->bytes && (p)->fresh && !(p)->dsc && !dmap_has_page((p)->base))
 	for (const struct jpage *p = jit_pages; p; p = p->all)
 		fresh += SAVED(p) ? p->fresh : 0;
 	ReleaseSRWLockShared(&jit_lock);
@@ -1085,5 +1530,398 @@ int a64_dsc_finish(void)
 	VirtualFree(dindex, 0, MEM_RELEASE);
 	dindex = NULL;
 	dsc_writing = 0;
+	return ok;
+}
+
+/* --- direct map 用の共有キャッシュのファイルを作る (aottool.c の build-dmap、試験) --- */
+static HANDLE dmout = INVALID_HANDLE_VALUE, dmfixh = INVALID_HANDLE_VALUE;
+static char dmfix_path[1080];
+static struct dmhead dmhd;
+static u32 *dmindex;
+static struct dmrev *dmrevs;
+static u32 dmrev_n, dmrev_cap;
+static u64 dm_island, dm_wr_err, dm_nfix;
+struct dmfix {
+	u64 site_off;
+	u32 target_word, pad;
+};
+#define DMFIX_CAP (1u << 18) /* 4 MB 分 (262,144 件 × 16 B) */
+static struct dmfix *dmfix_buf;
+static u32 dmfix_fill;
+
+static int dmwr(u64 off, const void *p, u32 n)
+{
+	OVERLAPPED o = {.Offset = (DWORD)off, .OffsetHigh = (DWORD)(off >> 32)};
+	DWORD k = 0;
+	return WriteFile(dmout, p, n, &k, &o) && k == n;
+}
+static void dmfix_flush(void)
+{
+	if (!dmfix_fill)
+		return;
+	DWORD k = 0, want = dmfix_fill * (u32)sizeof *dmfix_buf;
+	if (!WriteFile(dmfixh, dmfix_buf, want, &k, NULL) || k != want)
+		dm_wr_err++;
+	dm_nfix += dmfix_fill;
+	dmfix_fill = 0;
+}
+static int dm_emit_island(void)
+{
+	u8 isl[JIT_ISLAND_SIZE];
+	jit_island_emit(isl);
+	dm_island = dmhd.used;
+	if (!dmwr(dmhd.used, isl, sizeof isl)) {
+		dm_wr_err++;
+		return 0;
+	}
+	dmhd.used += sizeof isl;
+	return 1;
+}
+static int cmp_jpage(const void *a, const void *b)
+{
+	const struct jpage *x = *(const struct jpage *const *)a, *y = *(const struct jpage *const *)b;
+	return x->base < y->base ? -1 : x->base > y->base;
+}
+static int cmp_jblk(const void *a, const void *b)
+{
+	const struct jblk *x = *(const struct jblk *const *)a, *y = *(const struct jblk *const *)b;
+	return x->pc < y->pc ? -1 : x->pc > y->pc;
+}
+static int dmap_create_ex(const char *path, const u8 *uuid, u64 base, u32 npages, u32 kind, u64 entry_off, u64 entry_sig)
+{
+	if (dmout != INVALID_HANDLE_VALUE || !jit_base)
+		return 0;
+	dmindex = VirtualAlloc(NULL, 4ull * npages + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	dmfix_buf = VirtualAlloc(NULL, (size_t)DMFIX_CAP * sizeof *dmfix_buf, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	dmout = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+	snprintf(dmfix_path, sizeof dmfix_path, "%s.fix.tmp", path);
+	dmfixh = CreateFileA(dmfix_path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+	if (!dmindex || !dmfix_buf || dmout == INVALID_HANDLE_VALUE || dmfixh == INVALID_HANDLE_VALUE) {
+		if (dmout != INVALID_HANDLE_VALUE) CloseHandle(dmout), dmout = INVALID_HANDLE_VALUE;
+		if (dmfixh != INVALID_HANDLE_VALUE) CloseHandle(dmfixh), dmfixh = INVALID_HANDLE_VALUE, DeleteFileA(dmfix_path);
+		if (dmindex) VirtualFree(dmindex, 0, MEM_RELEASE), dmindex = NULL;
+		if (dmfix_buf) VirtualFree(dmfix_buf, 0, MEM_RELEASE), dmfix_buf = NULL;
+		return 0;
+	}
+	const u64 start = dsc_data(npages);
+	dmhd = (struct dmhead){.magic = 0, .stamp = jit_stamp(), .feat = (u32)jit_feat, .npages = npages, .base = base, .used = start, .kind = kind, .code_lo = start, .entry_off = entry_off, .entry_sig = entry_sig};
+	memcpy(dmhd.uuid, uuid, 16);
+	dmrev_n = dmrev_cap = 0;
+	dmrevs = NULL;
+	dm_wr_err = dm_nfix = 0;
+	dmfix_fill = 0;
+	if (!dm_emit_island())
+		return 0;
+	dsc_writing = 1;
+	jit_dmap = kind ? (int)kind : 1;
+	a64_jit_bbase(base, 1);
+	return 1;
+}
+int a64_dmap_create(const char *path, const u8 *uuid, u64 base, u32 npages)
+{
+	return dmap_create_ex(path, uuid, base, npages, 0, 0, 0);
+}
+int a64_dmap_create_bin(const char *path, const u8 *uuid, u64 base, u32 npages, u64 entry_off, u64 entry_sig)
+{
+	return dmap_create_ex(path, uuid, base, npages, 2, entry_off, entry_sig);
+}
+int a64_dmap_save(void)
+{
+	enum { CAP = CHUNK_MAX };
+	if (dmout == INVALID_HANDLE_VALUE)
+		return 0;
+	u8 *buf = VirtualAlloc(NULL, CAP, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	if (!buf)
+		return 0;
+	AcquireSRWLockExclusive(&jit_lock);
+	size_t np = 0, cap_p = 0;
+	for (struct jpage *p = jit_pages; p; p = p->all) {
+		u64 i = (p->base - dmhd.base) >> 12;
+		if (p->first && p->base >= dmhd.base && i < dmhd.npages && !dmindex[i])
+			np++;
+	}
+	struct jpage **plist = np ? malloc(np * sizeof *plist) : NULL;
+	if (plist) {
+		for (struct jpage *p = jit_pages; p; p = p->all) {
+			u64 i = (p->base - dmhd.base) >> 12;
+			if (p->first && p->base >= dmhd.base && i < dmhd.npages && !dmindex[i])
+				plist[cap_p++] = p;
+		}
+		qsort(plist, cap_p, sizeof *plist, cmp_jpage);
+	}
+	int saved = 0;
+	u32 fill = 0;
+	for (size_t pi = 0; pi < cap_p; pi++) {
+		struct jpage *pg = plist[pi];
+		u32 pg_idx = (u32)((pg->base - dmhd.base) >> 12);
+		/* 512 MB 超える前に新しい island を置く (全命令が常に最寄り island から ±512 MB 以内) */
+		if ((dmhd.used + fill) - dm_island >= (512ull << 20)) {
+			if (fill) {
+				dm_wr_err += !dmwr(dmhd.used, buf, fill);
+				dmhd.used += fill;
+				fill = 0;
+			}
+			dm_emit_island();
+		}
+		const struct jblk *bl[64];
+		u32 nb = 0;
+		for (const struct jblk *b = pg->first; b && nb < 64; b = b->page_next)
+			if (!b->dead)
+				bl[nb++] = b;
+		if (!nb)
+			continue;
+		qsort(bl, nb, sizeof *bl, cmp_jblk);
+		u32 meta = (u32)sizeof(struct dmchunk), codesz = 0;
+		for (u32 k = 0; k < nb; k++) {
+			struct dmblk h = {.n = bl[k]->n, .nmap = bl[k]->nmap};
+			meta += dmblk_size(&h);
+			codesz += (bl[k]->size + 15u) & ~15u;
+		}
+		u32 code_off = (meta + 15u) & ~15u;
+		u32 total = (code_off + codesz + 63u) & ~63u;
+		if (total > CAP) {
+			dm_wr_err++;
+			continue;
+		}
+		if (fill + total > CAP) {
+			dm_wr_err += !dmwr(dmhd.used, buf, fill);
+			dmhd.used += fill;
+			fill = 0;
+		}
+		const u64 chunk_off = dmhd.used + fill;
+		u8 *dst = buf + fill;
+		memset(dst, 0, total);
+		struct dmchunk *ch = (struct dmchunk *)(void *)dst;
+		*ch = (struct dmchunk){.pg_idx = pg_idx, .nblk = (u16)nb, .code_off = code_off, .code_size = codesz};
+		u8 *mp = dst + sizeof *ch, *co = dst + code_off;
+		u32 at = 0;
+		for (u32 k = 0; k < nb; k++) {
+			const struct jblk *b = bl[k];
+			struct dmblk *db = (struct dmblk *)(void *)mp;
+			*db = (struct dmblk){.host = at, .idx = (u16)((b->pc - pg->base) / 4), .size = (u16)b->size, .n = b->n, .nmap = b->nmap};
+			u8 *q = (u8 *)(db + 1);
+			memcpy(q, b->map, b->nmap);
+			memcpy(q + b->nmap, b->ent, (b->n + 7u) / 8);
+			const u32 nck = dmblk_nchk(b->n);
+			if (nck) {
+				struct dmchk *ck = (struct dmchk *)(void *)((u8 *)db + dmblk_chk_off(db));
+				struct jmit cmi = {b->map, 0};
+				u32 coff2 = 0;
+				for (u32 mi = 0, ci = 0; ci < nck; mi++) {
+					u32 form;
+					coff2 += jmap_get(&cmi, &form);
+					if (((mi + 1) & 127) == 0) {
+						ck[ci].code_off = (u16)coff2;
+						ck[ci].map_nib = (u16)(((u32)(cmi.p - b->map) << 1) | cmi.hi);
+						ci++;
+					}
+				}
+			}
+			mp += dmblk_size(db);
+			const u64 blk_off = chunk_off + code_off + at;
+			memcpy(co + at, b->host, b->size);
+			/* REL_S を最寄りの island (pool_data / stub jmp [rbp+...]) へ静的に解決 */
+			u32 roff = 0;
+			for (const u8 *r = b->rel, *const re = r + b->nrel; r < re;) {
+				int is_pc = jrel_get(&r, &roff);
+				if (is_pc || roff + 4u > b->size) {
+					fprintf(stderr, "a64dmap: REL_PC が残っているか壊れている (pc %#llx、off %u、pc=%d)\n", (unsigned long long)b->pc, roff, is_pc);
+					dm_wr_err++;
+					break;
+				}
+				u32 orig;
+				memcpy(&orig, co + at + roff, 4);
+				const u32 d = (u32)((u64)(uintptr_t)(b->host + roff) + orig - (u64)(uintptr_t)jit_base);
+				i64 nv;
+				if ((i32)d < (i32)(JIT_ISLAND_POOL - 4)) {
+					/* pool_data 参照 (immlen は d に既に含まれている) */
+					nv = (i64)dm_island + (i64)(i32)d - (i64)(blk_off + roff);
+				} else {
+					const int id = jit_stub_id(jit_base + (u32)((i32)d + 4));
+					if (id < 0) {
+						fprintf(stderr, "a64dmap: 未知の stub 参照 (pc %#llx、d=%u)\n", (unsigned long long)b->pc, d);
+						dm_wr_err++;
+						break;
+					}
+					nv = (i64)(dm_island + JIT_ISLAND_STUB(id)) - (i64)(blk_off + roff + 4);
+				}
+				if (nv != (i32)nv) {
+					fprintf(stderr, "a64dmap: island までの距離が rel32 に収まらない (%lld)\n", (long long)nv);
+					dm_wr_err++;
+					break;
+				}
+				u32 v32 = (u32)(i32)nv;
+				memcpy(co + at + roff, &v32, 4);
+			}
+			/* 直接分岐のサイトを Pass 2 用の fixup ファイルへ記録 */
+			for (u32 m = 0; m < b->nlink; m++) {
+				const struct jlink *l = &b->link[m];
+				if (l->stub || l->target < dmhd.base || (l->target & 3)) {
+					fprintf(stderr, "a64dmap: 結合できない link (pc %#llx → %#llx、stub %u)\n", (unsigned long long)b->pc, (unsigned long long)l->target, l->stub);
+					dm_wr_err++;
+					continue;
+				}
+				const u64 tw = (l->target - dmhd.base) >> 2;
+				if (tw > 0xffffffffull) {
+					dm_wr_err++;
+					continue;
+				}
+				if (dmfix_fill == DMFIX_CAP)
+					dmfix_flush();
+				dmfix_buf[dmfix_fill++] = (struct dmfix){.site_off = blk_off + l->site, .target_word = (u32)tw};
+				memset(co + at + l->site, 0, 4);
+			}
+			if (dmrev_n == dmrev_cap) {
+				dmrev_cap = dmrev_cap ? dmrev_cap * 2 : 4096;
+				dmrevs = realloc(dmrevs, (size_t)dmrev_cap * sizeof *dmrevs);
+			}
+			dmrevs[dmrev_n++] = (struct dmrev){.host_off_q = (u32)(blk_off >> 4), .chunk_off_q = (u32)(chunk_off >> 6)};
+			u32 step = (b->size + 15u) & ~15u;
+			memset(co + at + b->size, 0xcc, step - b->size);
+			at += step;
+		}
+		dmindex[pg_idx] = (u32)(chunk_off >> 6);
+		fill += total;
+		pg->fresh = 0;
+		saved++;
+	}
+	ReleaseSRWLockExclusive(&jit_lock);
+	if (fill) {
+		dm_wr_err += !dmwr(dmhd.used, buf, fill);
+		dmhd.used += fill;
+	}
+	free(plist);
+	VirtualFree(buf, 0, MEM_RELEASE);
+	a64_jstat.aot_saved += (u64)saved;
+	return saved;
+}
+static u64 dmap_resolve_word(const u8 *mv, u32 tw)
+{
+	const u32 pg = tw >> 10, widx = tw & 1023;
+	if (pg >= dmhd.npages)
+		return 0;
+	const u32 ci = dmindex[pg];
+	if (!ci)
+		return 0;
+	const u64 coff = (u64)ci << 6;
+	const struct dmchunk *c = (const struct dmchunk *)(const void *)(mv + coff);
+	const u8 *p = (const u8 *)(c + 1);
+	for (u32 k = 0; k < c->nblk; k++) {
+		const struct dmblk *db = (const struct dmblk *)(const void *)p;
+		if (widx >= db->idx && widx < (u32)db->idx + db->n) {
+			u32 ok = 0, off = dmblk_entry_off(db, widx, &ok);
+			if (ok)
+				return coff + c->code_off + db->host + off;
+			return 0;
+		}
+		p += dmblk_size(db);
+	}
+	return 0;
+}
+int a64_dmap_finish(void)
+{
+	if (dmout == INVALID_HANDLE_VALUE)
+		return 0;
+	dmfix_flush();
+	int ok = !dm_wr_err;
+	dmhd.code_hi = dmhd.used;
+	dmhd.rev_off = (dmhd.used + 63ull) & ~63ull;
+	dmhd.nrev = dmrev_n;
+	const u64 rev_bytes = 8ull * dmrev_n;
+	for (u64 at = 0; ok && at < rev_bytes; at += 1 << 20) {
+		u64 left = rev_bytes - at;
+		ok = dmwr(dmhd.rev_off + at, (const u8 *)dmrevs + at, (u32)(left < (1 << 20) ? left : (1 << 20)));
+	}
+	dmhd.used = (dmhd.rev_off + rev_bytes + 63ull) & ~63ull;
+	for (u64 at = 0; ok && at < 4ull * dmhd.npages; at += 1 << 20) {
+		u64 left = 4ull * dmhd.npages - at;
+		ok = dmwr(DSC_INDEX + at, (const u8 *)dmindex + at, (u32)(left < (1 << 20) ? left : (1 << 20)));
+	}
+	/* ファイル末尾を dmhd.used に揃えてから Pass 2: 全直接分岐の rel32 を結ぶ */
+	if (ok) {
+		LARGE_INTEGER ez = {.QuadPart = (LONGLONG)dmhd.used};
+		ok = SetFilePointerEx(dmout, ez, NULL, FILE_BEGIN) && SetEndOfFile(dmout);
+	}
+	if (ok && dm_nfix) {
+		HANDLE m = CreateFileMappingA(dmout, NULL, PAGE_READWRITE, 0, 0, NULL);
+		u8 *mv = m ? MapViewOfFile(m, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0) : NULL;
+		if (m)
+			CloseHandle(m);
+		const u32 tcn = dmrev_n > 8192 ? (1u << 22) : (1u << 16);
+		struct {
+			u32 word, pad;
+			u64 off;
+		} *tc = mv ? VirtualAlloc(NULL, (size_t)tcn * 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) : NULL;
+		if (!mv || !tc) {
+			fprintf(stderr, "a64dmap: Pass 2 のマップまたは表を確保できない (%lu)\n", GetLastError());
+			ok = 0;
+		} else {
+			LARGE_INTEGER z = {0};
+			SetFilePointerEx(dmfixh, z, NULL, FILE_BEGIN);
+			u64 linked = 0, maxd = 0;
+			const u32 mask = tcn - 1;
+			while (ok) {
+				DWORD got = 0;
+				if (!ReadFile(dmfixh, dmfix_buf, DMFIX_CAP * (DWORD)sizeof *dmfix_buf, &got, NULL)) {
+					ok = 0;
+					break;
+				}
+				u32 cnt = got / (u32)sizeof *dmfix_buf;
+				if (!cnt)
+					break;
+				for (u32 k = 0; k < cnt; k++) {
+					const u32 tw = dmfix_buf[k].target_word;
+					const u32 h = (tw * 2654435761u) & mask;
+					u64 toff = tc[h].off && tc[h].word == tw ? tc[h].off : 0;
+					if (!toff) {
+						toff = dmap_resolve_word(mv, tw);
+						if (!toff) {
+							fprintf(stderr, "a64dmap: Pass 2 行き先が見つからない (pc %#llx)\n", (unsigned long long)(dmhd.base + 4ull * tw));
+							ok = 0;
+							break;
+						}
+						tc[h].word = tw;
+						tc[h].off = toff;
+					}
+					const i64 rel = (i64)toff - (i64)(dmfix_buf[k].site_off + 4);
+					if (rel != (i32)rel) {
+						fprintf(stderr, "a64dmap: Pass 2 分岐距離が ±2GB を超えた (%lld、pc %#llx)\n", (long long)rel, (unsigned long long)(dmhd.base + 4ull * tw));
+						ok = 0;
+						break;
+					}
+					const u64 ad = rel < 0 ? (u64)(-rel) : (u64)rel;
+					if (ad > maxd)
+						maxd = ad;
+					i32 r32 = (i32)rel;
+					memcpy(mv + dmfix_buf[k].site_off, &r32, 4);
+					linked++;
+				}
+			}
+			if (ok && linked > 100000)
+				printf("a64dmap: Pass 2 結合 %llu 件、最大分岐距離 %.1f MB\n", (unsigned long long)linked, (double)maxd / (1024.0 * 1024.0));
+		}
+		if (tc)
+			VirtualFree(tc, 0, MEM_RELEASE);
+		if (mv)
+			UnmapViewOfFile(mv);
+	}
+	if (ok) {
+		dmhd.magic = DMAP_MAGIC;
+		ok = dmwr(0, &dmhd, sizeof dmhd) && FlushFileBuffers(dmout);
+	}
+	CloseHandle(dmout);
+	dmout = INVALID_HANDLE_VALUE;
+	CloseHandle(dmfixh);
+	dmfixh = INVALID_HANDLE_VALUE;
+	DeleteFileA(dmfix_path);
+	VirtualFree(dmindex, 0, MEM_RELEASE);
+	dmindex = NULL;
+	VirtualFree(dmfix_buf, 0, MEM_RELEASE);
+	dmfix_buf = NULL;
+	free(dmrevs);
+	dmrevs = NULL;
+	dmrev_n = dmrev_cap = 0;
+	dsc_writing = 0;
+	jit_dmap = 0;
 	return ok;
 }

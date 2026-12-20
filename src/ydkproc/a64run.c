@@ -721,9 +721,13 @@ static void tb_fix(int idx, struct a64_cpu *c)
 	if (!tb_on || !dsc_base)
 		return;
 	const uint8_t *h = (const uint8_t *)(uintptr_t)dsc_base; /* ゲストのメモリ (フォルトすれば XNU が置く) */
-	uint8_t head[0x20];
+	uint8_t head[0x68];
 	memcpy(head, h, sizeof head);
 	if (memcmp(head, "dyld_v1  arm64e", 16))
+		return;
+	/* ydk_a64_tbfix_k=1: XNU が共有領域の submap を 1 度だけ直し済み。arm64 commpage の印と UUID が合えば 18 ページに触らず抜ける */
+	const uint8_t *cm = (const uint8_t *)(uintptr_t)0xFFFFFCFC0ull;
+	if (!memcmp(cm, "YDKTBFIX", 8) && !memcmp(cm + 8, head + 0x58, 16))
 		return;
 	uint32_t moff;
 	uint64_t unslid;
@@ -830,6 +834,18 @@ static void svc(int idx, struct a64_cpu *c)
 	}
 	if (n == 1 || n == 59 || n == 244)
 		leaving();
+	if (n == 515 || n == 516 || n == 544) {
+		static int a64_ulock = -1;
+		if (a64_ulock < 0) {
+			const char *e = getenv("YDK_A64_ULOCK");
+			a64_ulock = e && e[0] == '1';
+		}
+		struct ydk_uregs lr;
+		if (a64_ulock && ydk_a64_try_ulock(idx, &q, &lr)) {
+			sys_result(c, 0, lr.gpr[RAX], 0, lr.rflags);
+			return;
+		}
+	}
 	const uint64_t x[4] = {c->x[0], c->x[1], c->x[2], c->x[3]};
 	struct ydk_uregs r = trip(idx, &q, YDK_UEV_SYSCALL, 0);
 	if (r.gpr[RSP] == sp && r.rip == next) {
@@ -848,6 +864,8 @@ static void svc(int idx, struct a64_cpu *c)
 		c->pc = next - 4;
 	} else if (!is_signal(&r)) {
 		start_state(c, &r);
+		if (jit_on)
+			a64_dmap_bin_probe(c->pc);
 	} else { /* シグナル。syscall の答えは、XNU が積んだ「止められた所」のレジスタの中 */
 		const struct g_x86_mc *xm = (const struct g_x86_mc *)(uintptr_t)((const struct g_uctx *)(uintptr_t)r.gpr[R8])->mcontext;
 		if (xm->rip == next - 2)
@@ -934,8 +952,11 @@ static void __attribute__((noreturn, used)) a64_entry(int idx, int first)
 		ydk_slot(idx)->a64_cpu = (uint64_t)(uintptr_t)c;
 		c->counter = abs_time;
 		c->icache_inval = NULL;
-		if (jit_on)
+		if (jit_on) {
 			a64_jit_thread(&t->j, &ydk_slot(idx)->a64_stop);
+			if (idx == 1 && !(r.gpr[R12] == FORK_M1 && r.gpr[R13] == FORK_M2))
+				a64_dmap_bin_probe(c->pc);
+		}
 		prof_add(idx);
 	}
 	a64_loop(idx);
@@ -977,6 +998,9 @@ void ydk_a64_warm(int idx)
 		 * 共有キャッシュの分のファイル (<UUID>.aot) の置き場。a64aot build-dsc が作る。YDK_A64_DSC はフォルダそのもの (試験)、
 		 * YDK_A64_AOTROOT は根 (ydkd-xnu が --a64 の時に渡す。フォルダは、その下のこの変換器の分。a64_dsc_vdir)
 		 */
+		e = getenv("YDK_A64_DMAP");
+		if (on && e && *e && strcmp(e, "0"))
+			a64_dmap_mode(1);
 		e = getenv("YDK_A64_DSC");
 		if (on && e && *e && strcmp(e, "0"))
 			a64_dsc_dir(e);

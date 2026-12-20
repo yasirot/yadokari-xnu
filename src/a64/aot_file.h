@@ -39,6 +39,76 @@ static inline u64 dsc_data(u32 npages)
 {
 	return (DSC_INDEX + 4ull * npages + 0xffff) & ~0xffffull;
 }
+/*
+ * direct map 用の共有キャッシュのファイル (<dir>\<UUID>.dmaot。2026-12-20):
+ * ページをコピーもリロケーションもせず PAGE_EXECUTE_READ で直に写して実行する。
+ * 並び:
+ *   0..4095:        struct dmhead (64 B)
+ *   4096..:         u32 dindex[npages] (dmchunk の位置 >> 6。0 は無い、または TBFIX で除外)
+ *   dsc_data():     island (pool_data + stub jmp [rbp+...]。約 512 MB ごと) と dmchunk の並び (VA 昇順、64 B 揃え)
+ *   rev_off..:      struct dmrev drev[nrev] (host_off 昇順、フォルト・例外時の逆引き用)
+ */
+#define DMAP_MAGIC 0x31414d4434364159ull /* "YA64DMA1" */
+struct dmhead {
+	u64 magic, stamp;
+	u32 feat, npages;
+	u8 uuid[16];
+	u64 base;           /* 共有キャッシュの頭の番地 (slide の前) */
+	u64 used;           /* ファイル全体の使用サイズ */
+	u64 rev_off;        /* drev[] のファイル内位置 */
+	u32 nrev, kind;     /* drev[] の要素数、種類 (0: DSC、2: dyld 等の単体バイナリ) */
+	u64 code_lo, code_hi; /* 実行コード領域のファイル内範囲 [code_lo, code_hi) */
+	u64 entry_off, entry_sig; /* kind==2: エントリポイントの base からの差と先頭 8 バイト (page 0 未マップ時の照合用) */
+};
+_Static_assert(sizeof(struct dmhead) == 104, "dmhead");
+struct dmchunk {
+	u32 pg_idx;         /* 共有キャッシュの頭からのページ番号 */
+	u16 nblk, pad;
+	u32 code_off;       /* この dmchunk の頭からのコード位置 (16 B 揃え) */
+	u32 code_size;
+};
+_Static_assert(sizeof(struct dmchunk) == 16, "dmchunk");
+struct dmchk {
+	u16 code_off;       /* ブロック先頭からのコード位置 */
+	u16 map_nib;        /* map のニブル位置 (byte_off * 2 + hi) */
+};
+_Static_assert(sizeof(struct dmchk) == 4, "dmchk");
+struct dmblk {
+	u32 host;           /* dmchunk のコード領域の頭からの位置 (16 B 揃え) */
+	u16 idx, size;      /* ページ内命令番号、コードの大きさ */
+	u16 n, nmap;
+	/* 直後に map[nmap]、ent[(n + 7) / 8]、2 B 揃え、chk[dmblk_nchk(n)]、4 B 揃え */
+};
+_Static_assert(sizeof(struct dmblk) == 12, "dmblk");
+struct dmrev {
+	u32 host_off_q;     /* ブロックのコードのファイル内位置 >> 4 (64 GB まで) */
+	u32 chunk_off_q;    /* dmchunk のファイル内位置 >> 6 (256 GB まで) */
+};
+_Static_assert(sizeof(struct dmrev) == 8, "dmrev");
+static inline u32 dmblk_nchk(u32 n)
+{
+	return n > 128 ? (n - 1) >> 7 : 0; /* 128 命令ごとのチェックポイント (最大 7 個 = 28 B) */
+}
+static inline u32 dmblk_chk_off(const struct dmblk *db)
+{
+	return ((u32)sizeof *db + db->nmap + (db->n + 7u) / 8 + 1u) & ~1u;
+}
+static inline u32 dmblk_size(const struct dmblk *db)
+{
+	return (dmblk_chk_off(db) + dmblk_nchk(db->n) * (u32)sizeof(struct dmchk) + 3u) & ~3u;
+}
+static inline const u8 *dmblk_map(const struct dmblk *db)
+{
+	return (const u8 *)(db + 1);
+}
+static inline const u8 *dmblk_ent(const struct dmblk *db)
+{
+	return dmblk_map(db) + db->nmap;
+}
+static inline const struct dmchk *dmblk_chk(const struct dmblk *db)
+{
+	return (const struct dmchk *)(const void *)((const u8 *)db + dmblk_chk_off(db));
+}
 #define GROW ((u64)64 << 20)
 #define CHUNK_MAGIC 0x4b4e4843u
 #define SLOTS (1u << 19)

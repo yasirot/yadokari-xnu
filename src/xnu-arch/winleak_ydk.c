@@ -15,6 +15,7 @@ extern void kprintf(const char *fmt, ...) __printflike(1, 2);
 
 #define YDK_WIN_SITES 1024
 static const char *ydk_win_seen[YDK_WIN_SITES];
+static const char *ydk_win_fast[YDK_WIN_SITES]; /* ロック無しの直引きキャッシュ (a64k のホットパスで spinlock + 線形走査を省く) */
 static unsigned ydk_win_nseen;
 static volatile int ydk_win_busy;
 unsigned ydk_win_leaks; /* 見張りが見つけた場所の数 (重複を除く) */
@@ -23,11 +24,16 @@ void ydk_win_leak(uint64_t v, uint32_t kind, const char *site);
 void
 ydk_win_leak(uint64_t v, uint32_t kind, const char *site)
 {
+	uint32_t fh = (uint32_t)(((uintptr_t)site * 0x9e3779b97f4a7c15ull) >> 54) & (YDK_WIN_SITES - 1);
+	if (__atomic_load_n(&ydk_win_fast[fh], __ATOMIC_RELAXED) == site) {
+		return;
+	}
 	if (__atomic_exchange_n(&ydk_win_busy, 1, __ATOMIC_ACQUIRE)) {
 		return; /* kprintf の中のキャストから戻ってきた (か、ほかの CPU が書いている。そのときは出さない) */
 	}
 	for (unsigned i = 0; i < ydk_win_nseen; i++) {
 		if (ydk_win_seen[i] == site) {
+			__atomic_store_n(&ydk_win_fast[fh], site, __ATOMIC_RELAXED);
 			__atomic_store_n(&ydk_win_busy, 0, __ATOMIC_RELEASE);
 			return;
 		}
@@ -35,6 +41,7 @@ ydk_win_leak(uint64_t v, uint32_t kind, const char *site)
 	if (ydk_win_nseen < YDK_WIN_SITES) {
 		ydk_win_seen[ydk_win_nseen++] = site;
 	}
+	__atomic_store_n(&ydk_win_fast[fh], site, __ATOMIC_RELAXED);
 	ydk_win_leaks++;
 	static const char *const what[] = {"?", "real-form pointer", "window-form integer", "pun fixed (pointer slot)",
 					   "pun fixed (integer slot)"};

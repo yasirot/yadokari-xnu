@@ -30,6 +30,7 @@
 #include "perf.h"
 #include "shadow.h"
 #include "elog.h"
+#include "../a64/tbfix.h"
 
 /* 既定で使うか (環境変数 YDK_DSCVIEW が無い時) */
 #ifndef SHADOW_DEFAULT_ON
@@ -124,6 +125,17 @@ static struct shadow {
 	HANDLE a64_sec[16];
 	const uint8_t *a64_view[16];
 	uint64_t a64_vsize[16];
+	/* YDK_A64_TBFIX_K=1: TBFIX のある 64KB の粒 (17 粒) だけ RAM の写しで直し、XNU の共有領域 (ydk_a64_tbfix_k=1) と中身を揃える */
+	HANDLE a64_tb_sec;
+	uint8_t *a64_tb_view;
+	uint32_t a64_tb_n;
+	uint32_t a64_tb_gran[32];
+	uint64_t a64_tb_addr[32];
+	/* YDK_A64_SHADOW_DC=1: arm64e __DATA_CONST / __AUTH_CONST (slide info v5) を SEC_RESERVE RAM 区画で触った粒だけ遅延スライド */
+	uint64_t a64_dc_orig[YDK_SHADOW_MAXMAPS];
+	volatile LONG *a64_dc_done;
+	uint32_t a64_dc_ngran;
+	SRWLOCK a64_dc_lock;
 } sh[MAX_SHADOWS];
 static int nsh;
 static SRWLOCK sh_lock = SRWLOCK_INIT;
@@ -182,6 +194,24 @@ static int a64_on(void)
 	static int v = -1;
 	if (v < 0) {
 		const char *e = getenv("YDK_A64_SHADOW");
+		v = e && *e == '1';
+	}
+	return v;
+}
+static int a64_tbfix_k_on(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_A64_TBFIX_K");
+		v = e && *e == '1';
+	}
+	return v;
+}
+static int a64_dc_on(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_A64_SHADOW_DC");
 		v = e && *e == '1';
 	}
 	return v;
@@ -1428,6 +1458,178 @@ static int a64_find(const uint8_t *uuid, char (*paths)[MAX_PATH], int max)
 	FindClose(h);
 	return n;
 }
+/* arm64e の slide info v5 (16KB ページ、PAC なし) を 1 ページ分に当てる (XNU vm_shared_region_slide_page_v5 と同じ計算) */
+static void a64_dc_slide_16k(uint8_t *page, const uint8_t *blob, uint64_t blob_size, uint32_t pg_idx, uint64_t slide)
+{
+	if (blob_size < 24)
+		return;
+	uint32_t ver, psz, cnt;
+	uint64_t value_add;
+	memcpy(&ver, blob, 4);
+	memcpy(&psz, blob + 4, 4);
+	memcpy(&cnt, blob + 8, 4);
+	memcpy(&value_add, blob + 16, 8);
+	if (ver != 5 || psz != 16384 || pg_idx >= cnt || 24ull + (uint64_t)(pg_idx + 1) * 2 > blob_size)
+		return;
+	uint16_t entry;
+	memcpy(&entry, blob + 24 + (uint64_t)pg_idx * 2, 2);
+	if (entry == 0xffffu)
+		return;
+	uint8_t *p = page;
+	uint64_t delta = entry;
+	do {
+		p += delta;
+		if ((size_t)(p - page) + 8 > 16384)
+			break;
+		uint64_t raw;
+		memcpy(&raw, p, 8);
+		delta = ((raw & 0x7FF0000000000000ull) >> 52) * 8ull;
+		uint64_t high8 = (raw << 22) & 0xFF00000000000000ull;
+		int is_auth = (raw & (1ull << 63)) != 0;
+		uint64_t val = (raw & 0x3FFFFFFFFull) + value_add + slide;
+		if (!is_auth)
+			val += high8;
+		memcpy(p, &val, 8);
+	} while (delta != 0);
+}
+
+/* arm64e __DATA_CONST / __AUTH_CONST の SEC_RESERVE RAM 区画で、[rel_lo, rel_hi) に掛かる 64KB 粒を遅延コミット＆スライド */
+static void a64_dc_ensure(struct shadow *s, uint32_t m, uint64_t rel_lo, uint64_t rel_hi)
+{
+	if (!s->a64 || !s->dc_on || !s->a64_dc_done || m >= s->dc.nmaps)
+		return;
+	const uint64_t sz = s->dc.maps[m].size;
+	if (rel_lo >= sz)
+		return;
+	if (rel_hi > sz)
+		rel_hi = sz;
+	if (rel_hi <= rel_lo)
+		rel_hi = rel_lo + 1;
+	const uint64_t glo = rel_lo & ~(GRAN - 1);
+	const uint64_t ghi = (rel_hi + GRAN - 1) & ~(GRAN - 1);
+	const uint32_t g0 = (uint32_t)((s->dc.maps[m].foff + glo) >> YDK_SHADOW_GRAN_SHIFT);
+	const uint32_t g1 = (uint32_t)((s->dc.maps[m].foff + ghi) >> YDK_SHADOW_GRAN_SHIFT);
+	int need = 0;
+	for (uint32_t g = g0; g < g1 && g < s->a64_dc_ngran; g++) {
+		if (!((s->a64_dc_done[g >> 5] >> (g & 31)) & 1)) {
+			need = 1;
+			break;
+		}
+	}
+	if (!need)
+		return;
+	AcquireSRWLockExclusive(&s->a64_dc_lock);
+	const uint32_t f = s->dc.maps[m].file;
+	const uint8_t *blob = s->a64_view[f] + s->dc.maps[m].slide_off;
+	const uint64_t bsz = s->dc.maps[m].slide_size;
+	for (uint32_t g = g0; g < g1 && g < s->a64_dc_ngran; g++) {
+		LONG bit = (LONG)(1u << (g & 31));
+		if (s->a64_dc_done[g >> 5] & bit)
+			continue;
+		const uint64_t dst_off = (uint64_t)g << YDK_SHADOW_GRAN_SHIFT;
+		const uint64_t map_rel = dst_off - s->dc.maps[m].foff;
+		uint8_t *dst = (uint8_t *)(uintptr_t)s->dc_view + dst_off;
+		if (!VirtualAlloc(dst, GRAN, MEM_COMMIT, PAGE_READWRITE))
+			continue;
+		memcpy(dst, s->a64_view[f] + s->dc.maps[m].cache_off + map_rel, GRAN);
+		const uint32_t p16_base = (uint32_t)((s->dc.maps[m].addr - s->a64_dc_orig[m] + map_rel) >> 14);
+		for (uint32_t q = 0; q < 4; q++)
+			a64_dc_slide_16k(dst + (uint64_t)q * 16384, blob, bsz, p16_base + q, s->slide);
+		InterlockedOr(&s->a64_dc_done[g >> 5], bit);
+	}
+	ReleaseSRWLockExclusive(&s->a64_dc_lock);
+}
+
+static void a64_dc_prepare(struct shadow *s, int n)
+{
+	if (!a64_dc_on())
+		return;
+	struct dc_hdr *dh = &s->dc;
+	memset(dh, 0, sizeof *dh);
+	memcpy(dh->uuid, s->uuid, 16);
+	dh->slide = s->slide;
+	s->ndcheck = 0;
+	uint64_t foff = 0;
+	for (int g = 0; g < n; g++) {
+		const uint8_t *v = s->a64_view[g];
+		const uint64_t vsz = s->a64_vsize[g];
+		uint32_t mo = 0, so = 0, sc = 0;
+		memcpy(&mo, v + 16, 4);
+		if (mo < 0x140 || vsz < 0x140)
+			continue;
+		memcpy(&so, v + 0x138, 4);
+		memcpy(&sc, v + 0x13c, 4);
+		for (uint32_t k = 0; k < sc && k < 64 && dh->nmaps < YDK_SHADOW_MAXMAPS; k++) {
+			if ((uint64_t)so + (uint64_t)(k + 1) * 56 > vsz)
+				break;
+			uint64_t ms[7]; /* addr size fileoff slideoff slidesize flags (maxprot | initprot << 32) */
+			memcpy(ms, v + so + (uint64_t)k * 56, 56);
+			const uint32_t initp = (uint32_t)(ms[6] >> 32);
+			if (!(ms[5] & 4) || !ms[4] || (initp & 2) || ms[3] + ms[4] > vsz || ms[4] < 24)
+				continue;
+			uint32_t ver = 0, psz = 0, cnt = 0;
+			memcpy(&ver, v + ms[3], 4);
+			memcpy(&psz, v + ms[3] + 4, 4);
+			memcpy(&cnt, v + ms[3] + 8, 4);
+			if (ver != 5 || psz != 16384 || 24ull + (uint64_t)cnt * 2 > ms[4])
+				continue;
+			const uint64_t lo = (ms[0] + GRAN - 1) & ~(GRAN - 1), hi = (ms[0] + ms[1]) & ~(GRAN - 1);
+			if (hi < lo + GRAN || ((lo - ms[0]) & 0x3fffull) || ms[2] + (hi - ms[0]) > vsz)
+				continue;
+			const uint32_t i = dh->nmaps++;
+			dh->maps[i].addr = lo;
+			dh->maps[i].size = hi - lo;
+			dh->maps[i].foff = foff;
+			dh->maps[i].cache_off = ms[2] + (lo - ms[0]);
+			dh->maps[i].slide_off = ms[3];
+			dh->maps[i].slide_size = ms[4];
+			dh->maps[i].file = (uint32_t)g;
+			dh->maps[i].prot = YDK_PROT_READ;
+			s->a64_dc_orig[i] = ms[0];
+			foff += hi - lo;
+			/* dc_verify の見本: rebase あり 1 枚 + なし 1 枚 (64KB 粒の中) */
+			int got_rb = 0, got_nr = 0;
+			const uint32_t p0 = (uint32_t)((lo - ms[0]) >> 14);
+			const uint32_t p1 = (uint32_t)((hi - ms[0]) >> 14);
+			for (uint32_t p = p0; p < p1 && p < cnt && (!got_rb || !got_nr) && s->ndcheck < YDK_SHADOW_MAXCHECK; p++) {
+				uint16_t ent;
+				memcpy(&ent, v + ms[3] + 24 + (uint64_t)p * 2, 2);
+				if (ent == 0xffffu && !got_nr) {
+					got_nr = 1;
+					s->dcheck[s->ndcheck++] = ms[0] + ((uint64_t)p << 14);
+				} else if (ent != 0xffffu && !got_rb) {
+					got_rb = 1;
+					s->dcheck[s->ndcheck++] = ms[0] + ((uint64_t)p << 14) + (ent & ~0xfffull);
+				}
+			}
+		}
+	}
+	if (!dh->nmaps || !foff)
+		return;
+	HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, (DWORD)(foff >> 32), (DWORD)foff, NULL);
+	const uint8_t *view = sec ? MapViewOfFile(sec, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0) : NULL;
+	if (!view) {
+		if (sec)
+			CloseHandle(sec);
+		return;
+	}
+	uint32_t ng = (uint32_t)(foff >> YDK_SHADOW_GRAN_SHIFT);
+	s->a64_dc_done = calloc((ng + 31) / 32 + 1, sizeof(LONG));
+	if (!s->a64_dc_done) {
+		UnmapViewOfFile(view);
+		CloseHandle(sec);
+		return;
+	}
+	InitializeSRWLock(&s->a64_dc_lock);
+	s->a64_dc_ngran = ng;
+	s->dc_section = sec;
+	s->dc_view = view;
+	s->dc_view_size = foff;
+	dh->total = foff;
+	s->dc_on = 1;
+	eprintf("ydkd-xnu: arm64e の __DATA_CONST の影 (v5 遅延スライド): mapping %u 個、%.1f MB 予約、見本 %u\n", dh->nmaps, (double)foff / 1048576.0, s->ndcheck);
+}
+
 /*
  * arm64e の影を開く: file ごとに section と ydkd-xnu の中の読むだけのビュー (shadow_same が比べる)。mapping は、読むだけで slide info の無いもの
  * (__TEXT、__LINKEDIT、読むだけの dylddata)。両端を 64KB の境まで削る (粒は番地にそろえる。file の中の位置は 4KB の境のまま)
@@ -1489,8 +1691,79 @@ static DWORD WINAPI a64_build_thread(void *arg)
 	}
 	if (r == 0 && !h->nmaps)
 		r = -1;
-	if (r == 0)
+	if (r == 0) {
+		a64_dc_prepare(s, n);
 		make_desc(s);
+	}
+	if (r == 0 && a64_tbfix_k_on()) {
+		const struct ydk_shadow_desc *d = &s->desc;
+		uint32_t ntb = 0, patched = 0;
+		uint32_t tb_file[32];
+		uint64_t tb_foff[32];
+		const size_t nf = sizeof tb_fixes / sizeof *tb_fixes;
+		for (size_t k = 0; k < nf && ntb < 32; k++) {
+			const uint64_t va = tb_fixes[k].va, ga = va & ~(GRAN - 1);
+			uint32_t mi = UINT32_MAX, hi = UINT32_MAX;
+			for (uint32_t i = 0; i < d->nmaps; i++)
+				if (va >= d->maps[i].addr && va + tb_fixes[k].n * 4ull <= d->maps[i].addr + d->maps[i].size) {
+					mi = i;
+					break;
+				}
+			if (mi == UINT32_MAX)
+				continue;
+			for (uint32_t j = 0; j < h->nmaps; j++)
+				if (h->maps[j].addr == d->maps[mi].addr) {
+					hi = j;
+					break;
+				}
+			if (hi == UINT32_MAX)
+				continue;
+			const uint32_t f = h->maps[hi].file;
+			const uint64_t fo = h->maps[hi].foff + (va - h->maps[hi].addr);
+			if (fo + tb_fixes[k].n * 4ull > s->a64_vsize[f] || memcmp(s->a64_view[f] + fo, tb_fixes[k].old, tb_fixes[k].n * 4))
+				continue;
+			uint32_t sl = 0;
+			while (sl < ntb && s->a64_tb_addr[sl] != ga)
+				sl++;
+			if (sl == ntb) {
+				s->a64_tb_addr[ntb] = ga;
+				s->a64_tb_gran[ntb] = d->maps[mi].gbase + (uint32_t)((ga - d->maps[mi].addr) >> YDK_SHADOW_GRAN_SHIFT);
+				tb_file[ntb] = f;
+				tb_foff[ntb] = h->maps[hi].foff + (ga - h->maps[hi].addr);
+				ntb++;
+			}
+		}
+		if (ntb > 0) {
+			const uint64_t sz = (uint64_t)ntb * GRAN;
+			HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(sz >> 32), (DWORD)sz, NULL);
+			uint8_t *v = sec ? MapViewOfFile(sec, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0) : NULL;
+			if (v) {
+				for (uint32_t sl = 0; sl < ntb; sl++)
+					memcpy(v + (uint64_t)sl * GRAN, s->a64_view[tb_file[sl]] + tb_foff[sl], GRAN);
+				for (size_t k = 0; k < nf; k++) {
+					const uint64_t va = tb_fixes[k].va, ga = va & ~(GRAN - 1);
+					for (uint32_t sl = 0; sl < ntb; sl++)
+						if (s->a64_tb_addr[sl] == ga) {
+							uint32_t *w = (uint32_t *)(void *)(v + (uint64_t)sl * GRAN + (va - ga));
+							if (!memcmp(w, tb_fixes[k].old, tb_fixes[k].n * 4)) {
+								for (uint32_t m = 0; m < tb_fixes[k].n; m++)
+									if (tb_fixes[k].put[m] != tb_fixes[k].old[m])
+										w[m] = tb_fixes[k].put[m];
+								patched++;
+							}
+							break;
+						}
+				}
+				s->a64_tb_sec = sec;
+				s->a64_tb_view = v;
+				MemoryBarrier();
+				s->a64_tb_n = ntb;
+				eprintf("ydkd-xnu: arm64e の影 TBFIX: %u か所 (%u 粒、%.1f KB) を RAM の写しで直した\n", patched, ntb, (double)sz / 1024.0);
+			} else if (sec) {
+				CloseHandle(sec);
+			}
+		}
+	}
 	s->build_ms = GetTickCount64() - t0;
 	if (r == 0)
 		eprintf("ydkd-xnu: arm64e の shared cache の影を使う: %s ほか %d 個 (%llu ms、mapping %u 個、粒 %u)\n", paths[0], n - 1,
@@ -1725,6 +1998,19 @@ static uint64_t locate(struct shadow *s, uint64_t addr, uint32_t *prot, HANDLE *
 	 * shadow_same が「違う」と答え、arch 層が __DATA_CONST の影を切って、その読みが全部 XNU まで来ていた)
 	 */
 	if (s->a64) { /* file ごとの section。ydkproc には読むだけで置く (実行は変換したコードがする) */
+		if (s->a64_tb_n) {
+			const uint64_t ga = addr & ~(GRAN - 1);
+			for (uint32_t k = 0; k < s->a64_tb_n; k++)
+				if (s->a64_tb_addr[k] == ga) {
+					if (prot)
+						*prot = YDK_PROT_READ;
+					if (sec)
+						*sec = s->a64_tb_sec;
+					if (view)
+						*view = s->a64_tb_view, *vsize = (uint64_t)s->a64_tb_n * GRAN;
+					return (uint64_t)k * GRAN + (addr - ga);
+				}
+		}
 		for (uint32_t i = 0; i < s->hdr.nmaps; i++)
 			if (addr >= s->hdr.maps[i].addr && addr < s->hdr.maps[i].addr + s->hdr.maps[i].size) {
 				const uint32_t f = s->hdr.maps[i].file;
@@ -1736,7 +2022,7 @@ static uint64_t locate(struct shadow *s, uint64_t addr, uint32_t *prot, HANDLE *
 					*view = s->a64_view[f], *vsize = s->a64_vsize[f];
 				return s->hdr.maps[i].foff + (addr - s->hdr.maps[i].addr);
 			}
-		return UINT64_MAX;
+		goto dc;
 	}
 	if (s->band) {
 		uint64_t r = band_locate(s, addr, prot, sec, view, vsize);
@@ -1758,6 +2044,8 @@ static uint64_t locate(struct shadow *s, uint64_t addr, uint32_t *prot, HANDLE *
 dc:
 	for (uint32_t i = 0; s->dc_on && i < s->dc.nmaps; i++) {
 		if (addr >= s->dc.maps[i].addr && addr < s->dc.maps[i].addr + s->dc.maps[i].size) {
+			if (s->a64)
+				a64_dc_ensure(s, i, addr - s->dc.maps[i].addr, (addr - s->dc.maps[i].addr) + 1);
 			if (prot)
 				*prot = s->dc.maps[i].prot;
 			if (sec)
@@ -1768,6 +2056,19 @@ dc:
 		}
 	}
 	return UINT64_MAX;
+}
+
+void shadow_prepare(int32_t sid, uint64_t addr, uint64_t size)
+{
+	struct shadow *s = get(sid);
+	if (!s || !s->a64 || !s->dc_on || !size)
+		return;
+	for (uint32_t i = 0; i < s->dc.nmaps; i++) {
+		if (addr >= s->dc.maps[i].addr && addr < s->dc.maps[i].addr + s->dc.maps[i].size) {
+			a64_dc_ensure(s, i, addr - s->dc.maps[i].addr, (addr - s->dc.maps[i].addr) + size);
+			return;
+		}
+	}
 }
 
 uint64_t shadow_foff(int32_t sid, uint64_t addr, uint32_t *prot)
@@ -2138,6 +2439,12 @@ static void band_order_save(struct shadow *s)
 int shadow_break(int32_t sid, uint32_t g)
 {
 	struct shadow *s = get(sid);
+	if (s && s->a64 && s->a64_tb_n && g > 0) {
+		for (uint32_t k = 0; k < s->a64_tb_n; k++)
+			if (s->a64_tb_gran[k] == g || s->a64_tb_gran[k] == g - 1)
+				return 1;
+		return 0;
+	}
 	if (!s || !s->band || !s->band_gpa || g == 0 || g >= s->band_ngran)
 		return 0;
 	/* 書き換えのある粒の写しは別のセクションなので、その前後でビューを分ける */

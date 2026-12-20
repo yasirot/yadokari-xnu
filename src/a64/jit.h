@@ -25,6 +25,9 @@ struct a64_jthr {
 	uint32_t mxcsr, host_mxcsr, pad;
 	uint64_t host_rsp, ras_base, ras_touched; /* ras_touched: ホストのスタックを、ここまで触ってある (a64_jit_run) */
 	uint64_t save[2];
+	uint64_t bbase2;     /* 基点 + 8 GB (direct map の EFLAGS 非破壊 movpc 用) */
+	uint64_t bbase_bin;  /* 単体バイナリ (dyld 等) direct map の実行時基点 */
+	uint64_t stubs[12];  /* 共通の部分の番地 (direct map の island が jmp [rbp + ...] で呼ぶ) */
 	struct a64_jthr *next; /* 全部のスレッドの一覧 */
 	int listed;
 	uint8_t page[4096 + 64]; /* 変換する前に、ゲストのページをここに写す (錠を持ってゲストのメモリを触らない) */
@@ -74,6 +77,7 @@ void a64_jit_reset(void);
  * 基点で作ったコードが残っている間に、違う base にしてはいけない (a64_dsc_attach は、違う番地のキャッシュを断る)
  */
 void a64_jit_bbase(uint64_t base, int emit);
+void a64_jit_bbase_bin(uint64_t base);
 
 /*
  * 使い回し: 今あるもの (前もって入れた変換だけのはず) を、戻る所として覚える
@@ -121,6 +125,21 @@ int a64_dsc_attach(const char *path, uint64_t va, const uint8_t *uuid);
 int a64_dsc_create(const char *path, const uint8_t *uuid, uint64_t base, uint32_t npages);
 int a64_dsc_save(void);
 int a64_dsc_finish(void);
+/*
+ * direct map 用の共有キャッシュのファイル (<dir>\<UUID>.dmaot。モード YDK_A64_DMAP=1):
+ * ページをコピーもリロケーションもせず PAGE_EXECUTE_READ で直に写して走らせる。
+ * 作る側 (aottool build-dmap / 試験): a64_dmap_create → 変換して a64_dmap_save → 最後に a64_dmap_finish (Pass 2 で直接分岐を結ぶ)。
+ * 使う側: a64_dmap_mode(1) で有効化し、a64_dsc_dir / a64_dmap_attach で開く
+ */
+void a64_dmap_mode(int on);
+int a64_dmap_attach(const char *path, uint64_t va, const uint8_t *uuid);
+int a64_dmap_bin_attach(const char *path, uint64_t va, const uint8_t *uuid);
+void a64_dmap_bin_probe(uint64_t pc);
+int a64_dmap_bin_active(void);
+int a64_dmap_create(const char *path, const uint8_t *uuid, uint64_t base, uint32_t npages);
+int a64_dmap_create_bin(const char *path, const uint8_t *uuid, uint64_t base, uint32_t npages, uint64_t entry_off, uint64_t entry_sig);
+int a64_dmap_save(void);
+int a64_dmap_finish(void);
 void a64_aot_count(void);
 
 /* 数えたもの。wall は rdtsc の数 */
@@ -132,6 +151,7 @@ struct a64_jstat {
 	uint64_t traps;     /* BRK / UDF を通った回数 (同じく) */
 	uint64_t dsc_pages; /* aot_pages のうち、共有キャッシュの分のファイルから */
 	uint64_t dsc_added; /* そのページに、実行中に足したブロック (先に変換した時の入口に無かった所。a64.aot に書かないので、毎回変換する) */
+	uint64_t dmap_hits; /* direct map のファイルから直に引いた回数 (コピー無し) */
 };
 extern struct a64_jstat a64_jstat;
 /* 1 なら、インタプリタに渡した命令を種類ごとに数える (a64_jit_print で出す) */
@@ -163,6 +183,11 @@ extern uint32_t a64_jit_lo, a64_jit_hi;
  * ファイル (a64_dsc_create。読む側は a64_dsc_attach が範囲を覚える) と試験。中身が鍵の a64.aot に書く時は返さない
  */
 extern int (*a64_jit_cut)(uint64_t pc);
+/*
+ * direct map を作る時だけ (aottool build-dmap / 試験): pc が direct map のファイルの中で結べる入口なら 1、そうでなければ 0 (TBFIX の 5 ページや範囲外)。
+ * NULL でなければ direct map 用のコード生成 (REL_PC 無し、未結合の分岐は S_miss / S_callmiss、結合予定の分岐は末尾の stub 無し) を行う
+ */
+extern int (*a64_jit_canlink)(uint64_t pc);
 /* 試験だけが入れる: まとめる命令の数の上限 (0 は上限のまま)。小さくして、数の限りで切る道と、切った続きのブロックを通す */
 extern unsigned a64_jit_pmax;
 /*

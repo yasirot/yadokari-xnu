@@ -42,6 +42,7 @@ struct as {
 	u32 nrel;
 	int over;
 	u64 bb; /* 0 でなければ: 基点 (jit.h の a64_jit_bbase)。ここから 8 GB の内のゲストの番地は、基点に足して作る (jit.c の movpc) */
+	int dmap; /* 1: direct map 用のコード生成 (REL_PC 無し) */
 };
 #define REL_PC 0x80000000u
 
@@ -193,6 +194,11 @@ enum { A_ADD, A_OR, A_ADC, A_SBB, A_AND, A_SUB, A_XOR, A_CMP };
 static inline void x_alu(struct as *a, int w, int op, int d, struct opd s)
 {
 	x_op(a, w, (u32)op << 3 | 3, d, s, 0);
+}
+/* d = d op s (d がメモリで s がレジスタ。CMP の時は d を書かない) */
+static inline void x_alu_mr(struct as *a, int w, int op, struct opd d, int s)
+{
+	x_op(a, w, (u32)op << 3 | 1, s, d, 0);
 }
 static void x_alui(struct as *a, int w, int op, struct opd d, i32 imm)
 {

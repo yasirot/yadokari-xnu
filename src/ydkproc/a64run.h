@@ -17,6 +17,7 @@ struct ydk_uslot *ydk_slot(int idx);
 uint64_t ydk_hstack(int idx);
 void ydk_slot_post(int idx); /* 枠のトラップを XNU に渡す */
 void ydk_slot_wait(int idx); /* 答え (US_USER) を待つ */
+int ydk_a64_try_ulock(int idx, const struct ydk_uregs *q, struct ydk_uregs *out); /* YDK_A64_ULOCK=1: プロセス内 ulock */
 
 /* a64run.c */
 void ydk_a64_fill(int idx, struct ydk_uregs *r, const void *context);

@@ -24,6 +24,7 @@ int shadow_is_a64(int32_t sid); /* arm64e の shared cache の影 (YDK_A64_SHADO
 const struct ydk_shadow_desc *shadow_desc(int32_t sid);
 uint64_t shadow_foff(int32_t sid, uint64_t addr, uint32_t *prot);
 uint64_t shadow_locate(int32_t sid, uint64_t addr, uint32_t *prot, HANDLE *sec);
+void shadow_prepare(int32_t sid, uint64_t addr, uint64_t size);
 void shadow_perf_dump(void);
 /*
  * 環境変数 YDK_DSCWS=1: ydkproc が触った影のページを数える (internal/todo/handoff-2026-12-04.md の次の手 1)。uproc.c が影の

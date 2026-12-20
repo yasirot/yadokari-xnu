@@ -30,6 +30,7 @@
 
 extern void kprintf(const char *fmt, ...) __printflike(1, 2);
 extern bool ydk_a64_on(void);
+extern int ydk_a64_fast_on(void);
 extern void ydk_pmap_sync(pmap_t pmap, vm_map_offset_t start, vm_map_offset_t end);
 
 #define A64K_MAGIC 0x4B343641u /* 'A64K' */
@@ -232,7 +233,8 @@ static uint64_t a64k_pac(struct a64_cpu *c, unsigned op, uint64_t v, uint64_t mo
 /* CPU ごとの、いま動かしている arm64 の状態 (0 の近くに触った時に名指しする) */
 static struct a64_cpu *a64k_cur[64];
 /* 割り込みの中などで使う arm64 のスタックの控え (確保できない所のため。読み込みの時に作る) */
-#define A64K_POOL 16
+#define A64K_POOL 32
+#define A64K_POOL_WAIT 24 /* ydk_a64_fast=1: 通常呼び出しも 0..23 を使い回し、24..31 の 8 枠を割り込み用に残す */
 #define A64K_RUNSZ (sizeof(struct a64_cpu) + A64K_STACK)
 static uint8_t *a64k_pool[A64K_POOL];
 static uint32_t a64k_pool_used;
@@ -282,10 +284,10 @@ a64k_run2(uint64_t pc, const uint64_t *args, int nargs, const uint64_t *stk, int
 	bool wait = ml_get_interrupts_enabled() && get_preemption_level() == 0;
 	int slot = -1;
 	uint8_t *mem = NULL;
-	if (wait)
-		mem = kalloc_data(sz, Z_WAITOK | Z_ZERO);
-	else {
-		for (int i = 0; i < A64K_POOL && mem == NULL; i++) {
+	int fast = ydk_a64_fast_on();
+	if (!wait || fast) {
+		int lim = wait ? A64K_POOL_WAIT : A64K_POOL;
+		for (int i = 0; i < lim && mem == NULL; i++) {
 			uint32_t old = __atomic_load_n(&a64k_pool_used, __ATOMIC_RELAXED);
 			if ((old & (1u << i)) == 0 && a64k_pool[i] != NULL &&
 			    __atomic_compare_exchange_n(&a64k_pool_used, &old, old | (1u << i), false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
@@ -294,6 +296,11 @@ a64k_run2(uint64_t pc, const uint64_t *args, int nargs, const uint64_t *stk, int
 				memset(mem, 0, sizeof(struct a64_cpu));
 			}
 		}
+	}
+	if (mem == NULL && wait) {
+		mem = kalloc_data(sz, fast ? Z_WAITOK : (Z_WAITOK | Z_ZERO));
+		if (mem != NULL && fast)
+			memset(mem, 0, sizeof(struct a64_cpu));
 	}
 	if (mem == NULL) {
 		kprintf("ydk_a64k: arm64 のスタックを取れない (%s)\n", wait ? "待って" : "待たずに。控えが全部使われている");

@@ -55,9 +55,11 @@ static struct {
 } xseg[8];
 static int nxseg;
 static uint8_t *pm_bits, *pm_calls; /* pm_calls: そのうち、BL の先 (a64_jit_cut のビット 1)。A64_BB か A64_DSC_OUT の時だけ付ける (道具が、共有キャッシュの分のファイルを作る時の形) */
-static uint64_t pm_lo, pm_hi;
+static uint64_t pm_lo, pm_hi, pm_skip = ~0ull;
 static int pm_in(uint64_t pc)
 {
+	if ((pc & ~0xfffull) == pm_skip)
+		return 0;
 	for (int k = 0; k < nxseg; k++)
 		if (pc - xseg[k].va < xseg[k].size)
 			return 1;
@@ -65,14 +67,20 @@ static int pm_in(uint64_t pc)
 }
 static int pm_cut(uint64_t pc)
 {
-	if (pc < pm_lo || pc >= pm_hi)
+	if (pc < pm_lo || pc >= pm_hi || (pc & ~0xfffull) == pm_skip)
 		return 0;
 	return (pm_bits[(pc - pm_lo) / 32] >> ((pc - pm_lo) / 4 & 7) & 1) | (pm_calls[(pc - pm_lo) / 32] >> ((pc - pm_lo) / 4 & 7) & 1) << 1;
 }
+static int pm_canlink(uint64_t pc)
+{
+	return (pm_cut(pc) & 1) != 0;
+}
 static void pm_mark(uint64_t pc, int call)
 {
+	if (!pm_in(pc))
+		return;
 	pm_bits[(pc - pm_lo) / 32] |= (uint8_t)(1u << ((pc - pm_lo) / 4 & 7));
-	if (call && (getenv("A64_BB") || getenv("A64_DSC_OUT")))
+	if (call && (getenv("A64_BB") || getenv("A64_DSC_OUT") || getenv("A64_DMAP_OUT") || getenv("A64_BMAP_OUT")))
 		pm_calls[(pc - pm_lo) / 32] |= (uint8_t)(1u << ((pc - pm_lo) / 4 & 7));
 }
 static void pm_on(void)
@@ -85,11 +93,15 @@ static void pm_on(void)
 		pm_hi = xseg[k].va + xseg[k].size > pm_hi ? xseg[k].va + xseg[k].size : pm_hi;
 	}
 	pm_lo &= ~0xfffull;
+	if (getenv("A64_DMAP_SKIP"))
+		pm_skip = pm_lo + (uint64_t)strtoull(getenv("A64_DMAP_SKIP"), NULL, 0) * 4096;
 	pm_bits = calloc(2, (size_t)((pm_hi - pm_lo) / 32 + 64));
 	pm_calls = pm_bits + (pm_hi - pm_lo) / 32 + 64;
 	for (int k = 0; k < nxseg; k++)
 		a64_jit_scan((const uint8_t *)(uintptr_t)xseg[k].va, xseg[k].va, xseg[k].size, pm_mark, pm_in);
 	a64_jit_cut = pm_cut;
+	if (getenv("A64_DMAP_OUT") || getenv("A64_BMAP_OUT"))
+		a64_jit_canlink = pm_canlink;
 	a64_jit_pmax = (unsigned)atoi(getenv("A64_PM")) > 1 ? (unsigned)atoi(getenv("A64_PM")) : 0; /* A64_PM=<2 以上>: まとめる命令の数の上限 */
 }
 static int load(const char *path)
@@ -637,14 +649,58 @@ int main(int argc, char **argv)
 	}
 	dlo &= ~0xfffull;
 	const char *dout = jit && nxseg ? getenv("A64_DSC_OUT") : NULL;
+	const char *dmout = jit && nxseg ? getenv("A64_DMAP_OUT") : NULL;
+	const char *bmout = jit && nxseg ? getenv("A64_BMAP_OUT") : NULL;
 	if (dout && !a64_dsc_create(dout, uuid, dlo, (uint32_t)((dhi - dlo + 0xfff) >> 12))) {
 		printf("共有キャッシュの分のファイルを作れない\n");
 		return 2;
+	}
+	if (dmout || bmout) {
+		extern SRWLOCK jit_lock;
+		struct jblk *jit_translate(uint64_t pc, const uint32_t *page);
+		int jit_has(uint64_t pc);
+		const uint32_t np = (uint32_t)((dhi - dlo + 0xfff) >> 12);
+		uint64_t sig = 0;
+		memcpy(&sig, (const void *)(uintptr_t)dlo, 8);
+		const int okc = bmout ? a64_dmap_create_bin(bmout, uuid, dlo, np, 0, sig) : a64_dmap_create(dmout, uuid, dlo, np);
+		if (!okc) {
+			printf("direct map ファイルを作れない\n");
+			return 2;
+		}
+		/* 実行可能セグメントの全ページ (pm_skip を除く) を変換して direct map を作る */
+		for (int k = 0; k < nxseg; k++) {
+			for (uint64_t pb = xseg[k].va & ~0xfffull; pb < xseg[k].va + xseg[k].size; pb += 4096) {
+				if (pb == pm_skip)
+					continue;
+				AcquireSRWLockExclusive(&jit_lock);
+				for (uint32_t w = 0; w < 1024; w++) {
+					uint64_t pc = pb + 4ull * w;
+					if ((pm_cut(pc) & 1) && !jit_has(pc))
+						jit_translate(pc, (const uint32_t *)(uintptr_t)pb);
+				}
+				ReleaseSRWLockExclusive(&jit_lock);
+			}
+		}
+		int saved = a64_dmap_save();
+		int fin = saved > 0 && a64_dmap_finish();
+		printf("direct map%s 作成: ページ %d、%s\n", bmout ? " (bin)" : "", saved, fin ? "OK" : "NG");
+		return fin ? 0 : 1;
 	}
 	if (jit && nxseg && getenv("A64_DSC")) {
 		uuid[15] ^= getenv("A64_DSC_UUID") != NULL;
 		printf("共有キャッシュの分のファイル: %s\n", a64_dsc_attach(getenv("A64_DSC"), dlo, uuid) ? "開いた" : "使えない");
 	}
+	if (jit && nxseg && getenv("A64_DMAP")) {
+		uuid[15] ^= getenv("A64_DSC_UUID") != NULL;
+		a64_dmap_mode(1);
+		printf("direct map: %s\n", a64_dmap_attach(getenv("A64_DMAP"), dlo, uuid) ? "開いた" : "使えない");
+	}
+	if (jit && nxseg && getenv("A64_BMAP")) {
+		uuid[15] ^= getenv("A64_DSC_UUID") != NULL;
+		a64_dmap_mode(1);
+		printf("direct map (bin): %s\n", a64_dmap_bin_attach(getenv("A64_BMAP"), dlo, uuid) ? "開いた" : "使えない");
+	}
+	const int dm_inval = jit && nxseg && getenv("A64_DMAP_INVAL") != NULL;
 	uint64_t insns = 0;
 	for (int set = 0; set < 2; set++)
 	for (int t = 0; (set ? a64_ops : a64_cases)[t]; t++) {
@@ -654,6 +710,8 @@ int main(int argc, char **argv)
 		if (strncmp(name, only, strlen(only)))
 			continue;
 		ran++;
+		if (dm_inval && ran == 5)
+			a64_jit_inval(dlo, 4096);
 		for (int r = 0; r < rounds && wrong < 1; r++) {
 			uint64_t a = val(), b = val(), c = val();
 			for (int k = 0; k < 64; k++) {
@@ -732,8 +790,8 @@ int main(int argc, char **argv)
 			printf("NG 共有キャッシュの分のファイルを書けない\n");
 			bad++;
 		}
-		printf("  JIT: ブロック %llu (うち AOT から %llu)、インタプリタへ %llu、あふれ %llu、AOT に書いたページ %llu、戻り番地の積みすぎ %llu、捨てたコードへの戻り %llu\n", (unsigned long long)a64_jstat.blocks, (unsigned long long)a64_jstat.aot_blocks,
-		       (unsigned long long)a64_jstat.steps, (unsigned long long)a64_jstat.full, (unsigned long long)a64_jstat.aot_saved, (unsigned long long)a64_jstat.rasfull, (unsigned long long)a64_jstat.dead_ret);
+		printf("  JIT: ブロック %llu (うち AOT から %llu)、direct map %llu、インタプリタへ %llu、あふれ %llu、AOT に書いたページ %llu、戻り番地の積みすぎ %llu、捨てたコードへの戻り %llu\n", (unsigned long long)a64_jstat.blocks, (unsigned long long)a64_jstat.aot_blocks,
+		       (unsigned long long)a64_jstat.dmap_hits, (unsigned long long)a64_jstat.steps, (unsigned long long)a64_jstat.full, (unsigned long long)a64_jstat.aot_saved, (unsigned long long)a64_jstat.rasfull, (unsigned long long)a64_jstat.dead_ret);
 	}
 	return bad != 0;
 }

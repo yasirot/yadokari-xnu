@@ -117,5 +117,35 @@ A64_JIT=262144 A64_DSC=$B/td.aot $B/a64test.exe $e 100 >$B/dsc.txt || bad=1
 aotn $B/dsc.txt; [ "$na" -gt 0 -a "$na" -lt "$all" -a "$nb" -gt $(($na + 20)) ] || { echo "NG 壊したものを使っている (共有キャッシュの分)"; bad=1; }
 A64_JIT=262144 A64_DSC=$B/td3.aot $B/a64test.exe $e 100 >$B/dsc.txt || bad=1
 aotn $B/dsc.txt; [ "$na" = 0 ] || { echo "NG 作りかけのファイルを使っている"; bad=1; }
+# direct map の形 (PAGE_EXECUTE_READ で直に写す。リロケーション・コピー・表登録無し): 作る、使う、除外ページ (TBFIX 模擬)、深い呼び出し (rasfull)、違う UUID、inval
+rm -f $B/tdm.dmaot $B/tdms.dmaot
+dmn() { cat $1; set -- $(sed -n "s/.*ブロック \([0-9]*\) (うち AOT から \([0-9]*\))、direct map \([0-9]*\).*/\1 \2 \3/p" $1); nb=$1; na=$2; dm=$3; }
+A64_JIT=262144 A64_PM=1 A64_DMAP_OUT=$B/tdm.dmaot $B/a64test.exe $e 1 || bad=1
+A64_JIT=262144 A64_DMAP=$B/tdm.dmaot $B/a64test.exe $e 100 >$B/dmap.txt || bad=1
+dmn $B/dmap.txt; [ "$dm" -gt 0 -a "$nb" -le 3 ] || { echo "NG direct map が使われていない (nb=$nb dm=$dm)"; bad=1; }
+# 1 ページ除外 (TBFIX 模擬): 除外ページへの S_callmiss / S_miss と、jit_base → dmap の trampoline 結合を通す
+A64_JIT=262144 A64_PM=1 A64_DMAP_SKIP=1 A64_DMAP_OUT=$B/tdms.dmaot $B/a64test.exe $e 1 || bad=1
+A64_JIT=262144 A64_DMAP=$B/tdms.dmaot $B/a64test.exe $e 100 >$B/dmaps.txt || bad=1
+dmn $B/dmaps.txt; [ "$dm" -gt 0 -a "$nb" -ge 1 ] || { echo "NG direct map 除外ページの道を通っていない (nb=$nb dm=$dm)"; bad=1; }
+# BL だけの深い呼び出し: direct map の中での戻り番地の積みすぎ例外 (a64_jit_priv → jit_loc_at → a64_dmap_loc)
+A64_JIT=262144 A64_DMAP=$B/tdm.dmaot $B/a64test.exe $e 30 i_deepbl >$B/dmdeep.txt || bad=1
+[ "$(rasn $B/dmdeep.txt)" -gt 0 ] || { echo "NG direct map で積みすぎを見ていない"; bad=1; }
+# 違う UUID は断る
+A64_JIT=262144 A64_DMAP=$B/tdm.dmaot A64_DSC_UUID=1 $B/a64test.exe $e 30 >$B/dmapu.txt || bad=1
+dmn $B/dmapu.txt; [ "$dm" = 0 ] || { echo "NG 違う UUID の direct map を使っている"; bad=1; }
+# 実行中の書き換え (a64_jit_inval) で direct map を安全に切って通常 JIT に戻る
+A64_JIT=262144 A64_DMAP=$B/tdm.dmaot A64_DMAP_INVAL=1 $B/a64test.exe $e 30 >$B/dmapi.txt || bad=1
+dmn $B/dmapi.txt; [ "$dm" -gt 0 -a "$nb" -gt 10 ] || { echo "NG direct map の inval が効いていない (nb=$nb dm=$dm)"; bad=1; }
+# 単体バイナリ (kind=2、dyld など) の direct map: 作成、実行、深い呼び出し (rasfull)、違う UUID 拒否、inval
+rm -f $B/tdmb.dmaot
+A64_JIT=262144 A64_PM=1 A64_BMAP_OUT=$B/tdmb.dmaot $B/a64test.exe $e 1 || bad=1
+A64_JIT=262144 A64_BMAP=$B/tdmb.dmaot $B/a64test.exe $e 100 >$B/bmap.txt || bad=1
+dmn $B/bmap.txt; [ "$dm" -gt 0 -a "$nb" -le 3 ] || { echo "NG direct map (bin) が使われていない (nb=$nb dm=$dm)"; bad=1; }
+A64_JIT=262144 A64_BMAP=$B/tdmb.dmaot $B/a64test.exe $e 30 i_deepbl >$B/bmdeep.txt || bad=1
+[ "$(rasn $B/bmdeep.txt)" -gt 0 ] || { echo "NG direct map (bin) で積みすぎを見ていない"; bad=1; }
+A64_JIT=262144 A64_BMAP=$B/tdmb.dmaot A64_DSC_UUID=1 $B/a64test.exe $e 30 >$B/bmapu.txt || bad=1
+dmn $B/bmapu.txt; [ "$dm" = 0 ] || { echo "NG 違う UUID の direct map (bin) を使っている"; bad=1; }
+A64_JIT=262144 A64_BMAP=$B/tdmb.dmaot A64_DMAP_INVAL=1 $B/a64test.exe $e 30 >$B/bmapi.txt || bad=1
+dmn $B/bmapi.txt; [ "$dm" -gt 0 -a "$nb" -gt 10 ] || { echo "NG direct map (bin) の inval が効いていない (nb=$nb dm=$dm)"; bad=1; }
 [ $bad = 0 ] && echo "PASS a64" || echo "FAIL a64"
 exit $bad

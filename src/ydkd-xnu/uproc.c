@@ -213,6 +213,9 @@ struct uproc {
 	/* YDK_TRACE_RIP: その番地の例外の後、このプロセスの次の例外をいくつ出すか (dbg_trace)。数えた例外 (プロセス、枠ごと) */
 	int trace_left;
 	uint32_t nexc_all, nexc_slot[YDK_USLOTS];
+	/* YDK_UMAP_F_ASYNC: 非同期 umap_batch 処理中のレーン番号 + 1 (0 は未使用) とその直列化ロック */
+	volatile LONG async_lane;
+	SRWLOCK async_lock;
 };
 
 static struct uproc up[MAX_UPROC + 1];
@@ -2688,6 +2691,8 @@ static VOID CALLBACK destroy_work(PTP_CALLBACK_INSTANCE inst, PVOID arg)
 	CallbackMayRunLong(inst);
 	a64_reap(arg);
 }
+static inline void uproc_async_drain(struct uproc *u, int32_t upid);
+
 void uproc_destroy(int32_t upid)
 {
 	uproc_lock();
@@ -2700,6 +2705,7 @@ void uproc_destroy(int32_t upid)
 	uproc_unlock();
 	/* BUSY を見る前に区間へ入った CPU (urun、upoll などの途中) が出るのを待つ。この後は誰もこの項目に来ない */
 	rd_sync(upid);
+	uproc_async_drain(u, upid);
 	/* 環境変数 YDK_UTIMING=1: 往復の時間の内訳を出す (トラップを渡してから再開まで) */
 	if (getenv("YDK_UTIMING")) {
 		double f = tsc_per_us();
@@ -3382,8 +3388,13 @@ static void pta_note(struct uproc *u, uint64_t va)
 /* 外側: 遅かった回 (100 µs を超えた) を、YDK_SLOWTRAP の名前の ydkproc なら輪に入れる (番地、長さ、通った道) */
 static int32_t uproc_map_inner(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot);
 
+static inline void uproc_async_drain(struct uproc *u, int32_t upid);
+
 int32_t uproc_map(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
 {
+	struct uproc *u0 = get(upid);
+	if (u0)
+		uproc_async_drain(u0, upid);
 	if ((prot & YDK_PROT_EXEC) && hostfs_gsabs_on()) {
 		/* 低い番地の置き場のサイトの戻りの欄 (実行できる形で写す前に) */
 		struct uproc *gu = get(upid);
@@ -3420,17 +3431,22 @@ static int uproc_prefetch_on(void)
 	return uproc_prefetch_mode > 0 && uproc_prefetch_fn != NULL;
 }
 
-int32_t uproc_map_batch(int32_t upid, const struct ydk_umap_ent *ents, uint32_t n, uint32_t flags)
+static int32_t uunmap_do(int32_t upid, uint64_t va, uint64_t size);
+
+static int32_t uproc_map_batch_sync(struct uproc *u, int32_t upid, const struct ydk_umap_ent *ents, uint32_t n, uint32_t flags)
 {
-	struct uproc *u = get(upid);
-	if (!u)
-		return -1;
 	int32_t r = 0;
 	int do_pf = (flags & YDK_UMAP_F_PREFETCH) && uproc_prefetch_on();
 	uproc_prefetch_entry_t pfe[128];
 	ULONG_PTR npf = 0;
 	int gsabs = hostfs_gsabs_on();
 	for (uint32_t i = 0; i < n; i++) {
+		if (ents[i].pad == YDK_UMAP_OP_UNMAP) {
+			int32_t rr = uunmap_do(upid, ents[i].va, ents[i].size);
+			if (rr != 0)
+				r = rr;
+			continue;
+		}
 		uint64_t va = ents[i].va, pa = ents[i].pa, size = ents[i].size;
 		uint32_t prot = ents[i].prot;
 		if ((prot & YDK_PROT_EXEC) && gsabs)
@@ -3456,6 +3472,258 @@ int32_t uproc_map_batch(int32_t upid, const struct ydk_umap_ent *ents, uint32_t 
 	if (do_pf && npf > 0)
 		(void)uproc_prefetch_fn(u->proc, npf, pfe, 0);
 	return r;
+}
+
+/*
+ * YDK_UMAP_F_ASYNC / YDK_UMAP_F_SYNC: fork_start / file_replay の vm_fault とホスト側の MapViewOfFile3 を
+ * 重ねて実行するための軽量パイプライン (2026-12-20)。初回 ASYNC 時のみワーカースレッドを起動するため、
+ * 既定 (ydk_fork_pipe=0) ではスレッドを作らずオーバーヘッド 0。
+ */
+#define ASYNC_LANES 4
+#define ASYNC_RING 512u
+#define ASYNC_MASK (ASYNC_RING - 1u)
+struct umap_async_lane {
+	_Alignas(64) volatile LONG claimed;
+	volatile LONG state; /* 0: idle, 1: active, 2: done */
+	volatile uint32_t head, tail;
+	volatile LONG sync_req;
+	volatile LONG w_sleep, p_sleep;
+	int32_t upid;
+	struct uproc *u;
+	uint32_t do_pf;
+	int32_t err;
+	HANDLE thr, wake_ev, done_ev;
+	struct ydk_umap_ent ring[ASYNC_RING];
+};
+static struct umap_async_lane async_lanes[ASYNC_LANES];
+static volatile LONG async_inited; /* 0: uninit, 1: initing, 2: ready */
+
+static DWORD WINAPI umap_async_worker(LPVOID arg)
+{
+	struct umap_async_lane *l = (struct umap_async_lane *)arg;
+	uproc_prefetch_entry_t pfe[128];
+	uint64_t spin_lim = (uint64_t)(tsc_per_us() * 50.0);
+	if (spin_lim < 20000)
+		spin_lim = 20000;
+	for (;;) {
+		/* アイドル待ち: state == 1 になるまで短く空回りして眠る */
+		uint64_t t0 = __rdtsc();
+		while (__atomic_load_n(&l->state, __ATOMIC_ACQUIRE) != 1) {
+			if (__rdtsc() - t0 < spin_lim) {
+				_mm_pause();
+				continue;
+			}
+			__atomic_store_n(&l->w_sleep, 1, __ATOMIC_SEQ_CST);
+			if (__atomic_load_n(&l->state, __ATOMIC_SEQ_CST) != 1)
+				WaitForSingleObject(l->wake_ev, INFINITE);
+			__atomic_store_n(&l->w_sleep, 0, __ATOMIC_SEQ_CST);
+			t0 = __rdtsc();
+		}
+		struct uproc *u = l->u;
+		int32_t upid = l->upid;
+		int gsabs = hostfs_gsabs_on();
+		int pf_en = uproc_prefetch_on();
+		ULONG_PTR npf = 0;
+		int32_t err = 0;
+		uint32_t t = l->tail;
+		for (;;) {
+			uint32_t h = __atomic_load_n(&l->head, __ATOMIC_ACQUIRE);
+			if (t != h) {
+				while (t != h) {
+					const struct ydk_umap_ent *e = &l->ring[t & ASYNC_MASK];
+					if (e->pad == YDK_UMAP_OP_UNMAP) {
+						int32_t rr = uunmap_do(upid, e->va, e->size);
+						if (rr != 0)
+							err = rr;
+						t++;
+						continue;
+					}
+					uint64_t va = e->va, pa = e->pa, size = e->size;
+					uint32_t prot = e->prot;
+					if ((prot & YDK_PROT_EXEC) && gsabs)
+						gsabs_fill(u, va, pa, size);
+					int32_t rr = uproc_map_inner(upid, va, pa, size, prot);
+					if (rr != 0)
+						err = rr;
+					else {
+						if (drp_any && (prot & YDK_PROT_EXEC))
+							dr_check_map(u, va, pa, size);
+						if (pf_en && (uproc_prefetch_mode >= 2 || !(prot & YDK_PROT_WRITE))) {
+							if (npf > 0 &&
+							    (uintptr_t)pfe[npf - 1].VirtualAddress + pfe[npf - 1].NumberOfBytes == (uintptr_t)va) {
+								pfe[npf - 1].NumberOfBytes += (SIZE_T)size;
+							} else if (npf < 128) {
+								pfe[npf].VirtualAddress = (PVOID)(uintptr_t)va;
+								pfe[npf].NumberOfBytes = (SIZE_T)size;
+								npf++;
+							}
+						}
+					}
+					t++;
+				}
+				__atomic_store_n(&l->tail, t, __ATOMIC_RELEASE);
+				continue;
+			}
+			if (__atomic_load_n(&l->sync_req, __ATOMIC_ACQUIRE)) {
+				if (__atomic_load_n(&l->head, __ATOMIC_ACQUIRE) != t)
+					continue;
+				break;
+			}
+			uint64_t w0 = __rdtsc();
+			while (__atomic_load_n(&l->head, __ATOMIC_ACQUIRE) == t &&
+			       !__atomic_load_n(&l->sync_req, __ATOMIC_ACQUIRE)) {
+				if (__rdtsc() - w0 < spin_lim) {
+					_mm_pause();
+					continue;
+				}
+				__atomic_store_n(&l->w_sleep, 1, __ATOMIC_SEQ_CST);
+				if (__atomic_load_n(&l->head, __ATOMIC_SEQ_CST) == t &&
+				    !__atomic_load_n(&l->sync_req, __ATOMIC_SEQ_CST))
+					WaitForSingleObject(l->wake_ev, INFINITE);
+				__atomic_store_n(&l->w_sleep, 0, __ATOMIC_SEQ_CST);
+				w0 = __rdtsc();
+			}
+		}
+		if (l->do_pf && pf_en && npf > 0)
+			(void)uproc_prefetch_fn(u->proc, npf, pfe, 0);
+		l->err = err;
+		__atomic_store_n(&l->state, 2, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&l->p_sleep, __ATOMIC_SEQ_CST))
+			SetEvent(l->done_ev);
+	}
+	return 0;
+}
+
+static void umap_async_ensure_init(void)
+{
+	if (__atomic_load_n(&async_inited, __ATOMIC_ACQUIRE) == 2)
+		return;
+	if (InterlockedCompareExchange(&async_inited, 1, 0) == 0) {
+		for (int i = 0; i < ASYNC_LANES; i++) {
+			async_lanes[i].wake_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+			async_lanes[i].done_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+			async_lanes[i].thr = CreateThread(NULL, 64 * 1024, umap_async_worker, &async_lanes[i], 0, NULL);
+		}
+		__atomic_store_n(&async_inited, 2, __ATOMIC_RELEASE);
+	} else {
+		while (__atomic_load_n(&async_inited, __ATOMIC_ACQUIRE) != 2)
+			_mm_pause();
+	}
+}
+
+static inline void umap_async_push(struct umap_async_lane *l, const struct ydk_umap_ent *ents, uint32_t n)
+{
+	uint32_t off = 0;
+	while (off < n) {
+		uint32_t h = l->head;
+		uint32_t t = __atomic_load_n(&l->tail, __ATOMIC_ACQUIRE);
+		uint32_t avail = ASYNC_RING - (h - t);
+		if (avail == 0) {
+			_mm_pause();
+			continue;
+		}
+		uint32_t chunk = n - off;
+		if (chunk > avail)
+			chunk = avail;
+		for (uint32_t i = 0; i < chunk; i++)
+			l->ring[(h + i) & ASYNC_MASK] = ents[off + i];
+		__atomic_store_n(&l->head, h + chunk, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&l->w_sleep, __ATOMIC_SEQ_CST))
+			SetEvent(l->wake_ev);
+		off += chunk;
+	}
+}
+
+static int32_t uproc_async_sync_u(struct uproc *u, int32_t upid, const struct ydk_umap_ent *ents, uint32_t n, uint32_t flags)
+{
+	AcquireSRWLockExclusive(&u->async_lock);
+	LONG li = u->async_lane;
+	if (li == 0) {
+		ReleaseSRWLockExclusive(&u->async_lock);
+		return n > 0 ? uproc_map_batch_sync(u, upid, ents, n, flags & YDK_UMAP_F_PREFETCH) : 0;
+	}
+	struct umap_async_lane *l = &async_lanes[li - 1];
+	if (n > 0)
+		umap_async_push(l, ents, n);
+	l->do_pf = (flags & YDK_UMAP_F_PREFETCH) != 0;
+	__atomic_store_n(&l->sync_req, 1, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&l->w_sleep, __ATOMIC_SEQ_CST))
+		SetEvent(l->wake_ev);
+	uint64_t t0 = __rdtsc();
+	uint64_t spin_lim = (uint64_t)(tsc_per_us() * 200.0);
+	while (__atomic_load_n(&l->state, __ATOMIC_ACQUIRE) != 2) {
+		if (__rdtsc() - t0 < spin_lim) {
+			_mm_pause();
+			continue;
+		}
+		__atomic_store_n(&l->p_sleep, 1, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&l->state, __ATOMIC_SEQ_CST) != 2)
+			WaitForSingleObject(l->done_ev, INFINITE);
+		__atomic_store_n(&l->p_sleep, 0, __ATOMIC_SEQ_CST);
+		t0 = __rdtsc();
+	}
+	int32_t err = l->err;
+	__atomic_store_n(&u->async_lane, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&l->state, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&l->claimed, 0, __ATOMIC_RELEASE);
+	ReleaseSRWLockExclusive(&u->async_lock);
+	return err;
+}
+
+int32_t uproc_map_batch(int32_t upid, const struct ydk_umap_ent *ents, uint32_t n, uint32_t flags)
+{
+	struct uproc *u = get(upid);
+	if (!u)
+		return -1;
+	if (__builtin_expect((flags & (YDK_UMAP_F_ASYNC | YDK_UMAP_F_SYNC)) == 0, 1)) {
+		uproc_async_drain(u, upid);
+		return uproc_map_batch_sync(u, upid, ents, n, flags);
+	}
+	if (flags & YDK_UMAP_F_ASYNC) {
+		if (n == 0)
+			return 0;
+		AcquireSRWLockExclusive(&u->async_lock);
+		LONG li = u->async_lane;
+		struct umap_async_lane *l = NULL;
+		if (li == 0) {
+			umap_async_ensure_init();
+			for (int i = 0; i < ASYNC_LANES; i++) {
+				if (InterlockedCompareExchange(&async_lanes[i].claimed, 1, 0) == 0) {
+					l = &async_lanes[i];
+					l->upid = upid;
+					l->u = u;
+					l->head = 0;
+					l->tail = 0;
+					l->sync_req = 0;
+					l->p_sleep = 0;
+					l->do_pf = 0;
+					l->err = 0;
+					__atomic_store_n(&u->async_lane, i + 1, __ATOMIC_RELEASE);
+					/* 最初のエントリを積んでから state=1 で起こす */
+					uint32_t first = n < ASYNC_RING ? n : ASYNC_RING;
+					for (uint32_t j = 0; j < first; j++)
+						l->ring[j] = ents[j];
+					l->head = first;
+					__atomic_store_n(&l->state, 1, __ATOMIC_SEQ_CST);
+					if (__atomic_load_n(&l->w_sleep, __ATOMIC_SEQ_CST))
+						SetEvent(l->wake_ev);
+					if (first < n)
+						umap_async_push(l, ents + first, n - first);
+					ReleaseSRWLockExclusive(&u->async_lock);
+					return 0;
+				}
+			}
+			/* 全レーン使用中なら同期にフォールバック */
+			ReleaseSRWLockExclusive(&u->async_lock);
+			return uproc_map_batch_sync(u, upid, ents, n, flags & YDK_UMAP_F_PREFETCH);
+		}
+		l = &async_lanes[li - 1];
+		umap_async_push(l, ents, n);
+		ReleaseSRWLockExclusive(&u->async_lock);
+		return 0;
+	}
+	/* YDK_UMAP_F_SYNC */
+	return uproc_async_sync_u(u, upid, ents, n, flags);
 }
 
 static int32_t uproc_map_inner(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
@@ -3816,8 +4084,18 @@ static int32_t unmap_piece(struct uproc *u, uint64_t va, uint64_t end)
 static int32_t uunmap_do(int32_t upid, uint64_t va, uint64_t size);
 
 /* 外側: 遅かった回 (100 µs を超えた) を輪に入れる (uproc_map と同じ) */
+static inline void uproc_async_drain(struct uproc *u, int32_t upid)
+{
+	if (__builtin_expect(__atomic_load_n(&u->async_lane, __ATOMIC_ACQUIRE) == 0, 1))
+		return;
+	(void)uproc_async_sync_u(u, upid, NULL, 0, YDK_UMAP_F_SYNC);
+}
+
 int32_t uproc_unmap(int32_t upid, uint64_t va, uint64_t size)
 {
+	struct uproc *u0 = get(upid);
+	if (u0)
+		uproc_async_drain(u0, upid);
 	if (!ydk_perf)
 		return uunmap_do(upid, va, size);
 	struct uproc *u = get(upid);
@@ -3890,6 +4168,7 @@ int32_t uproc_busy(int32_t upid, uint64_t *ranges, uint32_t max)
 	struct uproc *u = get(upid);
 	if (!u)
 		return -1;
+	uproc_async_drain(u, upid);
 	if (vad_track_on() && u->busy_ok) {
 		uint32_t n = (uint32_t)u->nbusy < max ? (uint32_t)u->nbusy : max;
 		for (uint32_t i = 0; i < n; i++) {
@@ -3936,6 +4215,7 @@ int32_t uproc_range_free(int32_t upid, uint64_t va, uint64_t size)
 	struct uproc *u = get(upid);
 	if (!u)
 		return -1;
+	uproc_async_drain(u, upid);
 	uint64_t end = va + size;
 	if (sv_evict_unconfirmed(u, va, end))
 		return 1;
@@ -3958,6 +4238,7 @@ int32_t uproc_protect(int32_t upid, uint64_t va, uint64_t size, uint32_t prot)
 	struct uproc *u = get(upid);
 	if (!u)
 		return -1;
+	uproc_async_drain(u, upid);
 	if (!u->mapped || u->mapped->n == 0 || size == 0)
 		return 0;
 	/*
@@ -5482,6 +5763,7 @@ static void sv_place_run(struct uproc *u, HANDLE sec, int32_t sid, uint64_t slid
 	free(bad);
 	uint32_t prot = 0;
 	HANDLE msec = NULL;
+	shadow_prepare(sid, lo - slide, hi - lo);
 	uint64_t fo = shadow_locate(sid, lo - slide, &prot, &msec);
 	if (msec)
 		sec = msec; /* __DATA_CONST は別の区画 (版 26) */
@@ -5530,6 +5812,7 @@ int32_t uproc_shadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va
 	HANDLE sec = shadow_section(sid);
 	if (!u || !d || !sec || sv_init() < 0)
 		return -1;
+	uproc_async_drain(u, upid);
 	uint64_t t0 = ydk_perf ? __rdtsc() : 0;
 	uint32_t nn = 0;
 	int sim = sim_on();
@@ -5695,6 +5978,7 @@ int32_t uproc_shadow_sync_units(const struct ydk_sh_units_req *req)
 			res[j] = -1;
 		return -1;
 	}
+	uproc_async_drain(u, upid);
 	uint64_t t0 = ydk_perf ? __rdtsc() : 0;
 	int sim = sim_on();
 	uint8_t hit_buf[512];
@@ -6329,6 +6613,8 @@ static void veh_check_stack(struct uproc *u, int32_t upid, int t, uint64_t rsp, 
 int32_t uproc_run(int32_t upid, int32_t *utid, const struct ydk_uregs *regs)
 {
 	struct uproc *u = get(upid);
+	if (u)
+		uproc_async_drain(u, upid);
 	if (u)
 		veh_check_stack(u, upid, *utid, regs->gpr[4], *utid ? "再開" : "新しいスレッド");
 	if (!u) {

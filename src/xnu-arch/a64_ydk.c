@@ -47,6 +47,21 @@ extern char *commPagePtr64; /* x86_64 の commpage (カーネルの番地)。CPU
 static LCK_GRP_DECLARE(a64_comm_grp, "ydk_a64_comm");
 static LCK_MTX_DECLARE(a64_comm_mtx, &a64_comm_grp);
 static ipc_port_t a64_comm_handle;
+static uint8_t *a64_comm_kva;
+static int a64_fast_mode = -1;
+
+/* 起動の引数 ydk_a64_fast=1 (既定 0): arm64 起動経路の高速化 (commpage boottime / commpage 先置き / protfault / alloc_prof) */
+int ydk_a64_fast_on(void);
+int
+ydk_a64_fast_on(void)
+{
+	if (a64_fast_mode < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("ydk_a64_fast", &v, sizeof(v));
+		a64_fast_mode = v > 0;
+	}
+	return a64_fast_mode;
+}
 
 static void
 a64_comm_fill(uint8_t *p)
@@ -67,6 +82,10 @@ a64_comm_fill(uint8_t *p)
 	p[0x36] = x[0x36];
 	*(uint64_t *)(p + 0x38) = *(const uint64_t *)(x + 0x38);
 	*(uint32_t *)(p + 0x80) = 0x1b588bb3u; /* CPUFAMILY_ARM_FIRESTORM_ICESTORM (M1) */
+	if (ydk_a64_fast_on()) {
+		/* _COMM_PAGE_BOOTTIME_USEC: x86_64 (+0x0c8) → arm64 (+0x0a0)。0 のままだと libsystem が kern.boottime を毎回 34 回 sysctl する */
+		*(uint64_t *)(p + 0xa0) = *(const uint64_t *)(x + 0xc8);
+	}
 }
 
 /* 1 枚を作って配線し、メモリの項目にする (osfmk/i386/commpage/commpage.c の commpage_allocate と同じ手順) */
@@ -94,6 +113,7 @@ a64_comm_make(void)
 	VME_OBJECT(e)->copy_strategy = MEMORY_OBJECT_COPY_NONE; /* 利用者の側に置いても写しを作らない */
 	vm_map_ilk_unlock(kernel_map);
 	a64_comm_fill((uint8_t *)ka);
+	a64_comm_kva = (uint8_t *)ka;
 	kr = mach_make_memory_entry(kernel_map, &size, ka, VM_PROT_READ, &h, NULL);
 	if (kr == KERN_SUCCESS) {
 		a64_comm_handle = h;
@@ -110,6 +130,8 @@ ydk_a64_commpage_enter(vm_map_t map)
 	lck_mtx_lock(&a64_comm_mtx);
 	if (a64_comm_handle == IPC_PORT_NULL) {
 		kr = a64_comm_make();
+	} else if (a64_comm_kva != NULL && ydk_a64_fast_on()) {
+		*(uint64_t *)(a64_comm_kva + 0xa0) = *(const uint64_t *)((const uint8_t *)commPagePtr64 + 0xc8);
 	}
 	lck_mtx_unlock(&a64_comm_mtx);
 	for (int i = 0; i < 2 && kr == KERN_SUCCESS; i++) {
@@ -120,6 +142,23 @@ ydk_a64_commpage_enter(vm_map_t map)
 	if (kr != KERN_SUCCESS) {
 		kprintf("ydk: arm64 の commpage を置けない (%d)\n", kr); /* プロセスは commpage を読んだ所で落ちる */
 	}
+}
+
+/* ydk_a64_tbfix_k=1: XNU が arm64e 共有領域の TBFIX を 1 度だけ直し終わった印と UUID を commpage の末尾 (+0xfc0) に書く */
+void ydk_a64_comm_set_tbfix(const uint8_t uuid[16]);
+void
+ydk_a64_comm_set_tbfix(const uint8_t uuid[16])
+{
+	lck_mtx_lock(&a64_comm_mtx);
+	if (a64_comm_kva == NULL) {
+		(void)a64_comm_make();
+	}
+	if (a64_comm_kva != NULL) {
+		memcpy(a64_comm_kva + 0xfc8, uuid, 16);
+		__atomic_thread_fence(__ATOMIC_RELEASE);
+		memcpy(a64_comm_kva + 0xfc0, "YDKTBFIX", 8);
+	}
+	lck_mtx_unlock(&a64_comm_mtx);
 }
 
 /*

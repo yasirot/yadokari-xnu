@@ -19,6 +19,8 @@ static const struct {
 } env_def[] = {
 	/* ビューを置く・外す・保護を変える (uproc.c、physmem.c) */
 	{"YDK_UNMAP_KNOWN", "1"}, {"YDK_PH_KNOWN", "1"}, {"YDK_UPROT", "1"}, {"YDK_BIGVIEW", "2"}, {"YDK_BIGPH", "1"},
+	/* くり返し空になる 2MB (スレッドスタック等) に錨を置いて Windows のページ表破棄・再生成を省く (12-16〜20) */
+	{"YDK_PT_ANCHOR", "1"},
 	/* img_scan の busy_lo..hi を使い、初回 64KB 確保と uproc_busy の VirtualQueryEx を省く (12-14) */
 	{"YDK_VAD_TRACK", "1"},
 	/*
@@ -43,8 +45,10 @@ static const struct {
 static const char *const ba_def[] = {
 	/* 先置き: 前の同じプログラムが踏んだページ、続けての読み書き、mprotect / mmap / fork / スタックの後 */
 	"ydk_srreplay_file=1", "ydk_srreplay_fork=1", "ydk_srreplay_probe=32", "ydk_srreplay_grow=1", "ydk_faround_file=1",
-	"ydk_famax=512", "ydk_faramp=1", "ydk_protfault=1", "ydk_mmapfault=1", "ydk_stackfault=3", "ydk_execstack=8", "ydk_facow=1",
+	"ydk_famax=512", "ydk_faramp=2", "ydk_protfault=1", "ydk_mmapfault=1", "ydk_stackfault=3", "ydk_execstack=8", "ydk_facow=1",
 	"ydk_forkcow=1",
+	/* 非同期 map/unmap パイプラインと初回プロセスの影・__DATA_CONST 検証 (2026-12-20) */
+	"ydk_fork_pipe=2", "ydk_dc_fork=1", "ydk_sh_late=1", "ydk_unmap_pipe=2",
 	/* 続きの物理ページと大きいビュー */
 	"ydk_contig=1", "ydk_bigrun=1", "ydk_align64k=1", "ydk_apblk=6",
 	"ydk_resfast=1",

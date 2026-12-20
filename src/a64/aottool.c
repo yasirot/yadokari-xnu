@@ -19,6 +19,7 @@
  * ydkproc.exe と同じ時に作った jit.o を使うこと (変換器が違えば、開いた時に空に戻る)。
  */
 #include "jit_int.h"
+#include "tbfix.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <x86intrin.h>
@@ -29,11 +30,12 @@ struct range {
 };
 static struct range maps[256], code[4096];
 static int nmaps, ncode, bench;
-static const char *dsc_out; /* build-dsc: 置き場のディレクトリ */
+static const char *dsc_out; /* build-dsc / build-dmap: 置き場のディレクトリ */
+static int dmap_mode;       /* 1: build-dmap (direct map 用の .dmaot を作る) */
 static char dsc_path[1024], dsc_tmp[1040], dsc_vdir[MAX_PATH];
 static int save(void)
 {
-	return dsc_out ? a64_dsc_save() : a64_aot_save(~0ull);
+	return dmap_mode ? a64_dmap_save() : dsc_out ? a64_dsc_save() : a64_aot_save(~0ull);
 }
 static u64 total_pages, total_blocks, bench_tsc, bench_pages;
 
@@ -481,6 +483,45 @@ static void fl_analyze(void)
 static u8 *bits, *calls; /* calls: そのうち、BL の先 (呼ばれる入口。jit.h の a64_jit_cut のビット 1)。共有キャッシュの分のファイルを作る時だけ付ける */
 static u64 lo, hi;
 static int overlap;
+/* direct map 用の全体スキャン表 (共有キャッシュの全コードページ分。TBFIX の 5 コードページは 0xffffffffu で除外) */
+static u64 dm_base;
+static u32 dm_npages, dm_ndense;
+static u32 *dm_dense;
+static u8 *dm_bits, *dm_calls, *dm_done;
+static int dm_in_code(u64 pc)
+{
+	if (pc < dm_base || (pc & 3))
+		return 0;
+	u64 pg = (pc - dm_base) >> 12;
+	if (pg >= dm_npages)
+		return 0;
+	u32 d = dm_dense[pg];
+	return d >= 1 && d <= dm_ndense;
+}
+static void dm_mark(u64 pc, int call)
+{
+	if (!dm_in_code(pc))
+		return;
+	u32 d = dm_dense[(pc - dm_base) >> 12] - 1;
+	u32 w = (u32)((pc >> 2) & 1023);
+	dm_bits[(size_t)d * 128 + (w >> 3)] |= (u8)(1u << (w & 7));
+	if (call)
+		dm_calls[(size_t)d * 128 + (w >> 3)] |= (u8)(1u << (w & 7));
+}
+static int dm_cut(uint64_t pc)
+{
+	if (!dm_in_code(pc))
+		return 0;
+	u32 d = dm_dense[(pc - dm_base) >> 12] - 1;
+	u32 w = (u32)((pc >> 2) & 1023);
+	int b = dm_bits[(size_t)d * 128 + (w >> 3)] >> (w & 7) & 1;
+	int c = dm_calls[(size_t)d * 128 + (w >> 3)] >> (w & 7) & 1;
+	return b | (c << 1);
+}
+static int dm_canlink(uint64_t pc)
+{
+	return (dm_cut(pc) & 1) != 0;
+}
 static int cut_at(uint64_t pc)
 {
 	if (pc < lo || pc >= hi)
@@ -503,14 +544,19 @@ static void run(void)
 	for (int k = 0; k < ncode; k++)
 		if (code[k].va + code[k].size > hi)
 			hi = code[k].va + code[k].size;
-	size_t words = (size_t)((hi - lo) / 4 + 1024);
-	bits = VirtualAlloc(NULL, 2 * (words / 8 + 8), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-	if (!bits)
-		return;
-	calls = bits + words / 8 + 8;
-	a64_jit_cut = overlap ? NULL : cut_at;
-	for (int k = 0; k < ncode; k++)
-		a64_jit_scan(code[k].p, code[k].va, code[k].size, mark, in_code);
+	if (dmap_mode) {
+		a64_jit_cut = dm_cut;
+		a64_jit_canlink = dm_canlink;
+	} else {
+		size_t words = (size_t)((hi - lo) / 4 + 1024);
+		bits = VirtualAlloc(NULL, 2 * (words / 8 + 8), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+		if (!bits)
+			return;
+		calls = bits + words / 8 + 8;
+		a64_jit_cut = overlap ? NULL : cut_at;
+		for (int k = 0; k < ncode; k++)
+			a64_jit_scan(code[k].p, code[k].va, code[k].size, mark, in_code);
+	}
 	if (dsc_out && !noflag) { /* 共有キャッシュの分だけ: 呼び出しと戻りの所のフラグを、ライブラリの中を調べて決める */
 		fl_lo = lo, fl_hi = hi + 4;
 		fl_analyze();
@@ -525,6 +571,14 @@ static void run(void)
 			if (pb == last)
 				continue;
 			last = pb;
+			if (dmap_mode) {
+				if (!dm_in_code(pb))
+					continue;
+				u32 d = dm_dense[(pb - dm_base) >> 12] - 1;
+				if (dm_done[d >> 3] >> (d & 7) & 1)
+					continue;
+				dm_done[d >> 3] |= (u8)(1u << (d & 7));
+			}
 			const u8 *src = at(pb, 4096);
 			if (!src)
 				continue;
@@ -539,12 +593,14 @@ static void run(void)
 			}
 			memcpy(pg->bytes, page, 4096);
 			u64 t1 = __rdtsc();
-			a64_aot_load(pg, page);
+			if (!dmap_mode)
+				a64_aot_load(pg, page);
 			bench_tsc += __rdtsc() - t1;
 			bench_pages++;
 			for (u32 w = 0; !bench && w < 1024; w++) {
 				u64 pc = pb + 4 * w;
-				if ((bits[(pc - lo) / 32] >> ((pc - lo) / 4 & 7) & 1) && !jit_has(pc)) {
+				int is_ent = dmap_mode ? (dm_cut(pc) & 1) : (bits[(pc - lo) / 32] >> ((pc - lo) / 4 & 7) & 1);
+				if (is_ent && !jit_has(pc)) {
 					const struct jblk *b = jit_translate(pc, (const u32 *)(const void *)page);
 					if (b && stat)
 						st_block(b, page);
@@ -568,12 +624,15 @@ static void run(void)
 	a64_jit_reset();
 	(void)t0;
 	a64_jit_cut = NULL;
+	a64_jit_canlink = NULL;
 	a64_jit_flagq = NULL;
 	if (fl_n)
 		VirtualFree(fl_n, 0, MEM_RELEASE);
 	fl_n = NULL;
-	VirtualFree(bits, 0, MEM_RELEASE);
-	bits = NULL;
+	if (bits) {
+		VirtualFree(bits, 0, MEM_RELEASE);
+		bits = NULL;
+	}
 }
 
 /* Mach-O の見出し h (番地 base から) の、命令の入ったセクションを code[] に足す。seg: ファイルの中身 (NULL なら at() で引く) */
@@ -603,7 +662,7 @@ static int add_macho(const u8 *h, const u8 *file, u64 fsize)
 				memcpy(&fso, q + 8, 4), memcpy(&fss, q + 12, 4);
 			q += sz;
 		}
-		const u8 *d = fss && le_va && fso >= le_fo ? at(le_va + (fso - le_fo), fss) : NULL;
+		const u8 *d = fss ? (file && fso + fss <= fsize ? file + fso : (le_va && fso >= le_fo ? at(le_va + (fso - le_fo), fss) : NULL)) : NULL;
 		for (u64 a = text_va, j = 0; d && j < fss;) {
 			u64 v = 0;
 			for (int s = 0; j < fss; s += 7) {
@@ -696,6 +755,121 @@ static void do_macho(const char *path)
 		VirtualFree((void *)(uintptr_t)maps[k].p, 0, MEM_RELEASE);
 	VirtualFree(f, 0, MEM_RELEASE);
 }
+/* 単体 Mach-O (dyld 等) を direct map 形式 (<dir>\<UUID>.dmaot、kind=2) で事前変換する */
+static void do_bin_dmap(const char *path)
+{
+	u64 n = 0, off = 0;
+	u8 *f = read_file(path, 0, 0, &n);
+	if (!f || n < 32) {
+		fprintf(stderr, "読めない: %s\n", path);
+		exit(1);
+	}
+	if (be32(f) == 0xcafebabe) {
+		off = 0;
+		for (u32 k = 0; k < be32(f + 4) && k < 16; k++)
+			if (be32(f + 8 + 20 * k) == 0x0100000c)
+				off = be32(f + 8 + 20 * k + 8);
+	}
+	const u8 *mh = f + off;
+	u32 magic, cpu, ncmds;
+	memcpy(&magic, mh, 4);
+	memcpy(&cpu, mh + 4, 4);
+	memcpy(&ncmds, mh + 16, 4);
+	if (magic != 0xfeedfacfu || cpu != 0x0100000cu) {
+		fprintf(stderr, "arm64 Mach-O でない: %s\n", path);
+		exit(1);
+	}
+	u8 uuid[16] = {0};
+	int has_uuid = 0;
+	u64 text_va = 0, text_sz = 0, entry_pc = ~0ull;
+	const u8 *lc = mh + 32;
+	for (u32 k = 0; k < ncmds; k++) {
+		u32 cmd, sz;
+		memcpy(&cmd, lc, 4);
+		memcpy(&sz, lc + 4, 4);
+		if (cmd == 0x1bu && sz >= 24)
+			memcpy(uuid, lc + 8, 16), has_uuid = 1;
+		if (cmd == 0x19u && !strncmp((const char *)lc + 8, "__TEXT", 16))
+			memcpy(&text_va, lc + 24, 8), memcpy(&text_sz, lc + 32, 8);
+		if (cmd == 0x5u && sz >= 16 + 264) { /* LC_UNIXTHREAD: arm64 thread state の pc (+256) */
+			u32 flavor;
+			memcpy(&flavor, lc + 8, 4);
+			if (flavor == 6)
+				memcpy(&entry_pc, lc + 16 + 256, 8);
+		}
+		lc += sz;
+	}
+	if (!has_uuid || !text_sz) {
+		fprintf(stderr, "LC_UUID または __TEXT が無い: %s\n", path);
+		exit(1);
+	}
+	nmaps = ncode = nstubs = 0;
+	if (add_macho(mh, mh, n - off) <= 0) {
+		fprintf(stderr, "arm64 のコードが無い: %s\n", path);
+		exit(1);
+	}
+	const u32 npages = (u32)((text_sz + 0xfff) >> 12);
+	int pn = snprintf(dsc_path, sizeof dsc_path, "%s\\", dsc_out);
+	for (int k = 0; k < 16; k++)
+		pn += snprintf(dsc_path + pn, sizeof dsc_path - (size_t)pn, "%02x", uuid[k]);
+	snprintf(dsc_path + pn, sizeof dsc_path - (size_t)pn, ".dmaot");
+	snprintf(dsc_tmp, sizeof dsc_tmp, "%s.tmp", dsc_path);
+	u64 entry_off = 0, entry_sig = 0;
+	if (entry_pc != ~0ull && entry_pc >= text_va) {
+		const u8 *ep = at(entry_pc, 8);
+		if (ep) {
+			entry_off = entry_pc - text_va;
+			memcpy(&entry_sig, ep, 8);
+		}
+	}
+	if (!a64_dmap_create_bin(dsc_tmp, uuid, text_va, npages, entry_off, entry_sig)) {
+		fprintf(stderr, "作れない: %s (%lu)\n", dsc_tmp, GetLastError());
+		exit(1);
+	}
+	dm_base = text_va;
+	dm_npages = npages;
+	dm_ndense = 0;
+	dm_dense = VirtualAlloc(NULL, 4ull * dm_npages + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	for (int c = 0; c < ncode; c++)
+		for (u64 pb = code[c].va & ~0xfffull; pb < code[c].va + code[c].size; pb += 4096) {
+			if (pb < dm_base || !at(pb, 4096))
+				continue;
+			u64 pg = (pb - dm_base) >> 12;
+			if (pg < dm_npages && !dm_dense[pg])
+				dm_dense[pg] = ++dm_ndense;
+		}
+	dm_bits = VirtualAlloc(NULL, (size_t)dm_ndense * 128 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	dm_calls = VirtualAlloc(NULL, (size_t)dm_ndense * 128 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	dm_done = VirtualAlloc(NULL, ((size_t)dm_ndense + 7) / 8 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	for (int c = 0; c < ncode; c++)
+		a64_jit_scan(code[c].p, code[c].va, code[c].size, dm_mark, dm_in_code);
+	/* LC_FUNCTION_STARTS とエントリポイントも全て入口に登録 (間接分岐 / _dyld_start の欠けゼロ) */
+	for (size_t i = 0; i < nfs; i++)
+		dm_mark(fstarts[i], 1);
+	if (entry_pc != ~0ull)
+		dm_mark(entry_pc, 1);
+	printf("a64dmap-bin: %s (ページ %u、関数先頭 %zu、entry %#llx)\n", path, dm_ndense, nfs, (unsigned long long)entry_pc);
+	fflush(stdout);
+	run();
+	VirtualFree(dm_dense, 0, MEM_RELEASE);
+	VirtualFree(dm_bits, 0, MEM_RELEASE);
+	VirtualFree(dm_calls, 0, MEM_RELEASE);
+	VirtualFree(dm_done, 0, MEM_RELEASE);
+	dm_dense = NULL;
+	dm_bits = dm_calls = dm_done = NULL;
+	for (int k = 0; k < nmaps; k++)
+		VirtualFree((void *)(uintptr_t)maps[k].p, 0, MEM_RELEASE);
+	VirtualFree(f, 0, MEM_RELEASE);
+}
+struct dsc_img {
+	u64 mh_va, text_va;
+	const char *nm;
+};
+static int cmp_img(const void *a, const void *b)
+{
+	const struct dsc_img *x = a, *y = b;
+	return x->text_va < y->text_va ? -1 : x->text_va > y->text_va;
+}
 static void do_dsc(const char *dir, char **pat, int npat)
 {
 	WIN32_FIND_DATAA fd;
@@ -733,17 +907,21 @@ static void do_dsc(const char *dir, char **pat, int npat)
 	FindClose(h);
 	if (!mainf)
 		return;
+	u64 dsc_base = 0;
+	u32 dsc_npages = 0;
 	if (dsc_out) { /* 頭の番地は、本体のファイルの最初の割り当て (dyld の聞く共有キャッシュの頭が、ここに当たる) */
 		u32 mo;
-		u64 base;
 		memcpy(&mo, mainf + 16, 4);
-		memcpy(&base, mainf + mo, 8);
+		memcpy(&dsc_base, mainf + mo, 8);
+		dsc_npages = (u32)((top - dsc_base + 0xfff) >> 12);
 		int n = snprintf(dsc_path, sizeof dsc_path, "%s\\", dsc_out);
 		for (int k = 0; k < 16; k++)
 			n += snprintf(dsc_path + n, sizeof dsc_path - (size_t)n, "%02x", mainf[0x58 + k]);
-		snprintf(dsc_path + n, sizeof dsc_path - (size_t)n, ".aot");
+		snprintf(dsc_path + n, sizeof dsc_path - (size_t)n, dmap_mode ? ".dmaot" : ".aot");
 		snprintf(dsc_tmp, sizeof dsc_tmp, "%s.tmp", dsc_path);
-		if (top <= base || (top - base) >> 12 > 0xffffffffull || !a64_dsc_create(dsc_tmp, mainf + 0x58, base, (u32)((top - base + 0xfff) >> 12))) {
+		int ok = top > dsc_base && (top - dsc_base) >> 12 <= 0xffffffffull &&
+			 (dmap_mode ? a64_dmap_create(dsc_tmp, mainf + 0x58, dsc_base, dsc_npages) : a64_dsc_create(dsc_tmp, mainf + 0x58, dsc_base, dsc_npages));
+		if (!ok) {
 			fprintf(stderr, "作れない: %s (%lu)\n", dsc_tmp, GetLastError());
 			exit(1);
 		}
@@ -751,6 +929,104 @@ static void do_dsc(const char *dir, char **pat, int npat)
 	u32 io, ic;
 	memcpy(&io, mainf + 0x1c0, 4);
 	memcpy(&ic, mainf + 0x1c4, 4);
+	if (dmap_mode) {
+		/*
+		 * direct map: 対象イメージを __TEXT の VA 順に並べ、全体でコードページと入口を先に集める (TBFIX のコードページは除外)。
+		 * これにより、ページ境界を共有するイメージやライブラリ間の直接分岐も安全に事前結合でき、分岐距離も ±2 GB 以内に収まる
+		 */
+		struct dsc_img *imgs = malloc((size_t)ic * sizeof *imgs);
+		u32 nimg = 0;
+		for (u32 k = 0; k < ic; k++) {
+			u64 a;
+			u32 po;
+			memcpy(&a, mainf + io + 32 * k, 8);
+			memcpy(&po, mainf + io + 32 * k + 24, 4);
+			const char *nm = (const char *)mainf + po;
+			int hit = 0;
+			for (int q = 0; q < npat; q++)
+				hit |= strstr(nm, pat[q]) != NULL;
+			const u8 *mh = hit ? at(a, 4096) : NULL;
+			if (!mh)
+				continue;
+			ncode = nstubs = 0;
+			if (add_macho(mh, NULL, 0) <= 0)
+				continue;
+			u64 lo_va = code[0].va;
+			for (int c = 1; c < ncode; c++)
+				if (code[c].va < lo_va)
+					lo_va = code[c].va;
+			imgs[nimg++] = (struct dsc_img){.mh_va = a, .text_va = lo_va, .nm = nm};
+		}
+		qsort(imgs, nimg, sizeof *imgs, cmp_img);
+		dm_base = dsc_base;
+		dm_npages = dsc_npages;
+		dm_ndense = 0;
+		dm_dense = VirtualAlloc(NULL, 4ull * dm_npages + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+		if (!dm_dense) {
+			fprintf(stderr, "direct map の表を確保できない\n");
+			exit(1);
+		}
+		/* TBFIX 対象のページ (コードページ 5 枚 + 定数) を除外し、通常 JIT 側へ逃がす */
+		u32 ntbfix = 0;
+		for (size_t i = 0; i < sizeof tb_fixes / sizeof *tb_fixes; i++) {
+			u64 va = tb_fixes[i].va;
+			const u8 *p = at(va, 4ull * tb_fixes[i].n);
+			if (p && !memcmp(p, tb_fixes[i].old, 4ull * tb_fixes[i].n) && va >= dm_base && ((va - dm_base) >> 12) < dm_npages) {
+				u64 pg = (va - dm_base) >> 12;
+				if (dm_dense[pg] != 0xffffffffu)
+					dm_dense[pg] = 0xffffffffu, ntbfix++;
+			}
+		}
+		/* Pass 0a: 対象コードページへ密な番号を振る */
+		for (u32 k = 0; k < nimg; k++) {
+			ncode = nstubs = 0;
+			add_macho(at(imgs[k].mh_va, 4096), NULL, 0);
+			for (int c = 0; c < ncode; c++)
+				for (u64 pb = code[c].va & ~0xfffull; pb < code[c].va + code[c].size; pb += 4096) {
+					if (pb < dm_base || !at(pb, 4096))
+						continue;
+					u64 pg = (pb - dm_base) >> 12;
+					if (pg < dm_npages && !dm_dense[pg])
+						dm_dense[pg] = ++dm_ndense;
+				}
+		}
+		dm_bits = VirtualAlloc(NULL, (size_t)dm_ndense * 128 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+		dm_calls = VirtualAlloc(NULL, (size_t)dm_ndense * 128 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+		dm_done = VirtualAlloc(NULL, ((size_t)dm_ndense + 7) / 8 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+		if (!dm_bits || !dm_calls || !dm_done) {
+			fprintf(stderr, "direct map の入口表を確保できない\n");
+			exit(1);
+		}
+		/* Pass 0b: 全体で入口と BL 先を集める */
+		for (u32 k = 0; k < nimg; k++) {
+			ncode = nstubs = 0;
+			add_macho(at(imgs[k].mh_va, 4096), NULL, 0);
+			for (int c = 0; c < ncode; c++)
+				a64_jit_scan(code[c].p, code[c].va, code[c].size, dm_mark, dm_in_code);
+		}
+		printf("a64dmap: 対象イメージ %u、コードページ %u (TBFIX 除外 %u ページ)\n", nimg, dm_ndense, ntbfix);
+		fflush(stdout);
+		/* Pass 1: VA 順にライブラリを変換して書き出す */
+		for (u32 k = 0; k < nimg; k++) {
+			ncode = nstubs = 0;
+			if (add_macho(at(imgs[k].mh_va, 4096), NULL, 0) <= 0)
+				continue;
+			u64 p0 = total_pages;
+			run();
+			if (nimg <= 64 || (k & 63) == 0 || k + 1 == nimg) {
+				printf("%s: ページ %llu (%u/%u)\n", imgs[k].nm, (unsigned long long)(total_pages - p0), k + 1, nimg);
+				fflush(stdout);
+			}
+		}
+		VirtualFree(dm_dense, 0, MEM_RELEASE);
+		VirtualFree(dm_bits, 0, MEM_RELEASE);
+		VirtualFree(dm_calls, 0, MEM_RELEASE);
+		VirtualFree(dm_done, 0, MEM_RELEASE);
+		dm_dense = NULL;
+		dm_bits = dm_calls = dm_done = NULL;
+		free(imgs);
+		return;
+	}
 	for (u32 k = 0; k < ic; k++) {
 		u64 a;
 		u32 po;
@@ -799,14 +1075,19 @@ int main(int argc, char **argv)
 		argv--;
 	}
 	const int where = root && argc == 3 && !strcmp(argv[2], "where"); /* この変換器の分のフォルダの名前を出すだけ */
-	if (!where && (argc < 4 || (root && strcmp(argv[2], "build-dsc")))) {
+	const int is_bin_dmap = argc >= 3 && !strcmp(argv[2], "build-bin-dmap");
+	const int is_build = argc >= 3 && (!strcmp(argv[2], "build-dsc") || !strcmp(argv[2], "build-dmap") || is_bin_dmap);
+	if (!where && (argc < 4 || (root && !is_build))) {
 		fprintf(stderr, "使い方: a64aot [--bench] <AOT のファイル> macho <ファイル>... | dsc <ディレクトリ> <パスの一部>...\n"
-				"        a64aot <置き場のディレクトリ> build-dsc <共有キャッシュのディレクトリ> <パスの一部>...\n"
-				"        a64aot --root <根> build-dsc <共有キャッシュのディレクトリ> <パスの一部>... | where\n");
+				"        a64aot <置き場のディレクトリ> build-dsc|build-dmap <共有キャッシュのディレクトリ> <パスの一部>...\n"
+				"        a64aot [--root <根>] build-bin-dmap <Mach-O>\n"
+				"        a64aot --root <根> build-dsc|build-dmap <共有キャッシュのディレクトリ> <パスの一部>... | where\n");
 		return 2;
 	}
-	if (!strcmp(argv[2], "build-dsc") || where)
+	if (is_build || where) {
 		dsc_out = argv[1];
+		dmap_mode = !strcmp(argv[2], "build-dmap") || is_bin_dmap;
+	}
 	if (!a64_jit_init(0, (size_t)1 << 30) || (!dsc_out && !a64_aot_open(argv[1], 0))) {
 		fprintf(stderr, "始められない (%lu)\n", GetLastError());
 		return 1;
@@ -837,12 +1118,14 @@ int main(int argc, char **argv)
 		}
 		dsc_out = dsc_vdir;
 	}
-	if (!strcmp(argv[2], "macho"))
+	if (is_bin_dmap)
+		do_bin_dmap(argv[3]);
+	else if (!strcmp(argv[2], "macho"))
 		for (int k = 3; k < argc; k++)
 			do_macho(argv[k]);
 	else if (!strcmp(argv[2], "dsc") || dsc_out)
 		do_dsc(argv[3], argv + 4, argc - 4);
-	if (dsc_out && !a64_dsc_finish()) {
+	if (dsc_out && !(dmap_mode ? a64_dmap_finish() : a64_dsc_finish())) {
 		fprintf(stderr, "書けない: %s (%lu)\n", dsc_tmp, GetLastError());
 		DeleteFileA(dsc_tmp);
 		return 1;

@@ -218,6 +218,33 @@ extern int jit_feat; /* 使う CPU の機能 (AOT の鍵) */
 extern u64 jit_bbase; /* 基点 (jit.h の a64_jit_bbase)。0: 決めていない */
 extern int jit_bemit;
 extern u64 jit_bspan; /* 開いた共有キャッシュの分のファイルの範囲 (基点から)。jit.c */
+extern int jit_dmap;  /* 1: direct map のファイルを作っている最中 (aot.c の a64_dmap_create) */
+
+/* direct map の island: pool_data (320 B) + 共通の部分への jmp [rbp + JO(stubs[k])] (各 8 B)。約 512 MB ごとに配置する */
+enum {
+	JS_INTERP, JS_INTERPF, JS_STOP, JS_STOPK, JS_SVC,
+	JS_MISS, JS_RETMISS, JS_RETMISS30, JS_LINK, JS_LINKCALL, JS_CALLMISS,
+	JS_N
+};
+#define JIT_ISLAND_POOL 320u
+#define JIT_ISLAND_STUB(id) (JIT_ISLAND_POOL + 8u * (u32)(id))
+#define JIT_ISLAND_SIZE 448u /* (320 + 11 * 8) を 64 B に揃えた大きさ */
+void jit_island_emit(u8 *out);
+int jit_stub_id(const u8 *target);
+
+/* フォルト・例外・見本取りの逆引き結果 (jit_base の jblk と direct map の dmblk を同じ形で扱う) */
+struct jloc {
+	u64 pc;
+	const u8 *host;
+	u32 size, n;
+	const u8 *map;
+	int dmap;
+};
+/* direct map (aot.c) の実行時フック */
+u8 *a64_dmap_find(u64 pc);
+int a64_dmap_loc(const u8 *rip, struct jloc *out);
+int a64_dmap_inval(u64 lo, u64 hi);
+int a64_dmap_active(void);
 
 void *jit_meta(size_t n); /* 帳簿の置き場。無ければ NULL。返さない */
 struct jpage *jit_page(u64 base, int make);

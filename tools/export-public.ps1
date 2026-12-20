@@ -116,7 +116,10 @@ try {
 	function Add-Needle($kind, $value) { if ($value -and $value.Trim().Length -ge 8) { $needles.Add([pscustomobject]@{ Kind = $kind; Value = $value.Trim() }) } }
 	if (Test-Path 'download\smbios.txt') {
 		foreach ($l in Get-Content 'download\smbios.txt') {
-			if ($l -match '^\s*([^=#\s]+)\s*=\s*(.+)$' -and $Matches[1] -match 'serial|uuid|^mlb$|^rom$') { Add-Needle "smbios.txt の $($Matches[1])" $Matches[2] }
+			# 2 つ目の -match が $Matches を上書きするので、名前と値を先に取り出す (前は値が空になり、1 つも調べていなかった)
+			if ($l -notmatch '^\s*([^=#\s]+)\s*=\s*(.+)$') { continue }
+			$k = $Matches[1]; $v = $Matches[2]
+			if ($k -match 'serial|uuid|^mlb$|^rom$') { Add-Needle "smbios.txt の $k" $v }
 		}
 	}
 	if (Test-Path '.env') {

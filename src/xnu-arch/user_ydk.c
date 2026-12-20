@@ -96,7 +96,7 @@ faramp_mode(void)
 	if (ydk_faramp < 0) {
 		int v = 0;
 		(void)PE_parse_boot_argn("ydk_faramp", &v, sizeof(v));
-		ydk_faramp = v > 0 ? 1 : 0;
+		ydk_faramp = v > 0 ? v : 0;
 	}
 	return ydk_faramp;
 }
@@ -147,6 +147,7 @@ ydk_upid_of(pmap_t pmap)
 /* 共有キャッシュのビュー (shadow_ydk.c) */
 struct ydk_shadow_pm;
 extern struct ydk_shadow_pm *ydk_shadow_of(pmap_t pmap);
+extern int ydk_shadow_overlaps(const struct ydk_shadow_pm *s, uint64_t lo, uint64_t hi);
 extern int ydk_shadow_take(struct ydk_shadow_pm *s, uint64_t va, uint64_t pte, uint64_t *next);
 extern int ydk_shadow_fault(pmap_t pmap, uint64_t va);
 extern void ydk_shadow_new_pmap(pmap_t pmap, int32_t upid);
@@ -174,9 +175,19 @@ pte_prot(uint64_t pte)
 	return p;
 }
 
+static int ydk_unmap_pipe = -1;
+static int unmap_async_for(int32_t upid);
+
 static void
 uunmap(int32_t upid, uint64_t va, uint64_t size)
 {
+	if (__improbable(ydk_unmap_pipe > 0) && unmap_async_for(upid)) {
+		struct ydk_umap_ent ent = { .va = va, .pa = 0, .size = size, .prot = 0, .pad = YDK_UMAP_OP_UNMAP };
+		if (ydk_host->umap_batch(upid, &ent, 1, YDK_UMAP_F_ASYNC) != 0) {
+			panic("ydk: user async unmap failed upid %d va %#llx size %#llx", upid, va, size);
+		}
+		return;
+	}
 	if (ydk_host->uunmap(upid, va, size) != 0) {
 		panic("ydk: user unmap failed upid %d va %#llx size %#llx", upid, va, size);
 	}
@@ -414,7 +425,7 @@ user_sync_range_buf(pmap_t pmap, int32_t upid, uint64_t start, uint64_t end, int
 				hole = 0;
 			}
 			if (ydk_contig > 0 && (va & 0xffffull) == 0 && va + 0x10000ull <= e2 && va >= YDK_USER_HOST_MIN &&
-			    va < 0x7FF800000000ull) {
+			    va < 0x7FF800000000ull && (sh == NULL || !ydk_shadow_overlaps(sh, va, va + 0x10000ull))) {
 				/* 64KB の境から 16 枚が物理番地の上りに続いて同じ保護: 1 回の umap で渡す (ホストがビュー 1 つで置く) */
 				uint64_t pa0 = run64_pa_pt(&pt0[pi]);
 				if (pa0 != 0) {
@@ -423,7 +434,8 @@ user_sync_range_buf(pmap_t pmap, int32_t upid, uint64_t start, uint64_t end, int
 					if (ydk_bigrun > 0) {
 						/* 次の塊も 16 枚続きで、物理番地でもこの続き、保護も同じなら、まとめて渡す (この 2MB の中で) */
 						uint64_t bits0 = *pte & (INTEL_PTE_WRITE | INTEL_PTE_NX);
-						while (n < 32 && va + (n + 1) * 0x10000ull <= e2 && va + (n + 1) * 0x10000ull <= 0x7FF800000000ull) {
+						while (n < 32 && va + (n + 1) * 0x10000ull <= e2 && va + (n + 1) * 0x10000ull <= 0x7FF800000000ull &&
+						    (sh == NULL || !ydk_shadow_overlaps(sh, va + n * 0x10000ull, va + (n + 1) * 0x10000ull))) {
 							uint32_t ci = pi + (uint32_t)(n * 16);
 							if (run64_pa_pt(&pt0[ci]) != pa0 + n * 0x10000ull) {
 								break;
@@ -670,6 +682,91 @@ void
 ydk_replay_sync_flush(int slot, pmap_t pmap, uint64_t *vas, uint32_t n)
 {
 	ydk_replay_sync_flush_ex(slot, pmap, vas, n, 0);
+}
+
+/*
+ * ydk_fork_pipe=1 用: vm_fault で解けたページをその場で YDK_UMAP_F_ASYNC へ流し、
+ * XNU の vm_fault ループとホスト側の MapViewOfFile3 を並列化する (2026-12-20)
+ */
+extern int ydk_replay_pipe_on(void);
+int32_t ydk_replay_pipe_upid(pmap_t pmap);
+int32_t
+ydk_replay_pipe_upid(pmap_t pmap)
+{
+	int idx = upmap_slot_fast(pmap);
+	if (idx < 0 || upmap[idx].upid <= 0 || upmap[idx].dying) {
+		return 0;
+	}
+	return upmap[idx].upid;
+}
+
+void ydk_replay_pipe_add(pmap_t pmap, int32_t upid, uint64_t va, struct ydk_umap_ent *buf, uint32_t *nbuf, uint32_t thresh, int *pushed);
+void
+ydk_replay_pipe_add(pmap_t pmap, int32_t upid, uint64_t va, struct ydk_umap_ent *buf, uint32_t *nbuf, uint32_t thresh, int *pushed)
+{
+	if (upid <= 0 || va < YDK_USER_HOST_MIN || va >= YDK_USER_MAX) {
+		return;
+	}
+	pt_entry_t *pte = pmap_pte(pmap, va);
+	if (pte == NULL || !(*pte & INTEL_PTE_VALID)) {
+		return;
+	}
+	struct ydk_shadow_pm *sh = ydk_shadow_of(pmap);
+	if (sh != NULL) {
+		uint64_t nx = 0;
+		ydk_pmap_sync_lock(pmap);
+		int t = ydk_shadow_take(sh, va, *pte, &nx);
+		ydk_pmap_sync_unlock(pmap);
+		if (t == 1 || t == 2) {
+			return;
+		}
+	}
+	__atomic_fetch_or(pte, INTEL_PTE_REF | ((*pte & INTEL_PTE_WRITE) ? INTEL_PTE_MOD : 0), __ATOMIC_RELAXED);
+	uint64_t pa = pte_to_pa(*pte);
+	uint32_t prot = pte_prot(*pte);
+	if (__improbable(ydk_band_active != 0)) {
+		ydk_band_note(pa);
+	}
+	uint32_t n = *nbuf;
+	buf[n].va = va;
+	buf[n].pa = pa;
+	buf[n].size = PAGE_SIZE;
+	buf[n].prot = prot;
+	buf[n].pad = 0;
+	n++;
+	if (n >= thresh && ydk_host->umap_batch != NULL) {
+		if (ydk_host->umap_batch(upid, buf, n, YDK_UMAP_F_ASYNC) != 0) {
+			panic("ydk: user map async batch failed upid %d n %u va %#llx", upid, n, (unsigned long long)buf[0].va);
+		}
+		*pushed = 1;
+		n = 0;
+	}
+	*nbuf = n;
+}
+
+void ydk_replay_pipe_finish(int slot, pmap_t pmap, int32_t upid, struct ydk_umap_ent *buf, uint32_t nbuf, int pushed, int prefetch);
+void
+ydk_replay_pipe_finish(int slot, pmap_t pmap, int32_t upid, struct ydk_umap_ent *buf, uint32_t nbuf, int pushed, int prefetch)
+{
+	if (slot >= 0) {
+		replay_sync_end_slot(slot);
+	}
+	if (upid <= 0 || (nbuf == 0 && !pushed)) {
+		return;
+	}
+	uint32_t fl = (pushed ? YDK_UMAP_F_SYNC : 0u) | (prefetch ? YDK_UMAP_F_PREFETCH : 0u);
+	if (ydk_host->umap_batch != NULL) {
+		if (ydk_host->umap_batch(upid, buf, nbuf, fl) != 0) {
+			panic("ydk: user map sync batch failed upid %d n %u", upid, nbuf);
+		}
+	} else {
+		for (uint32_t i = 0; i < nbuf; i++) {
+			if (ydk_host->umap(upid, buf[i].va, buf[i].pa, buf[i].size, buf[i].prot) != 0) {
+				panic("ydk: user map failed upid %d va %#llx", upid, (unsigned long long)buf[i].va);
+			}
+		}
+	}
+	(void)pmap;
 }
 
 /* pmap_sync.c から: ユーザーの pmap の [start, end) が変わった */
@@ -1676,6 +1773,8 @@ struct ydk_uthread {
 	int fs_slot;
 	/* レジスタを後で取ったフォルトの rip (戻る時に PCB の rip と比べる。lazy_* の所) */
 	uint64_t lazy_rip;
+	/* 起動の引数 ydk_unmap_pipe=1: munmap / mach_vm_deallocate / bsdthread_terminate 中の uunmap を非同期化する */
+	uint8_t unmap_async;
 	/* ydk_kslot=1: 見張る枠の state の番地 (host の uslot が返したもの) と、それを引いた時の upid / utid */
 	volatile int32_t *ks_state;
 	int32_t ks_upid, ks_utid;
@@ -2971,8 +3070,10 @@ upmap_is_veh(pmap_t pmap)
  * 次回の同じ確保でピンポイント先置きする (guard page を踏まず、tag 60 一時バッファの過剰先置きも防ぐ)
  */
 #define AP_TAB 128
-#define AP_OFFS 16
+#define AP_OFFS 32
+#define AP_OFFS_X86 16
 #define AP_MAX_OFF_PG 65536u /* 確保先頭から 256MB 以内の初期ページのみ学習 */
+extern int ydk_a64_fast_on(void);
 static LCK_SPIN_DECLARE(ydk_ap_lck, &ydk_user_lck_grp);
 static struct {
 	uint64_t name_h;
@@ -3001,6 +3102,9 @@ ap_name_hash(void)
 static uint32_t
 ap_callsite(const uint64_t *g)
 {
+	if (ydk_a64_fast_on() && ydk_a64_self()) {
+		return (uint32_t)(g[1] & 0xfffull);
+	}
 	uint64_t r0 = 0;
 	if (g[4] >= YDK_USER_HOST_MIN && g[4] < YDK_USER_MAX - 8 && (g[4] & 7) == 0) {
 		(void)copyin(g[4], &r0, sizeof(r0));
@@ -3047,7 +3151,7 @@ ap_note(struct ydk_uthread *u, pmap_t pmap, uint64_t va, int fcls)
 		uint64_t nh = ap_name_hash();
 		uint32_t tag = u->ap_rec[idx].tag, npg = u->ap_rec[idx].npg, csid = u->ap_rec[idx].cs_id;
 		/* dyld 一時バッファ (tag 60) は直後に deallocate されるため最大 8 枚までに抑える */
-		uint32_t max_o = (tag == 60) ? 8u : AP_OFFS;
+		uint32_t max_o = (tag == 60) ? 8u : ((ydk_a64_fast_on() && ydk_a64_self()) ? AP_OFFS : AP_OFFS_X86);
 		lck_spin_lock(&ydk_ap_lck);
 		int hit = -1, lru = 0;
 		for (int i = 0; i < AP_TAB; i++) {
@@ -3135,6 +3239,10 @@ stack_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 		tag = (uint32_t)((g[10] >> 24) & 0xff);
 		anywhere = (g[10] & 1) != 0;
 		size = g[2];
+		if (size > 0 && size < PAGE_SIZE && ydk_replay_pipe_on() > 0) {
+			/* XNU は 1〜4095 バイトの mach_vm_allocate を 1 ページに切り上げる (atfork_child の 12 バイト確保など) */
+			size = PAGE_SIZE;
+		}
 		if (size < PAGE_SIZE || copyin(g[6], &addr, sizeof(addr)) != 0) {
 			return;
 		}
@@ -3170,6 +3278,10 @@ stack_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 		}
 		__atomic_fetch_add(&sf_calls, 1, __ATOMIC_RELAXED);
 		int dslot = npg > 1 ? ydk_replay_sync_begin(pmap) : -1;
+		int32_t pipe_upid = (dslot >= 0 && ydk_unmap_pipe >= 2) ? ydk_replay_pipe_upid(pmap) : 0;
+		struct ydk_umap_ent pbuf[8];
+		uint32_t npbuf = 0;
+		int ppushed = 0;
 		uint64_t done[8];
 		uint32_t ndone = 0;
 		for (uint64_t i = 0; i < npg; i++) {
@@ -3177,12 +3289,21 @@ stack_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 			if (vm_fault(map, va, VM_PROT_READ | VM_PROT_WRITE, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) ==
 			    KERN_SUCCESS) {
 				__atomic_fetch_add(&sf_pages, 1, __ATOMIC_RELAXED);
-				if (ndone < 8) {
+				if (pipe_upid > 0) {
+					ydk_replay_pipe_add(pmap, pipe_upid, va, pbuf, &npbuf, 1, &ppushed);
+				} else if (ndone < 8) {
 					done[ndone++] = va;
 				}
 			}
 		}
-		ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 0);
+		if (pipe_upid > 0) {
+			if (npbuf > 0) {
+				(void)ydk_host->umap_batch(pipe_upid, pbuf, npbuf, YDK_UMAP_F_ASYNC);
+			}
+			replay_sync_end_slot(dslot);
+		} else {
+			ydk_replay_sync_flush_ex(dslot, pmap, done, ndone, 0);
+		}
 		return;
 	}
 
@@ -3195,6 +3316,9 @@ stack_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 				     (sc == 0x100000full && size <= 256 * PAGE_SIZE));
 	} else if (anywhere && size <= 8192 * PAGE_SIZE) {
 		track = true; /* tag 1/2/7 (libmalloc), 60 (dyld), 73 (os_alloc_once) など */
+	} else if (!anywhere && ydk_a64_fast_on() && ydk_a64_self() && size <= 8192 * PAGE_SIZE &&
+	    (tag == 1 || tag == 2 || tag == 3 || tag == 7)) {
+		track = true; /* arm64 libmalloc の FIXED|OVERWRITE 領域 (xzone / tiny) も学習対象に含める */
 	}
 	if (!track) {
 		return;
@@ -3221,7 +3345,7 @@ stack_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 	}
 
 	/* 初回から効く安全な規定ページ + 学習済みオフセットの和集合を先置き */
-	uint32_t max_o = (tag == 60) ? 8u : AP_OFFS;
+	uint32_t max_o = (tag == 60) ? 8u : ((ydk_a64_fast_on() && ydk_a64_self()) ? AP_OFFS : AP_OFFS_X86);
 	uint32_t offs[AP_OFFS];
 	uint32_t noffs = 0;
 	uint32_t fb = 0;
@@ -3563,10 +3687,30 @@ prot_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 	bool shared = false;
 	uint64_t start = 0, len = 0;
 	if (ydk_tfrd(3, lo, 0, &vp, &vid, &shared, &start, &len) && vp != 0 && start < hi) {
-		return; /* 範囲にファイルの領域がある */
+		if (!ydk_a64_fast_on() || !ydk_a64_self() || shared) {
+			return; /* 範囲にファイルの領域がある */
+		}
+		/* arm64: dyld __DATA_CONST 等の既に COW 済みの私的ページ (internal && !needs_copy) のみ書込み権限を戻す */
+		uint32_t kept = 0;
+		vm_map_ilk_lock_shared(map);
+		for (uint32_t i = 0; i < nro; i++) {
+			vm_map_entry_t ent = VM_MAP_ENTRY_NULL;
+			if (vm_map_lookup_or_next(map, (vm_map_address_t)ro[i], &ent) && !ent->is_sub_map &&
+			    ent->vme_start <= ro[i] && ro[i] < ent->vme_end && !ent->needs_copy) {
+				vm_object_t o = VME_OBJECT(ent);
+				if (o != VM_OBJECT_NULL && o->internal) {
+					ro[kept++] = ro[i];
+				}
+			}
+		}
+		vm_map_ilk_unlock_shared(map);
+		if (kept == 0) {
+			return;
+		}
+		nro = kept;
 	}
 	__atomic_fetch_add(&pp_calls, 1, __ATOMIC_RELAXED);
-	int dslot = nro > 1 ? ydk_replay_sync_begin(pmap) : -1;
+	int dslot = (nro > 1 || (nro == 1 && ydk_replay_pipe_on() > 0)) ? ydk_replay_sync_begin(pmap) : -1;
 	uint64_t done[64];
 	uint32_t ndone = 0;
 	for (uint32_t i = 0; i < nro; i++) {
@@ -3794,9 +3938,11 @@ fault_around(struct ydk_uthread *u, vm_map_t map, uint64_t addr, uint64_t err, i
 		if (faramp_mode() > 0 && u->fa_seq >= 2) {
 			/*
 			 * ydk_faramp=1: 連続書きの窓の終端を 256KB → 1MB → 2MB 境界に揃えて大きく伸ばす。
-			 * 4MB 無名領域を 11 ビュー → 5 ビューに集約し、UnmapViewOfFile2 回数とフォルト回数を半減する
+			 * 4MB 無名領域を 11 ビュー → 5 ビューに集約し、UnmapViewOfFile2 回数とフォルト回数を半減する。
+			 * ydk_faramp=2: 2 回目から直接 2MB 境界まで伸ばして 3 ビュー (64KB + 1984KB + 2MB) に集約する
 			 */
-			uint64_t bnd = u->fa_seq == 2 ? 0x40000ull : u->fa_seq == 3 ? 0x100000ull : 0x200000ull;
+			uint64_t bnd = faramp_mode() >= 2 ? 0x200000ull :
+			    (u->fa_seq == 2 ? 0x40000ull : u->fa_seq == 3 ? 0x100000ull : 0x200000ull);
 			uint64_t max_bytes = (uint64_t)ydk_famax * PAGE_SIZE;
 			uint64_t aligned_end = (pg + bnd) & ~(bnd - 1);
 			if (aligned_end <= pg) {
@@ -4144,6 +4290,16 @@ uthread_hi_raise(int n)
  * 割り込みを許したまま読んでも、引いた後で th を比べるので、別の CPU の欄を読んでも誤らない
  */
 static struct ydk_uthread *ut_last[MAX_CPUS];
+
+static struct ydk_uthread *ut_get(thread_t th, boolean_t create);
+
+static int
+unmap_async_for(int32_t upid)
+{
+	thread_t th = current_thread();
+	struct ydk_uthread *u = th != THREAD_NULL ? ut_get(th, FALSE) : NULL;
+	return u != NULL && u->unmap_async && u->upid == upid;
+}
 
 static struct ydk_uthread *
 ut_get(thread_t th, boolean_t create)
@@ -5834,6 +5990,7 @@ ydk_thread_exception_return(void)
 	thread_t th = current_thread();
 	x86_saved_state64_t *ss = raw_ss(th); /* USER_STATE() を通さない (後で取る印は下で見る) */
 	struct ydk_uthread *u = ut_get(th, TRUE);
+	u->unmap_async = 0;
 	fs_leave(u); /* user_trap が戻らずにここへ来た時 (例外を配った時など) */
 	sc_leave(u);
 	sd_leave(u, ss); /* ydk_simdev */
@@ -6283,6 +6440,19 @@ ydk_syscall(x86_saved_state_t *state)
 		int a64 = 0;
 		(void)PE_parse_boot_argn("ydk_align64k", &a64, sizeof(a64));
 		ydk_align64k = a64 > 0 ? 1 : 0;
+	}
+	if (ydk_unmap_pipe < 0) {
+		int up = 0;
+		(void)PE_parse_boot_argn("ydk_unmap_pipe", &up, sizeof(up));
+		ydk_unmap_pipe = up > 0 ? up : 0;
+	}
+	if (ydk_unmap_pipe > 0) {
+		struct ydk_uthread *u_up = ut_get(current_thread(), FALSE);
+		if (u_up != NULL) {
+			uint32_t sno = (uint32_t)(ss->rax & 0xffffffu);
+			u_up->unmap_async = (cls == SYSCALL_CLASS_UNIX && (sno == 73u || sno == 361u)) ||
+			    (cls == SYSCALL_CLASS_MACH && sno == 12u);
+		}
 	}
 	switch (cls) {
 	case SYSCALL_CLASS_UNIX:
