@@ -641,7 +641,7 @@ static void ba_drop_same(wchar_t *ba, const wchar_t *extra)
 static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct plan *p, wchar_t *err, size_t errcap)
 {
 	memset(p, 0, sizeof *p);
-	p->arm = c->arm && arm_ready();
+	p->arm = (c->arm && arm_ready()) ? c->arm : 0;
 	const wchar_t *play = p->play = p->arm ? g_arm : g_play;
 	swprintf(p->exe, MAX_PATH, L"%ls\\ydkd-xnu.exe", play);
 	wchar_t dylib[MAX_PATH];
@@ -690,10 +690,19 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 		}
 	}
 	apfs_close(&a);
-	/* GPU: 一番新しい reims_vgpu_c.dll と、ゲストの kext の置き場 */
+	/* GPU: 一番新しい reims_vgpu_c.dll と、ゲストの kext の置き場 (フル ARM64 は arm64 向け kexts-gpu-arm を優先) */
 	wchar_t reims[MAX_PATH], gpukx[MAX_PATH];
 	swprintf(reims, MAX_PATH, L"%ls\\download\\reims", g_root);
 	swprintf(gpukx, MAX_PATH, L"%ls\\kexts-gpu", reims);
+	if (p->arm == 2) {
+		wchar_t ag1[MAX_PATH], ag2[MAX_PATH];
+		swprintf(ag1, MAX_PATH, L"%ls\\kexts-gpu-arm", g_arm);
+		swprintf(ag2, MAX_PATH, L"%ls\\build\\a64\\kexts-gpu-arm", g_root);
+		if (dir_exists(ag1))
+			swprintf(gpukx, MAX_PATH, L"%ls", ag1);
+		else if (dir_exists(ag2))
+			swprintf(gpukx, MAX_PATH, L"%ls", ag2);
+	}
 	if (c->gpu) {
 		FILETIME bt = {0};
 		find_newest(reims, L"reims_vgpu_c.dll", p->gpu_dll, &bt, 0);
@@ -762,10 +771,14 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 	if (c->perf && wcslen(ba) + 16 < 2048)
 		wcscat(ba, L" ydk_pfkind=*");
 	/*
-	 * 利用者の開くアプリだけを ARM で。置き場所は --a64 の共有 (まだ載っていない間に起きたものは x86 のまま)。ARM では窓が出ないものは x86 で動かす:
-	 * Music と TV は x86 の fairplayd の返事を待ち続ける
+	 * ARM で動かす範囲:
+	 * - arm == 1 (--arm64): 利用者の開くアプリだけ (@apps,-Music,-TV)。共有キャッシュは /Volumes/.ydk-arm64
+	 * - arm == 2 (--arm64-full): launchd / WindowServer / デーモン / アプリのフル ARM64。共有キャッシュは
+	 *   起動直前に付く /System/Volumes/FieldServiceDiagnostic
 	 */
-	if (p->arm)
+	if (p->arm == 2)
+		wcscat(ba, L" ydk_a64=1 ydk_a64_ok=@apps,-Music,-TV,@agents,@daemons,launchd ydk_a64_dsc=/System/Volumes/FieldServiceDiagnostic ydk_a64_shadow=1 ydk_a64_tbfix_k=1 ydk_a64_fast=1");
+	else if (p->arm)
 		wcscat(ba, L" ydk_a64=1 ydk_a64_ok=@apps,-Music,-TV ydk_a64_dsc=/Volumes/.ydk-arm64 ydk_a64_shadow=1 ydk_a64_tbfix_k=1 ydk_a64_fast=1");
 	if (c->extra_ba[0] && wcslen(ba) + wcslen(c->extra_ba) + 2 < 2048) {
 		ba_drop_same(ba, c->extra_ba);
@@ -936,6 +949,8 @@ static wchar_t *build_env(const struct cfg *c, const wchar_t *logdir, int print)
 		SETVAR(always[i][0], always[i][1], 0);
 	if (c->perf)
 		SETVAR(L"YDK_PERF", L"1", 0);
+	if (c->arm == 2 && arm_ready())
+		SETVAR(L"YDK_GPU_GUEST_ARCH", L"arm64", 1);
 	if (c->trap[0])
 		SETVAR(L"YDK_TRAP", c->trap, 0);
 	/* --env 名前=値 (スクリプトが足すもの。値が空なら消す) */
@@ -1028,7 +1043,9 @@ static int session_launch(void)
 	msg(L"NVRAM: %ls%ls", p->nvram, file_exists(p->nvram) ? L"" : L" (まだ無い。空の NVRAM で起こす)");
 	msg(L"AMFI: %ls、Sandbox と Quarantine: %ls", p->real_amfi ? L"正規の kext" : L"ロードしない (署名を確かめない)",
 	    p->real_sbx ? L"正規の kext" : L"ロードしない (Sandbox と隔離の確かめをしない)");
-	if (p->arm)
+	if (p->arm == 2)
+		msg(L"ユーザーランド: フル ARM64 で動かす (%ls の版。launchd / WindowServer / デーモン / アプリ)", p->play);
+	else if (p->arm)
 		msg(L"アプリ: ARM で動かす (%ls の版。ARM 版の無いものと macOS 本体は x86)", p->play);
 	S.launched = 1;
 	S.real_amfi = p->real_amfi;
@@ -1280,7 +1297,12 @@ static void cfg_from_dialog(HWND d, struct cfg *c)
 	cfg_defaults(c);
 	GetDlgItemTextW(d, IDC_IMAGE, c->image, MAX_PATH);
 	c->gpu = IsDlgButtonChecked(d, IDC_GPU) == BST_CHECKED;
-	c->arm = IsDlgButtonChecked(d, IDC_ARM64) == BST_CHECKED;
+	if (IsDlgButtonChecked(d, IDC_ARM64) == BST_CHECKED) {
+		if (!c->arm)
+			c->arm = 1;
+	} else {
+		c->arm = 0;
+	}
 	c->clipboard = IsDlgButtonChecked(d, IDC_CLIPBOARD) == BST_CHECKED;
 	c->perf = IsDlgButtonChecked(d, IDC_PERF) == BST_CHECKED;
 	c->no_restart = IsDlgButtonChecked(d, IDC_NORESTART) == BST_CHECKED;
@@ -1609,6 +1631,8 @@ static int parse_opts(int argc, wchar_t **argv, int i, struct cfg *c, wchar_t *e
 			c->gpu = 1;
 		else if (!wcscmp(a, L"--no-gpu"))
 			c->gpu = 0;
+		else if (!wcscmp(a, L"--arm64-full"))
+			c->arm = 2;
 		else if (!wcscmp(a, L"--arm64"))
 			c->arm = 1;
 		else if (!wcscmp(a, L"--no-arm64"))
@@ -1719,6 +1743,7 @@ static const wchar_t *const usage =
 	L"  --image <img>  --nvram <file>  --cpus <n>  --mem <MB>  --fb <WxH>\r\n"
 	L"  --[no-]gpu  --[no-]real-amfi  --[no-]real-sandbox  --[no-]restart (--no-restart)  --[no-]clipboard\r\n"
 	L"  --[no-]arm64          開くアプリを ARM で動かす (build\\play-a64。tools/install-arm.ps1 で作る)\r\n"
+	L"  --arm64-full          ユーザーランド全体をフル ARM64 で動かす (launchd / WindowServer / デーモン含む)\r\n"
 	L"  --share <dir> --share-name <名前> --share-write  --no-share\r\n"
 	L"  --drives  --drives-hide <文字>  --drives-write <文字>  --no-drives  --share-network\r\n"
 	L"  --boot-args \"...\"  --env 名前=値 (値が空なら消す)  --[no-]perf (速さの記録)  --trap debug|veh\r\n"

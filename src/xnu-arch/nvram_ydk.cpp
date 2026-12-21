@@ -10,11 +10,13 @@
  * IONVRAMController は x86_64 では kext に出していない (Private.arm*.exports だけ) ので、kext ではなくここに置く
  */
 #include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/nvram/IONVRAMController.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <kern/thread.h>
+#include <pexpert/pexpert.h>
 
 extern "C" {
 uint8_t *ydk_nvram_image(uint32_t *len); /* devtree.c */
@@ -140,6 +142,19 @@ ydk_nvram_secureboot_vars(void *arg, wait_result_t wr)
 		}
 	}
 	opt->release();
+	/*
+	 * ydk_a64=1 の時だけ最小の BootPolicy IOService を登録する (2026-12-21):
+	 * arm64e mobileactivationd が libbootpolicy (bootpolicy_get_oic) を呼んだ際、BootPolicy 不在だと
+	 * status 2 (errorCode -9) で brk #1 クラッシュする。応答マジック 0x42507268 + status 0x12 (18 = 非対応) を
+	 * 返すことで errorCode -14 (OIC なし通常起動パス) へ進む。x86_64 起動時は登録しない
+	 */
+	{
+		int a64 = 0;
+		if (PE_parse_boot_argn("ydk_a64", &a64, sizeof(a64)) && a64) {
+			void ydk_bootpolicy_register(void);
+			ydk_bootpolicy_register();
+		}
+	}
 	thread_terminate(current_thread());
 }
 
@@ -240,4 +255,96 @@ ydk_nvram_controller(void)
 		thread_deallocate(th);
 	}
 	return c;
+}
+
+class BootPolicyUserClient : public IOUserClient
+{
+	OSDeclareDefaultStructors(BootPolicyUserClient);
+
+public:
+	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(BootPolicyUserClient, IOUserClient);
+
+IOReturn
+BootPolicyUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
+{
+	(void)dispatch;
+	(void)target;
+	(void)reference;
+	if (selector != 0 || args == NULL) {
+		return kIOReturnBadArgument;
+	}
+	uint32_t out[8] = { 0x42507268u, 0x12u, 0, 0, 0, 0, 0, 0 }; /* "BPrh", status 18 (非対応) */
+	if (args->structureOutput != NULL && args->structureOutputSize >= sizeof(out)) {
+		memset(args->structureOutput, 0, args->structureOutputSize);
+		memcpy(args->structureOutput, out, sizeof(out));
+		return kIOReturnSuccess;
+	}
+	if (args->structureOutputDescriptor != NULL && args->structureOutputDescriptor->getLength() >= sizeof(out)) {
+		IOMemoryDescriptor *md = args->structureOutputDescriptor;
+		if (md->prepare(kIODirectionIn) != kIOReturnSuccess) {
+			return kIOReturnVMError;
+		}
+		md->writeBytes(0, out, sizeof(out));
+		md->complete(kIODirectionIn);
+		return kIOReturnSuccess;
+	}
+	return kIOReturnBadArgument;
+}
+
+IOReturn
+BootPolicyUserClient::clientClose(void)
+{
+	terminate();
+	return kIOReturnSuccess;
+}
+
+class BootPolicy : public IOService
+{
+	OSDeclareDefaultStructors(BootPolicy);
+
+public:
+	virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+	    OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(BootPolicy, IOService);
+
+IOReturn
+BootPolicy::newUserClient(task_t owningTask, void *securityID, UInt32 type,
+    OSDictionary *properties, IOUserClient **handler)
+{
+	(void)securityID;
+	(void)type;
+	(void)properties;
+	BootPolicyUserClient *uc = OSTypeAlloc(BootPolicyUserClient);
+	if (uc == NULL) {
+		return kIOReturnNoMemory;
+	}
+	if (!uc->initWithTask(owningTask, securityID, type) || !uc->attach(this) || !uc->start(this)) {
+		uc->release();
+		return kIOReturnError;
+	}
+	*handler = uc;
+	return kIOReturnSuccess;
+}
+
+void
+ydk_bootpolicy_register(void)
+{
+	BootPolicy *bp = OSTypeAlloc(BootPolicy);
+	if (bp == NULL) {
+		return;
+	}
+	if (bp->init() && bp->attach(IOService::getPlatform())) {
+		bp->setProperty("IOUserClientClass", "BootPolicyUserClient");
+		bp->registerService();
+		IOLog("ydk: BootPolicy: arm64 向け最小スタブを登録した\n");
+	}
+	bp->release();
 }

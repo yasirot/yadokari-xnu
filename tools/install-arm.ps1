@@ -32,6 +32,12 @@ Get-ChildItem "$dst\arm64" -Force | Remove-Item -Recurse -Force
 foreach ($f in $files) { New-Item -ItemType HardLink -Path "$dst\arm64\$($f.Name)" -Target $f.FullName | Out-Null }
 $gpu = Test-Path 'download\arm64\reims-graphics.bundle'
 if ($gpu) { Copy-Item 'download\arm64\reims-graphics.bundle' "$dst\arm64" -Recurse }
+if (Test-Path 'download\arm64\isc.img') { robocopy 'download\arm64' "$dst\arm64" 'isc.img' /SPARSE /NFL /NDL /NJH /NJS | Out-Null; $global:LASTEXITCODE = 0 }
+$gpukxArm = if (Test-Path 'download\arm64\kexts-gpu-arm') { 'download\arm64\kexts-gpu-arm' } elseif (Test-Path 'build\a64\kexts-gpu-arm') { 'build\a64\kexts-gpu-arm' } else { '' }
+if ($gpukxArm) {
+	if (Test-Path "$dst\kexts-gpu-arm") { Remove-Item "$dst\kexts-gpu-arm" -Recurse -Force }
+	Copy-Item $gpukxArm "$dst\kexts-gpu-arm" -Recurse
+}
 # 共有キャッシュの分の変換 (既定は direct map 形式 build-dmap + dyld.dmaot。-LegacyAot で従来の build-dsc)。a64aot.exe は ydkproc.exe と組なので同じ所から写す
 $dsc = 'なし'
 if (Test-Path "$From\a64aot.exe") { Copy-Item "$From\a64aot.exe" $dst -Force } elseif (Test-Path "$dst\a64aot.exe") { Remove-Item "$dst\a64aot.exe" -Force }

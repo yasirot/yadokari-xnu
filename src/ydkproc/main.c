@@ -1146,6 +1146,14 @@ static DWORD WINAPI guest_entry(void *arg)
 {
 	int idx = (int)((intptr_t)arg & (YDK_ENTRY_NOPARK - 1));
 	TlsSetValue(tls_slot, (void *)(intptr_t)idx);
+	/*
+	 * 前のスレッドが TerminateThread で終わって同じ枠を再利用する時 (uproc_thread_exit の IDLE_MAX 超過など)、
+	 * 静的配列に前のスレッドの ha64 / htrap が残る。残ったまま host_wait に入ると ydk_a64_resume → RtlRestoreContext で
+	 * この入口に戻り続けて CPU 100% の無限ループになるため、必ず初期化する
+	 */
+	htrap[idx] = 0;
+	ha64[idx] = 0;
+	hctx_has_ex[idx] = 0;
 	/* このスタックの、ここから下を host_wait と速い経路が使う (guest_entry には戻らない) */
 	hstack[idx] = (uint64_t)(uintptr_t)__builtin_frame_address(0) - 256;
 	stack_touch();

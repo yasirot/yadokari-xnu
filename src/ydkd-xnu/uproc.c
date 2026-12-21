@@ -1799,6 +1799,7 @@ static int dbg_serve_stop(struct uproc *u)
  * 3〜6 ms、同じ時にホストの別のプロセスから起こすと 10〜14 ms)。作り手 8 本では 1 個 約 7.5 ms ごとにしか足せず、ubench の fork_exit
  * はその速さで頭打ち (平均 7.0 ms) だった。受け継げる handle を限るだけ (PROC_THREAD_ATTRIBUTE_HANDLE_LIST) では変わらなかった
  */
+static int uproc_below_normal;
 static BOOL create_ydkproc(struct uproc *u, const char *cmdline, DWORD flags, PROCESS_INFORMATION *pi)
 {
 	(void)u;
@@ -1814,6 +1815,8 @@ static BOOL create_ydkproc(struct uproc *u, const char *cmdline, DWORD flags, PR
 		const char *e = getenv("YDK_CON_ATTACH");
 		attach = e && *e == '1';
 	}
+	if (uproc_below_normal)
+		flags |= BELOW_NORMAL_PRIORITY_CLASS;
 	return CreateProcessA(ydkproc_path, cmd, NULL, NULL, FALSE, flags | (attach ? 0 : DETACHED_PROCESS), NULL, NULL, &si, pi);
 }
 /*
@@ -2037,6 +2040,10 @@ int uproc_init(HANDLE wake_event, char *err, size_t errlen)
 		eprintf("ydkd-xnu: トラップはハイブリッド VEH で受ける (YDK_TRAP=hybrid)\n");
 	else if (trap_debug)
 		eprintf("ydkd-xnu: トラップはデバッガーの口で受ける (YDK_TRAP=debug)\n");
+	const char *bn = getenv("YDK_UPROC_BELOW_NORMAL");
+	uproc_below_normal = bn && *bn && strcmp(bn, "0") != 0;
+	if (uproc_below_normal)
+		eprintf("ydkd-xnu: ydkproc の優先度: BELOW_NORMAL (YDK_UPROC_BELOW_NORMAL=1、EcoQoS は外したまま)\n");
 	job = CreateJobObjectA(NULL, NULL);
 	JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {0};
 	li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -6509,6 +6516,15 @@ static int32_t run_new_thread(struct uproc *u, int32_t *utid, const struct ydk_u
 	}
 	s->ev_child = (uint64_t)(uintptr_t)ec;
 	s->regs = *regs;
+	s->child_spinning = 0;
+	s->fresh_fp = 0;
+	s->ulock_wait = 0;
+	s->ulock_abort = 0;
+	s->a64_stop = 0;
+	s->a64_set = 0;
+	s->t_post = 0;
+	s->t_run = 0;
+	s->a64_cpu = 0;
 	/* スレッドが走り出して枠にトラップを置く前に、uproc_poll の見る範囲に入れる */
 	if (t > u->slot_hi)
 		InterlockedExchange(&u->slot_hi, t);
@@ -7012,7 +7028,16 @@ void uproc_thread_exit(int32_t upid, int32_t utid)
 		CloseHandle(u->ev[utid]);
 		u->th[utid] = NULL;
 		u->ev[utid] = NULL;
-		u->sh->slot[utid].state = US_FREE;
+		s->child_spinning = 0;
+		s->fresh_fp = 0;
+		s->ulock_wait = 0;
+		s->ulock_abort = 0;
+		s->a64_stop = 0;
+		s->a64_set = 0;
+		s->t_post = 0;
+		s->t_run = 0;
+		s->a64_cpu = 0;
+		s->state = US_FREE;
 		u->gsb[utid] = 0;
 		u->teb[utid] = 0;
 		u->tslot_set[utid] = 0;

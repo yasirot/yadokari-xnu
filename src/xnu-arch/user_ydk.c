@@ -1307,15 +1307,6 @@ ydk_a64_exec_ok(struct vnode *vp)
 		}
 		p = *e != 0 ? e + 1 : e;
 	}
-	bool amfid = strcmp(name, "amfid") == 0;
-	/*
-	 * Apple silicon 固有のボリューム・ファームウェア構成に依存するデーモンは @daemons に入れない (名指しなら arm64 になる):
-	 * - apfs_boot_util: mount-phase-1 で Apple silicon にしかない xART ボリュームを付けに行き abort (2026-12-19)
-	 * - cryptexd: arm64e 版は libimage4 が CHIP_AP_SHA2_384 として Intel の AppleImage4.kext と噛み合わず、ログインを 3 分以上固める (2026-12-21)
-	 * - mobileactivationd: arm64e 版は Apple silicon 固有の /System/Volumes/Hardware/MobileActivation/{internal,logs} 作成に失敗して BRK #1 (2026-12-21)
-	 */
-	bool hwboot = strcmp(name, "apfs_boot_util") == 0 || strcmp(name, "cryptexd") == 0 ||
-	    strcmp(name, "mobileactivationd") == 0;
 	vnode_putname(name);
 	if (no) {
 		return false;
@@ -1333,7 +1324,12 @@ ydk_a64_exec_ok(struct vnode *vp)
 	if (apps && a64_thin_user(vp)) {
 		return true;
 	}
-	return (agents || daemons) && !amfid && !hwboot && a64_is_sys(vp, agents, daemons);
+	/*
+	 * 2026-12-21: amfid / apfs_boot_util / cryptexd / mobileactivationd も @daemons で arm64 起動する
+	 * (共有キャッシュは ydk_a64_dsctrust=1 で循環解消、apfs_boot_util と mobileactivationd は iSC 仮想ディスク isc.img と
+	 * kern.exclaves_status=0xff で対応。個別に x86_64 へ戻す場合は -名前 で除外できる)
+	 */
+	return (agents || daemons) && a64_is_sys(vp, agents, daemons);
 }
 /*
  * パッチ 0058 (kern_exec.c の posix_spawn の binpref) から: arm64 のプロセス (launchd など) が子に arm64 を頼んでも、ydk_a64_ok で
@@ -4714,6 +4710,11 @@ static const struct a64_sysctl_ent {
 	{ "hw.optional.rdrand", 0, NULL }, { "hw.optional.adx", 0, NULL }, { "hw.optional.rtm", 0, NULL },
 	{ "hw.optional.hle", 0, NULL }, { "hw.optional.sgx", 0, NULL }, { "hw.optional.mpx", 0, NULL },
 	{ "hw.optional.erms", 0, NULL }, { "hw.optional.x86_64", 0, NULL },
+	/*
+	 * arm64e apfs_boot_util (mount_phase_two) が exclave 書込領域の登録要否を判定するために参照する。
+	 * 0xff (EXCLAVES_STATUS_NOT_SUPPORTED) を返すと登録を正常スキップする (x86_64 XNU には存在せず ENOENT で abort する)
+	 */
+	{ "kern.exclaves_status", 0xff, NULL },
 };
 /*
  * libSystem の sysctlbyname は、名前を番号にする 0.3 (名前は新しい値の所) と、その番号の sysctl の 2 回に分かれる。表にある名前には自前の番号

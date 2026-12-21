@@ -2880,6 +2880,8 @@ int main(int argc, char **argv)
 				_putenv("YDK_A64_LOOP_PROMO=1");
 			if (!getenv("YDK_A64_JC_KEEP"))
 				_putenv("YDK_A64_JC_KEEP=1");
+			if (!getenv("YDK_UPROC_BELOW_NORMAL"))
+				_putenv("YDK_UPROC_BELOW_NORMAL=1");
 			/* Reims の Shared pool (hostgpu.c)。x86_64 だけの起動は前の形のままにするので、ここで入れる */
 			if (!getenv("YDK_GPU_POOL_MB"))
 				_putenv("YDK_GPU_POOL_MB=4096");
@@ -3165,6 +3167,21 @@ int main(int argc, char **argv)
 	}
 
 	uint32_t ndisks_v = 0;
+	(void)hostdisk_table(&ndisks_v);
+	/*
+	 * --a64= フォルダに iSC 仮想ディスク (isc.img) があり、既に起動ディスク (--disk) が付いている時は自動で追加する
+	 * (arm64e の apfs_boot_util がマウントする xART / iSCPreboot / Hardware と、mobileactivationd 向け。YDK_A64_ISC=0 で切る)
+	 */
+	if (a64_dir && ndisks_v > 0 && (!getenv("YDK_A64_ISC") || getenv("YDK_A64_ISC")[0] != '0')) {
+		char isc[MAX_PATH * 2];
+		if (snprintf(isc, sizeof isc, "%s\\isc.img", a64_dir) < (int)sizeof isc && GetFileAttributesA(isc) != INVALID_FILE_ATTRIBUTES) {
+			char derr[512];
+			if (hostdisk_add(isc, derr, sizeof derr) == 0)
+				log_line("arm64 iSC 仮想ディスク: %s", isc);
+			else
+				eprintf("ydkd-xnu: arm64 iSC 仮想ディスクを開けない (%s): %s\n", isc, derr);
+		}
+	}
 	(void)hostdisk_table(&ndisks_v);
 	ops = (struct ydk_host_ops){
 		.size = sizeof ops - (bad_ops ? 8 : 0),

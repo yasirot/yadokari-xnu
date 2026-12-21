@@ -1,4 +1,4 @@
-# 入れた macOS 26 を、ふだん使いの形で起こす。起こし方 (イメージから起動の値を読む、AMFI の鍵の判定、kext の置き場、環境変数) は
+﻿# 入れた macOS 26 を、ふだん使いの形で起こす。起こし方 (イメージから起動の値を読む、AMFI の鍵の判定、kext の置き場、環境変数) は
 # build\ydkmac-cli.exe (src/launcher) の 1 か所にあり、12-08 からはその --print-args で環境変数と ydkd-xnu の行を出させて、この台本が
 # ydkd-xnu.exe を直に起こす (再起動で起こし直す、止めるのは自分で起こしたものだけ)。-Launcher で前の形 (ydkmac-cli start に任せる)。
 #   pwsh -File tools\start-macos.ps1 [-Image <ディスクのイメージ>] [-Nvram <file>] [-Cpus N] [-Mem 6144] [-NoGpu] [-Fb 1280x800]
@@ -16,7 +16,7 @@ param([string]$Image = '', [string]$Nvram = '', [int]$Cpus = 0, [int]$Mem = 0, [
 	[string]$BootArgs = '', [switch]$NoRestart, [switch]$NoClipboard, [switch]$RealGraft, [switch]$FakeGraft, [switch]$RealAmfi, [switch]$FakeAmfi,
 	[switch]$RealSandbox, [switch]$FakeSandbox, [string]$Share = '', [string]$ShareName = '', [switch]$ShareWrite, [switch]$ShareDrives,
 	[string]$ShareDrivesSkip = '', [string]$ShareDrivesWrite = '', [switch]$ShareLocal, [switch]$ShareNetwork, [switch]$PrintArgs,
-	[switch]$Launcher, [switch]$Arm64)
+	[switch]$Launcher, [switch]$Arm64, [switch]$Arm64Full)
 # -RealGraft、-RealAmfi、-RealSandbox、-ShareLocal は前の呼び方のために受けるだけ (今は既定)
 $ErrorActionPreference = 'Stop'
 # 相対のパスは呼んだ所から見る (下でリポジトリの直下に移る前に解く)
@@ -36,7 +36,8 @@ if ($Mem -gt 0) { $a += '--mem', $Mem } # 0 はランチャーの既定 (ホス�
 if ($Image) { $a += @('--image', $Image) }
 if ($Nvram) { $a += @('--nvram', $Nvram) }
 if ($NoGpu) { $a += '--no-gpu' }
-if ($Arm64) { $a += '--arm64' } # 開くアプリを ARM で (build\play-a64 の版。tools/install-arm.ps1 で作る)
+if ($Arm64Full) { $a += '--arm64-full' } # ユーザーランド全体をフル ARM64 で (launchd / WindowServer / デーモン含む)
+elseif ($Arm64) { $a += '--arm64' } # 開くアプリを ARM で (build\play-a64 の版。tools/install-arm.ps1 で作る)
 if ($Perf) { $a += '--perf' }
 if ($NoRestart) { $a += '--no-restart' }
 if ($NoClipboard) { $a += '--no-clipboard' }

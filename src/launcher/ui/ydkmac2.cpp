@@ -51,7 +51,7 @@ enum Kind { K_BUTTON, K_TOGGLE, K_CHECK, K_CHIP, K_EDIT, K_ICON };
 enum Id {
 	ID_START = 1, ID_SHUTDOWN, ID_KILL, ID_LOGS, ID_IMAGE, ID_IMAGE_BROWSE, ID_GPU, ID_RESTART, ID_AMFI, ID_SBX,
 	ID_CPUS, ID_MEM, ID_CLIP, ID_SHAREON, ID_SHARE, ID_SHARE_BROWSE, ID_SHARENAME, ID_SHAREWRITE, ID_DRIVESON, ID_SHARENET,
-	ID_PERF, ID_COPY, ID_OUTPUT, ID_ARM, ID_DRV0 = 100
+	ID_PERF, ID_COPY, ID_OUTPUT, ID_ARM, ID_ARM_FULL, ID_DRV0 = 100
 };
 
 struct Item {
@@ -544,6 +544,8 @@ static void draw_launch_card(float x, float y, float w, float h)
 		const bool ready = ydkc_arm_ready() != 0;
 		toggle_row(p, ID_ARM, L"アプリを ARM で動かす", ready ? L"ARM 版のないアプリは x86 で動く。次の起動から有効" : L"tools\\install-arm.ps1 を実行すると使える",
 			   g_cfg.arm != 0, ready || g_cfg.arm != 0);
+		toggle_row(p, ID_ARM_FULL, L"フル ARM64 で動かす", L"launchd / WindowServer / デーモンも含めて ARM64 で動かす",
+			   g_cfg.arm == 2, g_cfg.arm != 0);
 	}
 	toggle_row(p, ID_RESTART, L"自動で起動し直す", L"macOS で再起動を選んだとき", !g_cfg.no_restart);
 
@@ -877,7 +879,8 @@ static void activate(int id)
 	case ID_IMAGE_BROWSE: browse_image(); break;
 	case ID_SHARE_BROWSE: browse_folder(); break;
 	case ID_GPU: g_cfg.gpu = !g_cfg.gpu; break;
-	case ID_ARM: g_cfg.arm = !g_cfg.arm; break;
+	case ID_ARM: g_cfg.arm = g_cfg.arm ? 0 : 1; break;
+	case ID_ARM_FULL: g_cfg.arm = (g_cfg.arm == 2) ? 1 : 2; break;
 	case ID_RESTART: g_cfg.no_restart = !g_cfg.no_restart; break;
 	case ID_AMFI: g_cfg.real_amfi = !g_cfg.real_amfi; break;
 	case ID_SBX: g_cfg.real_sbx = !g_cfg.real_sbx; break;

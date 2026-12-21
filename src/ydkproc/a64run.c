@@ -948,6 +948,8 @@ static void __attribute__((noreturn, used)) a64_entry(int idx, int first)
 		InterlockedExchange((volatile LONG *)&ydk_slot(idx)->a64_set, 0);
 		t->npend = 0;
 		t->nrec = 0;
+		t->j.ras_touched = 0; /* 枠再利用で新しい Windows スレッドの別スタックになった時、ガードページを確実に触り直す */
+		st_fault_at[idx] = 0;
 		a64_init(c);
 		c->pc = r.rip;
 		c->sp = r.gpr[RSP];
