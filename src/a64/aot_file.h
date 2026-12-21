@@ -16,7 +16,17 @@ typedef uint64_t u64;
 typedef int32_t i32;
 typedef int64_t i64;
 
-#define AOT_MAGIC 0x45544f4134364159ull /* "YA64AOTE" (2026-12-19: ブロックの帳簿を詰めた: 入口はビットの並び、rel と link は差の並び。A: BL の call に口が無い。B: map は 4 ビットずつの並び。C: その表を替えた。D: BL の call を link に書かない。E: map の表を替えた) */
+#define AOT_MAGIC 0x46544f4134364159ull /* "YA64AOTF" (2026-12-20: F: ループ昇格 jpromo を cblk 末尾へ追加) */
+#ifndef JPROMO_MAX
+#define JPROMO_MAX 6
+struct jpromo {
+	u16 lo, hi;          /* ブロック先頭からのコード位置 [lo, hi) */
+	u8 n, pad[3];        /* 昇格本数 (1..JPROMO_MAX) */
+	u8 orig[JPROMO_MAX]; /* 借りた常駐ゲスト番号 */
+	u8 hot[JPROMO_MAX];  /* 昇格した非常駐ゲスト番号 */
+};
+_Static_assert(sizeof(struct jpromo) == 20, "jpromo");
+#endif
 /*
  * 共有キャッシュの分のファイル (dsc\<UUID>.aot。2026-12-19): 先に変換する道具 (aottool.c の build-dsc) だけが書き、ydkproc は読むだけ。
  * 鍵は共有キャッシュの UUID とページの番号 (キャッシュの頭から数えた 4 KB のページ) で、元のページの写しは持たない。代わりに塊に中身のハッシュ (8 バイト) を
@@ -24,7 +34,7 @@ typedef int64_t i64;
  * ハッシュだけで見分けてよい訳: 書くのは道具だけで、ゲストは中身を足せない。ゲストが同じハッシュのページを作っても、使うのはそのプロセスだけ。
  * 並び: dhead、4096 から u32 index[npages] (塊の位置 / 64。0 は無い)、dsc_data() から塊
  */
-#define DSC_MAGIC 0x3943534434364159ull /* "YA64DSC9" (塊の形は a64.aot の YA64AOTE と同じ。コードは、基点がキャッシュの頭のつもりで作ってあり (jit.h の a64_jit_bbase)、BL の前で戻り番地の積みすぎを見ない (jit.c の ras_check)) */
+#define DSC_MAGIC 0x4143534434364159ull /* "YA64DSCA" (2026-12-20: A: cblk に jpromo を追加) */
 #define DSC_INDEX 4096
 struct dhead {
 	u64 magic, stamp;
@@ -48,7 +58,7 @@ static inline u64 dsc_data(u32 npages)
  *   dsc_data():     island (pool_data + stub jmp [rbp+...]。約 512 MB ごと) と dmchunk の並び (VA 昇順、64 B 揃え)
  *   rev_off..:      struct dmrev drev[nrev] (host_off 昇順、フォルト・例外時の逆引き用)
  */
-#define DMAP_MAGIC 0x31414d4434364159ull /* "YA64DMA1" */
+#define DMAP_MAGIC 0x32414d4434364159ull /* "YA64DMA2" (2026-12-20: dmblk に jpromo を追加) */
 struct dmhead {
 	u64 magic, stamp;
 	u32 feat, npages;
@@ -85,6 +95,14 @@ struct dmrev {
 	u32 chunk_off_q;    /* dmchunk のファイル内位置 >> 6 (256 GB まで) */
 };
 _Static_assert(sizeof(struct dmrev) == 8, "dmrev");
+static inline u32 dmblk_idx(const struct dmblk *db)
+{
+	return db->idx & 0x3ffu;
+}
+static inline u32 dmblk_npromo(const struct dmblk *db)
+{
+	return db->idx >> 10;
+}
 static inline u32 dmblk_nchk(u32 n)
 {
 	return n > 128 ? (n - 1) >> 7 : 0; /* 128 命令ごとのチェックポイント (最大 7 個 = 28 B) */
@@ -93,9 +111,13 @@ static inline u32 dmblk_chk_off(const struct dmblk *db)
 {
 	return ((u32)sizeof *db + db->nmap + (db->n + 7u) / 8 + 1u) & ~1u;
 }
-static inline u32 dmblk_size(const struct dmblk *db)
+static inline u32 dmblk_promo_off(const struct dmblk *db)
 {
 	return (dmblk_chk_off(db) + dmblk_nchk(db->n) * (u32)sizeof(struct dmchk) + 3u) & ~3u;
+}
+static inline u32 dmblk_size(const struct dmblk *db)
+{
+	return dmblk_promo_off(db) + dmblk_npromo(db) * (u32)sizeof(struct jpromo);
 }
 static inline const u8 *dmblk_map(const struct dmblk *db)
 {
@@ -108,6 +130,10 @@ static inline const u8 *dmblk_ent(const struct dmblk *db)
 static inline const struct dmchk *dmblk_chk(const struct dmblk *db)
 {
 	return (const struct dmchk *)(const void *)((const u8 *)db + dmblk_chk_off(db));
+}
+static inline const struct jpromo *dmblk_promo(const struct dmblk *db)
+{
+	return (const struct jpromo *)(const void *)((const u8 *)db + dmblk_promo_off(db));
 }
 #define GROW ((u64)64 << 20)
 #define CHUNK_MAGIC 0x4b4e4843u
@@ -157,10 +183,26 @@ struct cblk {
 };
 #define LINK_DICT 256
 _Static_assert(sizeof(struct cblk) == 20, "cblk");
-/* 見出しから link の終わりまで (次の cblk の頭まで) */
-static inline u32 cblk_size(const struct cblk *cb)
+static inline u32 cblk_idx(const struct cblk *cb)
+{
+	return cb->idx & 0x3ffu;
+}
+static inline u32 cblk_npromo(const struct cblk *cb)
+{
+	return cb->idx >> 10;
+}
+static inline u32 cblk_promo_off(const struct cblk *cb)
 {
 	return ((u32)sizeof *cb + cb->nmap + (cb->n + 7u) / 8 + cb->nrel + cb->nlinkb + 3) & ~3u;
+}
+/* 見出しから link + promo の終わりまで (次の cblk の頭まで) */
+static inline u32 cblk_size(const struct cblk *cb)
+{
+	return cblk_promo_off(cb) + cblk_npromo(cb) * (u32)sizeof(struct jpromo);
+}
+static inline const struct jpromo *cblk_promo(const struct cblk *cb)
+{
+	return (const struct jpromo *)(const void *)((const u8 *)cb + cblk_promo_off(cb));
 }
 static inline const u8 *cblk_map(const struct cblk *cb)
 {

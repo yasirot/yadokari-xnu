@@ -140,6 +140,9 @@ int a64_dmap_create(const char *path, const uint8_t *uuid, uint64_t base, uint32
 int a64_dmap_create_bin(const char *path, const uint8_t *uuid, uint64_t base, uint32_t npages, uint64_t entry_off, uint64_t entry_sig);
 int a64_dmap_save(void);
 int a64_dmap_finish(void);
+void a64_dmap_jc_save(const struct a64_jthr *j);
+void a64_dmap_jc_restore(struct a64_jthr *j);
+void a64_hot_check(void);
 void a64_aot_count(void);
 
 /* 数えたもの。wall は rdtsc の数 */
@@ -183,6 +186,7 @@ extern uint32_t a64_jit_lo, a64_jit_hi;
  * ファイル (a64_dsc_create。読む側は a64_dsc_attach が範囲を覚える) と試験。中身が鍵の a64.aot に書く時は返さない
  */
 extern int (*a64_jit_cut)(uint64_t pc);
+extern int a64_jit_cut_ext;
 /*
  * direct map を作る時だけ (aottool build-dmap / 試験): pc が direct map のファイルの中で結べる入口なら 1、そうでなければ 0 (TBFIX の 5 ページや範囲外)。
  * NULL でなければ direct map 用のコード生成 (REL_PC 無し、未結合の分岐は S_miss / S_callmiss、結合予定の分岐は末尾の stub 無し) を行う
@@ -195,3 +199,5 @@ extern unsigned a64_jit_pmax;
  * ごとに mark を呼ぶ。分岐の先は in_code が 0 でない所だけ。call は、BL の先の時に 1 (a64_jit_cut のビット 1 に使う)
  */
 void a64_jit_scan(const uint8_t *code, uint64_t va, uint64_t size, void (*mark)(uint64_t pc, int call), int (*in_code)(uint64_t pc));
+/* 拡張版: flags ビット 0 = BL (呼ばれる入口)、ビット 1 = ページ外・関数先頭・終端直後からの入口 (ループ内部分岐と区別するため) */
+void a64_jit_scan_ex(const uint8_t *code, uint64_t va, uint64_t size, void (*mark)(uint64_t pc, int flags), int (*in_code)(uint64_t pc));

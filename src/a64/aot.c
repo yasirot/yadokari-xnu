@@ -53,6 +53,11 @@ static int dmap_want;    /* 1: direct map を使う (YDK_A64_DMAP=1) */
 static int dmap_on;      /* 1: dview が direct map のファイル (PAGE_EXECUTE_READ) */
 static volatile int dmap_dead; /* 1: direct map 対象のページが書き換わった (このプロセスでは使わない) */
 static u64 dmap_code_lo, dmap_code_hi;
+static struct {
+	u64 pc, host;
+} saved_dsc_jc[A64_JC_N];
+static u64 saved_dsc_jc_va;
+static int saved_dsc_jc_ok;
 static const struct dmrev *dmap_rev;
 static const u32 *dmap_index;
 static u32 dmap_nrev, dmap_npages;
@@ -189,8 +194,9 @@ static int load_chunk(struct jpage *pg, const struct chunk *c)
 		if (cb->nlink && !lk)
 			return 0;
 		/* 読むだけの並びは、ファイルのビューをそのまま指す (aot_file.h の cblk の並び) */
-		b[k] = (struct jblk){.pc = pg->base + 4ull * cb->idx, .host = code + cb->host, .size = cb->size, .n = cb->n, .nlink = cb->nlink, .nent = cb->nent, .nmap = cb->nmap, .nrel = cb->nrel,
-				     .from_aot = 1, .link = lk, .map = (u8 *)(uintptr_t)cblk_map(cb), .ent = (u8 *)(uintptr_t)cblk_ent(cb), .rel = (u8 *)(uintptr_t)cblk_rel(cb)};
+		b[k] = (struct jblk){.pc = pg->base + 4ull * cblk_idx(cb), .host = code + cb->host, .size = cb->size, .n = cb->n, .nlink = cb->nlink, .nent = cb->nent, .nmap = cb->nmap, .nrel = cb->nrel,
+				     .npromo = (u16)cblk_npromo(cb), .from_aot = 1, .link = lk, .map = (u8 *)(uintptr_t)cblk_map(cb), .ent = (u8 *)(uintptr_t)cblk_ent(cb), .rel = (u8 *)(uintptr_t)cblk_rel(cb),
+				     .promo = cblk_npromo(cb) ? (struct jpromo *)(uintptr_t)cblk_promo(cb) : NULL};
 		/*
 		 * つなぐ所。帳簿の並び (jit_int.h の jlink) は、口のある分が前、BL の call が後ろ (どちらも site の小さい順)。
 		 * 口のある分は、ファイルの link の並びから (aot_file.h)。口の call と、BL の call (共通の口へ) も、ここで置く番地に直す
@@ -618,7 +624,7 @@ void a64_dmap_bin_probe(u64 pc)
 }
 static inline u32 dmblk_entry_off(const struct dmblk *db, u32 widx, u32 *found)
 {
-	const u32 k = widx - db->idx;
+	const u32 k = widx - dmblk_idx(db);
 	const u8 *ent = dmblk_ent(db);
 	if (!(ent[k >> 3] >> (k & 7) & 1)) {
 		*found = 0;
@@ -657,7 +663,7 @@ static inline u8 *dm_find_in(const u8 *v, u64 base, u32 npages, const u32 *index
 	const u8 *p = (const u8 *)(c + 1);
 	for (u32 k = 0; k < c->nblk; k++) {
 		const struct dmblk *db = (const struct dmblk *)(const void *)p;
-		if (widx >= db->idx && widx < (u32)db->idx + db->n) {
+		if (widx >= dmblk_idx(db) && widx < dmblk_idx(db) + db->n) {
 			u32 ok = 0, off = dmblk_entry_off(db, widx, &ok);
 			if (!ok)
 				return NULL;
@@ -702,7 +708,8 @@ static int dm_loc_in(const u8 *v, u64 base, u64 clo, u64 chi, const struct dmrev
 		const struct dmblk *db = (const struct dmblk *)(const void *)p;
 		const u64 bstart = coff + c->code_off + db->host;
 		if (roff >= bstart && roff < bstart + db->size) {
-			*out = (struct jloc){.pc = base + ((u64)c->pg_idx << 12) + 4ull * db->idx, .host = v + bstart, .size = db->size, .n = db->n, .map = dmblk_map(db), .dmap = 1};
+			*out = (struct jloc){.pc = base + ((u64)c->pg_idx << 12) + 4ull * dmblk_idx(db), .host = v + bstart, .size = db->size, .n = db->n, .map = dmblk_map(db),
+					     .promo = dmblk_npromo(db) ? dmblk_promo(db) : NULL, .npromo = (u16)dmblk_npromo(db), .dmap = 1};
 			return 1;
 		}
 		p += dmblk_size(db);
@@ -727,6 +734,7 @@ int a64_dmap_inval(u64 lo, u64 hi)
 			for (u64 p = a; p < b; p += 4096)
 				if (dmap_index[(p - dlo) >> 12]) {
 					__atomic_store_n(&dmap_dead, 1, __ATOMIC_RELEASE);
+					saved_dsc_jc_ok = 0;
 					hit = 1;
 					break;
 				}
@@ -902,6 +910,44 @@ void a64_aot_warm(void)
 	if (view && hot && (dmap_want || InterlockedIncrement(&hot->made) % HOT_SAMPLE))
 		a64_aot_preload();
 }
+void a64_dmap_jc_save(const struct a64_jthr *j)
+{
+	if (!j || !dmap_dsc_active() || !dview || !dsc_va || !dmap_npages)
+		return;
+	const u64 dlo = dsc_va, dhi = dsc_va + ((u64)dmap_npages << 12);
+	if (!saved_dsc_jc_ok || saved_dsc_jc_va != dlo) {
+		for (int k = 0; k < A64_JC_N; k++) {
+			saved_dsc_jc[k].pc = 1;
+			saved_dsc_jc[k].host = 0;
+		}
+		saved_dsc_jc_va = dlo;
+		saved_dsc_jc_ok = 1;
+	}
+	for (int k = 0; k < A64_JC_N; k++) {
+		const u64 pc = j->jc[k].pc, host = j->jc[k].host;
+		if (pc >= dlo && pc < dhi && host >= dmap_code_lo && host < dmap_code_hi) {
+			saved_dsc_jc[k].pc = pc;
+			saved_dsc_jc[k].host = host;
+		}
+	}
+}
+void a64_dmap_jc_restore(struct a64_jthr *j)
+{
+	if (!j || !saved_dsc_jc_ok || !dmap_dsc_active())
+		return;
+	if (a64_hot_state == 1)
+		a64_hot_check();
+	if (a64_hot_state != 2 || saved_dsc_jc_va != dsc_va)
+		return;
+	for (int k = 0; k < A64_JC_N; k++) {
+		const u64 pc = saved_dsc_jc[k].pc;
+		if (pc > 1 && j->jc[k].pc <= 1) {
+			j->jc[k].host = saved_dsc_jc[k].host;
+			__atomic_store_n(&j->jc[k].pc, pc, __ATOMIC_RELEASE);
+		}
+	}
+}
+
 int a64_aot_recycle(void)
 {
 	/* ファイルがビューより伸び、後ろに足せない: 新しい変換が見えないので、使い回さずに作り直す (64 MB ごと) */
@@ -937,6 +983,12 @@ static int is_cache(u64 va, const u8 *uuid)
 }
 void a64_hot_check(void)
 {
+	if (!hot_va) {
+		if (!dmap_on || !dsc_va)
+			return;
+		hot_va = dsc_va;
+		memcpy(hot_uuid, dsc_uuid, 16);
+	}
 	if (is_cache(hot_va, hot_uuid)) {
 		InterlockedCompareExchange(&a64_hot_state, 2, 1);
 	} else if (InterlockedCompareExchange(&a64_hot_state, 0, 1) == 1) {
@@ -1074,7 +1126,7 @@ static int cblk_new(const struct cblk *cb, const struct ents *e) /* e に無い�
 {
 	const u8 *eb = cblk_ent(cb);
 	for (u32 k = 0; k < cb->n; k++)
-		if ((eb[k >> 3] >> (k & 7) & 1) && !ent_test(e, cb->idx + k))
+		if ((eb[k >> 3] >> (k & 7) & 1) && !ent_test(e, cblk_idx(cb) + k))
 			return 1;
 	return 0;
 }
@@ -1147,7 +1199,7 @@ static int covered(const struct ents *e, const struct chunk *c)
 	const u8 *p = (const u8 *)c + c->body;
 	for (u32 k = 0; k < c->nblk; k++, p += cblk_size((const struct cblk *)(const void *)p)) {
 		const struct cblk *cb = (const struct cblk *)(const void *)p;
-		ents_add(&f, cblk_ent(cb), cb->n, cb->idx);
+		ents_add(&f, cblk_ent(cb), cb->n, cblk_idx(cb));
 	}
 	for (int k = 0; k < 16; k++)
 		if (e->b[k] & ~f.b[k])
@@ -1179,7 +1231,7 @@ static u32 pack(const struct jpage *pg, const struct ents *mine, const struct ch
 		const int lb = link_pack(b, pg->base, ls);
 		if (lb < 0 || lb > 0xffff || !call_pack(b, pg->base, NULL))
 			return 0;
-		struct cblk h = {.n = b->n, .nmap = b->nmap, .nrel = b->nrel, .nlinkb = (u16)lb};
+		struct cblk h = {.idx = (u16)(b->npromo << 10), .n = b->n, .nmap = b->nmap, .nrel = b->nrel, .nlinkb = (u16)lb};
 		meta += cblk_size(&h);
 		code += 64 + b->size;
 		n++;
@@ -1201,7 +1253,7 @@ static u32 pack(const struct jpage *pg, const struct ents *mine, const struct ch
 		jit_pristine(b, co + h);
 		call_pack(b, pg->base, co + h);
 		struct cblk *cb = (struct cblk *)(void *)p;
-		*cb = (struct cblk){.host = h, .idx = (u16)((b->pc - pg->base) / 4), .size = (u16)b->size, .nrel = b->nrel, .n = b->n, .nlink = b->nlink,
+		*cb = (struct cblk){.host = h, .idx = (u16)(((b->pc - pg->base) / 4) | ((u32)b->npromo << 10)), .size = (u16)b->size, .nrel = b->nrel, .n = b->n, .nlink = b->nlink,
 				    .nent = b->nent, .nmap = b->nmap};
 		u8 *q = (u8 *)(cb + 1);
 		memcpy(q, b->map, b->nmap);
@@ -1211,6 +1263,8 @@ static u32 pack(const struct jpage *pg, const struct ents *mine, const struct ch
 		memcpy(q, b->rel, b->nrel);
 		q += b->nrel;
 		cb->nlinkb = (u16)link_pack(b, pg->base, q); /* 揃えの残りは、頭の memset で 0 */
+		if (b->npromo)
+			memcpy((u8 *)cb + cblk_promo_off(cb), b->promo, b->npromo * sizeof(struct jpromo));
 		/* コードの中の、置く番地で直した所を、ファイルの形に戻す */
 		u32 off = 0;
 		for (const u8 *r = b->rel, *const re = r + b->nrel; r < re;) {
@@ -1673,7 +1727,7 @@ int a64_dmap_save(void)
 		qsort(bl, nb, sizeof *bl, cmp_jblk);
 		u32 meta = (u32)sizeof(struct dmchunk), codesz = 0;
 		for (u32 k = 0; k < nb; k++) {
-			struct dmblk h = {.n = bl[k]->n, .nmap = bl[k]->nmap};
+			struct dmblk h = {.idx = (u16)(bl[k]->npromo << 10), .n = bl[k]->n, .nmap = bl[k]->nmap};
 			meta += dmblk_size(&h);
 			codesz += (bl[k]->size + 15u) & ~15u;
 		}
@@ -1698,7 +1752,7 @@ int a64_dmap_save(void)
 		for (u32 k = 0; k < nb; k++) {
 			const struct jblk *b = bl[k];
 			struct dmblk *db = (struct dmblk *)(void *)mp;
-			*db = (struct dmblk){.host = at, .idx = (u16)((b->pc - pg->base) / 4), .size = (u16)b->size, .n = b->n, .nmap = b->nmap};
+			*db = (struct dmblk){.host = at, .idx = (u16)(((b->pc - pg->base) / 4) | ((u32)b->npromo << 10)), .size = (u16)b->size, .n = b->n, .nmap = b->nmap};
 			u8 *q = (u8 *)(db + 1);
 			memcpy(q, b->map, b->nmap);
 			memcpy(q + b->nmap, b->ent, (b->n + 7u) / 8);
@@ -1717,6 +1771,8 @@ int a64_dmap_save(void)
 					}
 				}
 			}
+			if (b->npromo)
+				memcpy((u8 *)db + dmblk_promo_off(db), b->promo, b->npromo * sizeof(struct jpromo));
 			mp += dmblk_size(db);
 			const u64 blk_off = chunk_off + code_off + at;
 			memcpy(co + at, b->host, b->size);
@@ -1808,7 +1864,7 @@ static u64 dmap_resolve_word(const u8 *mv, u32 tw)
 	const u8 *p = (const u8 *)(c + 1);
 	for (u32 k = 0; k < c->nblk; k++) {
 		const struct dmblk *db = (const struct dmblk *)(const void *)p;
-		if (widx >= db->idx && widx < (u32)db->idx + db->n) {
+		if (widx >= dmblk_idx(db) && widx < dmblk_idx(db) + db->n) {
 			u32 ok = 0, off = dmblk_entry_off(db, widx, &ok);
 			if (ok)
 				return coff + c->code_off + db->host + off;

@@ -56,6 +56,7 @@ if (-not $NoDsc -and (Test-Path "$dst\a64aot.exe")) {
 		foreach ($eb in $existingBin) { $keep += $eb.Name }
 	}
 	Get-ChildItem $vdir -File -ErrorAction SilentlyContinue | Where-Object { $keep -notcontains $_.Name } | Remove-Item -Force
+	if (-not $env:YDK_A64_LOOP_PROMO) { $env:YDK_A64_LOOP_PROMO = '1' }
 	$file = Join-Path $vdir $name
 	if (-not (Test-Path $file)) {
 		$cmd = if ($LegacyAot) { 'build-dsc' } else { 'build-dmap' }

@@ -2867,7 +2867,7 @@ int main(int argc, char **argv)
 				if (GetFullPathNameA(a64_dir, MAX_PATH, c + 14, NULL) - 1u < MAX_PATH - 1u)
 					_putenv(c);
 			}
-			/* ARM64 高速化 (2026-12-20): 影・__DATA_CONST 遅延影・TBFIX 影化・direct map AOT を既定有効 (=0 で無効化可) */
+			/* ARM64 高速化 (2026-12-20〜21): 影・__DATA_CONST 遅延影・TBFIX 影化・direct map AOT・ループ昇格・JC 維持を既定有効 (=0 で無効化可) */
 			if (!getenv("YDK_A64_SHADOW"))
 				_putenv("YDK_A64_SHADOW=1");
 			if (!getenv("YDK_A64_SHADOW_DC"))
@@ -2876,6 +2876,10 @@ int main(int argc, char **argv)
 				_putenv("YDK_A64_TBFIX_K=1");
 			if (!getenv("YDK_A64_DMAP"))
 				_putenv("YDK_A64_DMAP=1");
+			if (!getenv("YDK_A64_LOOP_PROMO"))
+				_putenv("YDK_A64_LOOP_PROMO=1");
+			if (!getenv("YDK_A64_JC_KEEP"))
+				_putenv("YDK_A64_JC_KEEP=1");
 			/* Reims の Shared pool (hostgpu.c)。x86_64 だけの起動は前の形のままにするので、ここで入れる */
 			if (!getenv("YDK_GPU_POOL_MB"))
 				_putenv("YDK_GPU_POOL_MB=4096");

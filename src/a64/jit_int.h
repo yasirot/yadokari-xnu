@@ -113,13 +113,24 @@ static inline int jlink_is_call(const u8 *host, u32 site)
  * - rel: 置く番地で直す所 (jrel_get)。1 バイト = 前の所からの差 << 1 | 種類 (1: ゲストのページの番地を含む 8 バイト、0: 共通の部分への差の 4 バイト)。
  *   差が 127 以上なら 0xfe | 種類 の後ろに位置を 2 バイト。つなぐ口の call の分は入れない (位置が決まっている: 口の頭 + 1)
  */
+#ifndef JPROMO_MAX
+#define JPROMO_MAX 6
+struct jpromo {
+	u16 lo, hi;          /* ブロック先頭からのコード位置 [lo, hi) */
+	u8 n, pad[3];        /* 昇格本数 (1..JPROMO_MAX) */
+	u8 orig[JPROMO_MAX]; /* 借りた常駐ゲスト番号 */
+	u8 hot[JPROMO_MAX];  /* 昇格した非常駐ゲスト番号 */
+};
+_Static_assert(sizeof(struct jpromo) == 20, "jpromo");
+#endif
 struct jblk {
 	u64 pc;
 	u8 *host;
 	u32 size;
-	u16 n, nlink, nstub, nent, nmap, nrel; /* nstub: link のうち口のある分 (前に並ぶ)。nmap、nrel: バイトの数 */
+	u16 n, nlink, nstub, nent, nmap, nrel, npromo; /* nstub: link のうち口のある分 (前に並ぶ)。nmap、nrel: バイトの数 */
 	u8 dead, from_aot;
 	u8 *map, *ent, *rel;
+	struct jpromo *promo;
 	struct jlink *link;
 	struct jblk *page_next;
 	struct jlink *in;
@@ -238,6 +249,8 @@ struct jloc {
 	const u8 *host;
 	u32 size, n;
 	const u8 *map;
+	const struct jpromo *promo;
+	u16 npromo;
 	int dmap;
 };
 /* direct map (aot.c) の実行時フック */

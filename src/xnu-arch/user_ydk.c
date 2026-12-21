@@ -1309,11 +1309,13 @@ ydk_a64_exec_ok(struct vnode *vp)
 	}
 	bool amfid = strcmp(name, "amfid") == 0;
 	/*
-	 * apfs_boot_util も @daemons に入れない: arm64 の版は起動の mount-phase-1 で Apple silicon にしかない xART のボリュームを付けに
-	 * 行き、無いと abort する (launchd の boot task が落ちて panic。2026-12-19)。arm64 の launchd の下でも、共有キャッシュは pid 1 の
-	 * 前から見えるので、名指しで外さないと arm64 になる
+	 * Apple silicon 固有のボリューム・ファームウェア構成に依存するデーモンは @daemons に入れない (名指しなら arm64 になる):
+	 * - apfs_boot_util: mount-phase-1 で Apple silicon にしかない xART ボリュームを付けに行き abort (2026-12-19)
+	 * - cryptexd: arm64e 版は libimage4 が CHIP_AP_SHA2_384 として Intel の AppleImage4.kext と噛み合わず、ログインを 3 分以上固める (2026-12-21)
+	 * - mobileactivationd: arm64e 版は Apple silicon 固有の /System/Volumes/Hardware/MobileActivation/{internal,logs} 作成に失敗して BRK #1 (2026-12-21)
 	 */
-	bool hwboot = strcmp(name, "apfs_boot_util") == 0;
+	bool hwboot = strcmp(name, "apfs_boot_util") == 0 || strcmp(name, "cryptexd") == 0 ||
+	    strcmp(name, "mobileactivationd") == 0;
 	vnode_putname(name);
 	if (no) {
 		return false;
@@ -4698,6 +4700,20 @@ static const struct a64_sysctl_ent {
 	{ "hw.optional.arm.FEAT_SME2", 0, NULL }, { "hw.optional.arm.FEAT_SME2p1", 0, NULL }, { "hw.optional.arm.FEAT_HBC", 0, NULL },
 	{ "hw.optional.arm.FEAT_CSSC", 0, NULL }, { "hw.optional.arm.FEAT_MTE", 0, NULL }, { "hw.optional.arm.FEAT_MTE2", 0, NULL },
 	{ "hw.optional.arm.FEAT_MTE3", 0, NULL },
+	/*
+	 * x86 専用の hw.optional.* は arm64 プロセスには 0 で返す (x86_64 の XNU へ落とすと 1 を返し、VFX.framework 等が
+	 * hw.optional.avx1_0 == 1 と誤認して arm64 版の空スタブ経由で NULL 呼び出し SIGSEGV する。SecurityAgent、2026-12-21)
+	 */
+	{ "hw.optional.mmx", 0, NULL }, { "hw.optional.sse", 0, NULL }, { "hw.optional.sse2", 0, NULL },
+	{ "hw.optional.sse3", 0, NULL }, { "hw.optional.supplementalsse3", 0, NULL }, { "hw.optional.sse4_1", 0, NULL },
+	{ "hw.optional.sse4_2", 0, NULL }, { "hw.optional.aes", 0, NULL }, { "hw.optional.avx1_0", 0, NULL },
+	{ "hw.optional.avx2_0", 0, NULL }, { "hw.optional.avx512f", 0, NULL }, { "hw.optional.avx512cd", 0, NULL },
+	{ "hw.optional.avx512dq", 0, NULL }, { "hw.optional.avx512bw", 0, NULL }, { "hw.optional.avx512vl", 0, NULL },
+	{ "hw.optional.avx512ifma", 0, NULL }, { "hw.optional.avx512vbmi", 0, NULL }, { "hw.optional.fma", 0, NULL },
+	{ "hw.optional.bmi1", 0, NULL }, { "hw.optional.bmi2", 0, NULL }, { "hw.optional.f16c", 0, NULL },
+	{ "hw.optional.rdrand", 0, NULL }, { "hw.optional.adx", 0, NULL }, { "hw.optional.rtm", 0, NULL },
+	{ "hw.optional.hle", 0, NULL }, { "hw.optional.sgx", 0, NULL }, { "hw.optional.mpx", 0, NULL },
+	{ "hw.optional.erms", 0, NULL }, { "hw.optional.x86_64", 0, NULL },
 };
 /*
  * libSystem の sysctlbyname は、名前を番号にする 0.3 (名前は新しい値の所) と、その番号の sysctl の 2 回に分かれる。表にある名前には自前の番号

@@ -781,6 +781,16 @@ static void tb_fix(int idx, struct a64_cpu *c)
 	}
 }
 
+static int jc_keep_on(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_A64_JC_KEEP");
+		v = e && *e && strcmp(e, "0") != 0 ? 1 : 0;
+	}
+	return v;
+}
+
 static void svc(int idx, struct a64_cpu *c)
 {
 	uint64_t next = c->pc; /* もう svc の次 */
@@ -856,6 +866,8 @@ static void svc(int idx, struct a64_cpu *c)
 		if (n == 294 && !(c->nzcv & A64_C) && x[0] && !(x[0] & 7) && x[0] < (1ull << 47)) {
 			dsc_base = *(const uint64_t *)(uintptr_t)x[0];
 			a64_aot_region(dsc_base);
+			if (jit_on && jc_keep_on())
+				a64_dmap_jc_restore(&thr[idx]->j);
 		}
 		/* bsdthread_register (libpthread の初め。dyld の後で、共有キャッシュのコードはまだほとんど走っていない): timebase の決め打ちを直す */
 		if (n == 366 && !(c->nzcv & A64_C))
@@ -956,6 +968,8 @@ static void __attribute__((noreturn, used)) a64_entry(int idx, int first)
 			a64_jit_thread(&t->j, &ydk_slot(idx)->a64_stop);
 			if (idx == 1 && !(r.gpr[R12] == FORK_M1 && r.gpr[R13] == FORK_M2))
 				a64_dmap_bin_probe(c->pc);
+			else if (idx == 1 && jc_keep_on())
+				a64_dmap_jc_restore(&t->j);
 		}
 		prof_add(idx);
 	}
@@ -1018,7 +1032,11 @@ int ydk_a64_clean(int idx)
 	for (int i = 0; i < YDK_USLOTS; i++)
 		if (i != idx && thr[i])
 			return 0; /* ほかのスレッドがいた (ydkd-xnu が先に外しているはず) */
-	if (!jit_on || !thr[idx] || !a64_aot_recycle())
+	if (!jit_on || !thr[idx])
+		return 0;
+	if (jc_keep_on())
+		a64_dmap_jc_save(&thr[idx]->j);
+	if (!a64_aot_recycle())
 		return 0;
 	memset(thr[idx], 0, sizeof *thr[idx]); /* スレッドの一覧は a64_jit_rewind が空にした */
 	st_born = st_fault_at[idx] = 0;

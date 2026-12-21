@@ -691,8 +691,9 @@ hfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, vfs_context_t ctx)
 	}
 	if (VFSATTR_IS_ACTIVE(fsap, f_capabilities)) {
 		vol_capabilities_attr_t *c = &fsap->f_capabilities;
-		/* 大文字小文字は区別しないが保つ (Windows と同じ)。シンボリックリンクとハードリンクは無い */
-		uint32_t fmt = VOL_CAP_FMT_CASE_PRESERVING | VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_2TB_FILESIZE;
+		/* 大文字小文字は区別しないが保つ (Windows と同じ)。シンボリックリンクとハードリンクは無い。生きているノードは ID からパスを引ける (fsgetpath) */
+		uint32_t fmt = VOL_CAP_FMT_CASE_PRESERVING | VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_2TB_FILESIZE |
+		    VOL_CAP_FMT_PATH_FROM_ID;
 		/* rename の EXCL は Windows の置き換えない rename で不可分にできる。SWAP はできない */
 		uint32_t intf = VOL_CAP_INT_ADVLOCK | VOL_CAP_INT_FLOCK | VOL_CAP_INT_RENAME_EXCL;
 		c->capabilities[VOL_CAPABILITIES_FORMAT] = fmt;
@@ -719,14 +720,90 @@ hfs_sync(mount_t mp, int waitfor, vfs_context_t ctx)
 	return 0;
 }
 
+/*
+ * fileid から vnode を得る (fsgetpath(2) や build_path が使う)。
+ * dyld の共有キャッシュを hostFS 上に置く arm64 環境では、_dyld_shared_cache_file_path() や
+ * ReportCrash/spindump が (sharedCacheFSID, sharedCacheFSObjID) で fsgetpath(2) を呼ぶ。
+ * 生きているノード (および子の親として残っているノード) を hm->table[] から引く。
+ * vnode が回収済み (n->vp == NULLVP) なら先に親の vnode を取って v_parent/v_name を繋ぐ
+ */
+static int
+hfs_vget_depth(mount_t mp, ino64_t ino, vnode_t *vpp, vfs_context_t ctx, int depth)
+{
+	*vpp = NULLVP;
+	if (depth > 64) {
+		return ELOOP;
+	}
+	struct hmount *hm = vfs_fsprivate(mp);
+	if (hm == NULL) {
+		return ENOENT;
+	}
+	for (;;) {
+		lck_mtx_lock(hfs_mtx);
+		struct hnode *n = node_find(hm, (uint64_t)ino);
+		if (n == NULL || (n->state & HN_DEAD)) {
+			lck_mtx_unlock(hfs_mtx);
+			return ENOENT;
+		}
+		if (n == hm->root || n->vp != NULLVP || (n->state & HN_CREATING)) {
+			int err = node_getvp_locked(n, NULLVP, NULL, vpp);
+			if (err != HFS_RETRY) {
+				return err;
+			}
+			continue;
+		}
+		struct hnode *p = n->parent;
+		if (p == NULL) {
+			lck_mtx_unlock(hfs_mtx);
+			return ENOENT;
+		}
+		uint64_t pino = p->fileid;
+		lck_mtx_unlock(hfs_mtx);
+
+		vnode_t dvp = NULLVP;
+		int err = hfs_vget_depth(mp, (ino64_t)pino, &dvp, ctx, depth + 1);
+		if (err != 0) {
+			return err;
+		}
+		char *nbuf = kalloc_data(256, Z_WAITOK | Z_NOFAIL);
+		lck_mtx_lock(hfs_mtx);
+		n = node_find(hm, (uint64_t)ino);
+		if (n == NULL || (n->state & HN_DEAD)) {
+			lck_mtx_unlock(hfs_mtx);
+			kfree_data(nbuf, 256);
+			vnode_put(dvp);
+			return ENOENT;
+		}
+		if (n->vp != NULLVP || (n->state & HN_CREATING)) {
+			err = node_getvp_locked(n, NULLVP, NULL, vpp);
+			kfree_data(nbuf, 256);
+			vnode_put(dvp);
+			if (err != HFS_RETRY) {
+				return err;
+			}
+			continue;
+		}
+		struct componentname cn;
+		bzero(&cn, sizeof cn);
+		if (n->name != NULL && n->namelen > 0 && n->namelen < 256) {
+			memcpy(nbuf, n->name, n->namelen);
+			nbuf[n->namelen] = 0;
+			cn.cn_nameptr = nbuf;
+			cn.cn_namelen = (int)n->namelen;
+		}
+		err = node_getvp_locked(n, dvp, cn.cn_nameptr ? &cn : NULL, vpp);
+		kfree_data(nbuf, 256);
+		vnode_put(dvp);
+		if (err != HFS_RETRY) {
+			return err;
+		}
+	}
+}
+
 static int
 hfs_vget(mount_t mp, ino64_t ino, vnode_t *vpp, vfs_context_t ctx)
 {
-	(void)mp;
-	(void)ino;
-	(void)vpp;
-	(void)ctx;
-	return ENOTSUP;
+	return hfs_vget_depth(mp, ino, vpp, ctx, 0);
 }
 
 static int
@@ -884,6 +961,10 @@ hfs_getattr(struct vnop_getattr_args *ap)
 	lck_mtx_lock(hfs_mtx);
 	struct ydk_share_attr a = n->attr;
 	uint64_t parentid = n->parent ? n->parent->fileid : n->fileid;
+	if (VATTR_IS_ACTIVE(vap, va_name) && vap->va_name != NULL && n->name != NULL) {
+		strlcpy(vap->va_name, n->name, MAXPATHLEN);
+		VATTR_SET_SUPPORTED(vap, va_name);
+	}
 	lck_mtx_unlock(hfs_mtx);
 	int isdir = n->type == VDIR;
 	uint32_t mode = isdir ? 0755 : 0644;

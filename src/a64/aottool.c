@@ -269,7 +269,10 @@ static int fl_walk(u64 pc, int mode, void (*fn)(u64 r))
 				p += 4;
 				continue;
 			}
-			if ((i & 0xfc000000) == 0x94000000) { /* BL: 中の呼び出し。要るなら読むのと同じ。戻った後も続けて見る (控えめ) */
+			if ((i & 0xfc000000) == 0x94000000) { /* BL: 中の呼び出し。スタブ (他ライブラリ) は ABI でフラグが壊れる */
+				const u64 t = p + (u64)((i64)((u64)i << 38) >> 36);
+				if (mode != 2 && (!in_code(t) || is_stub(t)))
+					break;
 				if (mode != 2 && FLB(fl_n, p))
 					return out | W_READ;
 				p += 4;
@@ -277,7 +280,9 @@ static int fl_walk(u64 pc, int mode, void (*fn)(u64 r))
 			}
 			if (i >> 25 == 0x6b) {
 				const unsigned op = BITS(i, 22, 21);
-				if (op == 1 && !BIT(i, 23)) { /* BLR: 呼び出しの決まりで、フラグは渡らない */
+				if (op == 1 && !BIT(i, 23)) { /* BLR: 呼び出しの決まり (AAPCS64) で、フラグは渡らず破壊される */
+					if (mode != 2)
+						break;
 					p += 4;
 					continue;
 				}
@@ -411,6 +416,8 @@ static int fl_query(uint64_t pc, uint32_t i)
 {
 	if (pc < fl_lo || pc >= fl_hi || !fl_n)
 		return -1;
+	if (i == 0)
+		return (fl_walk(pc, 0, NULL) & W_READ) != 0; /* ページ跨ぎ・深さ超過時の live_at 問い合わせ (2026-12-20) */
 	if ((i & 0xfc000000) == 0x94000000)
 		return FLB(fl_n, pc);
 	if (i >> 25 == 0x6b && !BIT(i, 23)) {
@@ -487,7 +494,7 @@ static int overlap;
 static u64 dm_base;
 static u32 dm_npages, dm_ndense;
 static u32 *dm_dense;
-static u8 *dm_bits, *dm_calls, *dm_done;
+static u8 *dm_bits, *dm_calls, *dm_ext, *dm_done;
 static int dm_in_code(u64 pc)
 {
 	if (pc < dm_base || (pc & 3))
@@ -505,8 +512,10 @@ static void dm_mark(u64 pc, int call)
 	u32 d = dm_dense[(pc - dm_base) >> 12] - 1;
 	u32 w = (u32)((pc >> 2) & 1023);
 	dm_bits[(size_t)d * 128 + (w >> 3)] |= (u8)(1u << (w & 7));
-	if (call)
+	if (call & 1)
 		dm_calls[(size_t)d * 128 + (w >> 3)] |= (u8)(1u << (w & 7));
+	if ((call & 2) && dm_ext)
+		dm_ext[(size_t)d * 128 + (w >> 3)] |= (u8)(1u << (w & 7));
 }
 static int dm_cut(uint64_t pc)
 {
@@ -516,7 +525,8 @@ static int dm_cut(uint64_t pc)
 	u32 w = (u32)((pc >> 2) & 1023);
 	int b = dm_bits[(size_t)d * 128 + (w >> 3)] >> (w & 7) & 1;
 	int c = dm_calls[(size_t)d * 128 + (w >> 3)] >> (w & 7) & 1;
-	return b | (c << 1);
+	int e = dm_ext ? (dm_ext[(size_t)d * 128 + (w >> 3)] >> (w & 7) & 1) : 0;
+	return b | (c << 1) | (e << 2);
 }
 static int dm_canlink(uint64_t pc)
 {
@@ -546,6 +556,7 @@ static void run(void)
 			hi = code[k].va + code[k].size;
 	if (dmap_mode) {
 		a64_jit_cut = dm_cut;
+		a64_jit_cut_ext = dm_ext != NULL;
 		a64_jit_canlink = dm_canlink;
 	} else {
 		size_t words = (size_t)((hi - lo) / 4 + 1024);
@@ -604,6 +615,8 @@ static void run(void)
 					const struct jblk *b = jit_translate(pc, (const u32 *)(const void *)page);
 					if (b && stat)
 						st_block(b, page);
+					if (b && dmap_mode && b->n)
+						w += b->n - 1;
 				}
 			}
 			total_pages++;
@@ -624,6 +637,7 @@ static void run(void)
 	a64_jit_reset();
 	(void)t0;
 	a64_jit_cut = NULL;
+	a64_jit_cut_ext = 0;
 	a64_jit_canlink = NULL;
 	a64_jit_flagq = NULL;
 	if (fl_n)
@@ -840,23 +854,25 @@ static void do_bin_dmap(const char *path)
 		}
 	dm_bits = VirtualAlloc(NULL, (size_t)dm_ndense * 128 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 	dm_calls = VirtualAlloc(NULL, (size_t)dm_ndense * 128 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	dm_ext = VirtualAlloc(NULL, (size_t)dm_ndense * 128 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 	dm_done = VirtualAlloc(NULL, ((size_t)dm_ndense + 7) / 8 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 	for (int c = 0; c < ncode; c++)
-		a64_jit_scan(code[c].p, code[c].va, code[c].size, dm_mark, dm_in_code);
+		a64_jit_scan_ex(code[c].p, code[c].va, code[c].size, dm_mark, dm_in_code);
 	/* LC_FUNCTION_STARTS とエントリポイントも全て入口に登録 (間接分岐 / _dyld_start の欠けゼロ) */
 	for (size_t i = 0; i < nfs; i++)
-		dm_mark(fstarts[i], 1);
+		dm_mark(fstarts[i], 3);
 	if (entry_pc != ~0ull)
-		dm_mark(entry_pc, 1);
+		dm_mark(entry_pc, 3);
 	printf("a64dmap-bin: %s (ページ %u、関数先頭 %zu、entry %#llx)\n", path, dm_ndense, nfs, (unsigned long long)entry_pc);
 	fflush(stdout);
 	run();
 	VirtualFree(dm_dense, 0, MEM_RELEASE);
 	VirtualFree(dm_bits, 0, MEM_RELEASE);
 	VirtualFree(dm_calls, 0, MEM_RELEASE);
+	VirtualFree(dm_ext, 0, MEM_RELEASE);
 	VirtualFree(dm_done, 0, MEM_RELEASE);
 	dm_dense = NULL;
-	dm_bits = dm_calls = dm_done = NULL;
+	dm_bits = dm_calls = dm_ext = dm_done = NULL;
 	for (int k = 0; k < nmaps; k++)
 		VirtualFree((void *)(uintptr_t)maps[k].p, 0, MEM_RELEASE);
 	VirtualFree(f, 0, MEM_RELEASE);
@@ -992,8 +1008,9 @@ static void do_dsc(const char *dir, char **pat, int npat)
 		}
 		dm_bits = VirtualAlloc(NULL, (size_t)dm_ndense * 128 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 		dm_calls = VirtualAlloc(NULL, (size_t)dm_ndense * 128 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+		dm_ext = VirtualAlloc(NULL, (size_t)dm_ndense * 128 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 		dm_done = VirtualAlloc(NULL, ((size_t)dm_ndense + 7) / 8 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-		if (!dm_bits || !dm_calls || !dm_done) {
+		if (!dm_bits || !dm_calls || !dm_ext || !dm_done) {
 			fprintf(stderr, "direct map の入口表を確保できない\n");
 			exit(1);
 		}
@@ -1002,7 +1019,7 @@ static void do_dsc(const char *dir, char **pat, int npat)
 			ncode = nstubs = 0;
 			add_macho(at(imgs[k].mh_va, 4096), NULL, 0);
 			for (int c = 0; c < ncode; c++)
-				a64_jit_scan(code[c].p, code[c].va, code[c].size, dm_mark, dm_in_code);
+				a64_jit_scan_ex(code[c].p, code[c].va, code[c].size, dm_mark, dm_in_code);
 		}
 		printf("a64dmap: 対象イメージ %u、コードページ %u (TBFIX 除外 %u ページ)\n", nimg, dm_ndense, ntbfix);
 		fflush(stdout);
@@ -1021,9 +1038,10 @@ static void do_dsc(const char *dir, char **pat, int npat)
 		VirtualFree(dm_dense, 0, MEM_RELEASE);
 		VirtualFree(dm_bits, 0, MEM_RELEASE);
 		VirtualFree(dm_calls, 0, MEM_RELEASE);
+		VirtualFree(dm_ext, 0, MEM_RELEASE);
 		VirtualFree(dm_done, 0, MEM_RELEASE);
 		dm_dense = NULL;
-		dm_bits = dm_calls = dm_done = NULL;
+		dm_bits = dm_calls = dm_ext = dm_done = NULL;
 		free(imgs);
 		return;
 	}

@@ -173,7 +173,7 @@ static int ldst_struct(struct tr *t, u32 i)
 		case 10: regs = 2; break;
 		default: return 0;
 		}
-		int b = greg(t, rn == 31 ? SP : rn, W1, RAX);
+		int b = base_reg(t, rn, RAX);
 		t->mk = t->fl;
 		for (unsigned k = 0; k < regs; k++) {
 			struct opd m = Mem(b, (i32)(k * (q ? 16 : 8)));
@@ -207,7 +207,7 @@ static int ldst_struct(struct tr *t, u32 i)
 			else
 				idx = q << 1 | s;
 		}
-		int b = greg(t, rn == 31 ? SP : rn, W1, RAX);
+		int b = base_reg(t, rn, RAX);
 		struct opd m = Mem(b, 0);
 		t->mk = t->fl;
 		if (rep) {

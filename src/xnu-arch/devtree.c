@@ -512,11 +512,11 @@ ydk_devtree_build(uint32_t *len)
 	 * 足す (下。表が無ければ今までどおり子は 4 つ)
 	 */
 	uint64_t smbios_pa = ydk_host->smbios_kv != NULL ? smbios_place() : 0;
-	/* arm64 のプロセスと kext を動かす時 (ydk_a64=1) だけ置く節 (下の /arm-io) */
+	/* arm64 のプロセスと kext を動かす時 (ydk_a64=1) だけ置く節 (下の /arm-io、/product、/chosen/manifest-properties) */
 	uint32_t a64n = 0;
 	const char *a64v = cmd_arg("ydk_a64=", &a64n);
 	int a64 = a64v != NULL && a64n == 1 && a64v[0] == '1';
-	dt_node(7 + (serial_len != 0), 4 + (smbios_pa != 0) + (a64 ? 1 : 0));
+	dt_node(7 + (serial_len != 0), 4 + (smbios_pa != 0) + (a64 ? 2 : 0));
 	dt_prop_str("name", "device-tree");
 	dt_prop("compatible", compat, compat_len);
 	dt_prop_str("model", model);
@@ -582,7 +582,7 @@ ydk_devtree_build(uint32_t *len)
 			rootmatch_len = (uint32_t)(hl + rl + sizeof(tail));
 		}
 	}
-	dt_node(6 + (rootsnap_len != 0) + 2 * (bootuuid_len != 0) + (rootmatch_len != 0), 1); /* /chosen */
+	dt_node(6 + (rootsnap_len != 0) + 2 * (bootuuid_len != 0) + (rootmatch_len != 0) + (a64 ? 1 : 0), 1 + (a64 ? 1 : 0)); /* /chosen */
 	dt_prop_str("name", "chosen");
 	if (rootsnap_len) {
 		dt_prop("root-snapshot-name", rootsnap, rootsnap_len);
@@ -599,6 +599,14 @@ ydk_devtree_build(uint32_t *len)
 	dt_prop("nvram-bank-count", &nv_count, sizeof(nv_count));
 	dt_prop("nvram-current-bank", &nv_cur, sizeof(nv_cur));
 	dt_prop("nvram-proxy-data", nv_image, sizeof(nv_image));
+	if (a64) {
+		/*
+		 * /chosen/crypto-hash-method (ydk_a64=1 の時だけ): arm64 の libimage4.dylib (__darwin_el0_query_chip) が
+		 * "sha1" か "sha2-384" を要求し、無ければ BRK #1 (panic: non-sensical crypto hash method) で落ちる
+		 * (cryptexd、mobileassetd、kmutil)
+		 */
+		dt_prop_str("crypto-hash-method", "sha2-384");
+	}
 	memset(seed, 0, sizeof(seed));
 	int has_rd = ydk_host->ramdisk_size != 0;
 	/*
@@ -633,6 +641,15 @@ ydk_devtree_build(uint32_t *len)
 		nm[n] = 0;
 		uint32_t db[2] = { pa, pk->ent[i].len };
 		dt_prop(nm, db, sizeof(db));
+	}
+	if (a64) {
+		/*
+		 * /chosen/manifest-properties (ydk_a64=1 の時だけ): arm64 の libimage4.dylib (__darwin_el0_init) が
+		 * IODeviceTree:/chosen/manifest-properties と /product を引き、無ければ BRK #1 で落ちる
+		 * (cryptexd、mobileassetd、kmutil)
+		 */
+		dt_node(1, 0);                  /* /chosen/manifest-properties */
+		dt_prop_str("name", "manifest-properties");
 	}
 
 	/*
@@ -749,6 +766,13 @@ ydk_devtree_build(uint32_t *len)
 		dt_node(2, 0);                  /* /arm-io */
 		dt_prop_str("name", "arm-io");
 		dt_prop_str("device_type", "arm-io");
+
+		/*
+		 * /product (ydk_a64=1 の時だけ): arm64 の libimage4.dylib (__darwin_el0_init) が起動時に
+		 * IODeviceTree:/product を引き、無ければ BRK #1 で落ちる (上の /chosen/manifest-properties と対)
+		 */
+		dt_node(1, 0);                  /* /product */
+		dt_prop_str("name", "product");
 	}
 	if (dt_overflow) {
 		return NULL;
