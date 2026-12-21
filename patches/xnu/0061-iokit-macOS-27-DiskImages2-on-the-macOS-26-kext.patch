@@ -1,0 +1,135 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0061] iokit: macOS 27 DiskImages2 on the macOS 26 kext
+
+The kext that serves disk images here is AppleDiskImages2 of the macOS 26
+KDK. DiskImages2 of macOS 27.3 talks to it with a newer interface:
+
+- DICreateDeviceParams (2112 bytes) and DIDeviceIOParams (1088 bytes) carry
+  version 11 where the kext wants 9, so every attach fails with
+  kIOReturnBadArgument. The fields are at the same offsets. Pass 9 to the
+  kext, without the new flag bits it refuses, and put the caller's bytes
+  back afterwards.
+- diskimagesiod registers one more notification port than the kext has.
+  Answer success for that one port.
+
+Setup Assistant puts the home of its user on a RAM disk made this way; when
+that fails, the language chooser comes back forever.
+
+Both only apply to the two user clients of that kext, by class name, and the
+first only to version 11, so macOS 26 (version 9) goes through untouched.
+The kext is used as Apple ships it, and callExternalMethod is in XNU, not in
+the arch layer. Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-22.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4712,6 +4712,14 @@
+ 	client->ipcEnter(kIPCLockWrite);
+ 	ret = client->registerNotificationPort( port, notification_type,
+ 	    (io_user_reference_t) reference );
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu (patch 0061): macOS 27 diskimagesiod registers one extra control port (type == max_ports) */
++	if (ret == kIOReturnUnsupported &&
++	    strcmp(client->getMetaClass()->getClassName(), "DIDeviceIOUserClient") == 0 &&
++	    notification_type == *(const uint16_t *)((const uint8_t *)client + 0xd8)) {
++		ret = kIOReturnSuccess;
++	}
++#endif
+ 	client->ipcExit(kIPCLockWrite);
+ 
+ 	return ret;
+@@ -4733,6 +4741,14 @@
+ 	client->ipcEnter(kIPCLockWrite);
+ 	ret = client->registerNotificationPort( port, notification_type,
+ 	    reference );
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu (patch 0061): macOS 27 diskimagesiod registers one extra control port (type == max_ports) */
++	if (ret == kIOReturnUnsupported &&
++	    strcmp(client->getMetaClass()->getClassName(), "DIDeviceIOUserClient") == 0 &&
++	    notification_type == *(const uint16_t *)((const uint8_t *)client + 0xd8)) {
++		ret = kIOReturnSuccess;
++	}
++#endif
+ 	client->ipcExit(kIPCLockWrite);
+ 
+ 	return ret;
+@@ -6622,6 +6638,40 @@
+ {
+ 	IOReturn ret;
+ 
++#if defined(YDK_XNU_USER)
++	/*
++	 * yadokari-xnu (patch 0061): macOS 27 DiskImages2 userland sends API version 11 in
++	 * DICreateDeviceParams (2112 B, selector 0 on DIDeviceCreatorUserClient)
++	 * and DIDeviceIOParams (1088 B, selector 0 on DIDeviceIOUserClient),
++	 * whereas KDK 26 AppleDiskImages2.kext expects version 9. Field offsets
++	 * are identical; mask off the new PersistentAttach bit (bit 2 of byte 7)
++	 * in DICreateDeviceParams for KDK 26 SetDeviceParams (< 4 check).
++	 * macOS 26 (version 9) passes through untouched.
++	 */
++	uint8_t * ydk_di2_buf = nullptr;
++	uint32_t ydk_di2_ver = 0;
++	uint8_t ydk_di2_flg = 0;
++	bool ydk_di2_has_flg = false;
++	if (selector == 0 && args && args->structureInput &&
++	    (args->structureInputSize == 2112 || args->structureInputSize == 1088)) {
++		uint32_t ver = *(const uint32_t *)args->structureInput;
++		if (ver == 11) {
++			const char * cn = getMetaClass()->getClassName();
++			if ((args->structureInputSize == 2112 && strcmp(cn, "DIDeviceCreatorUserClient") == 0) ||
++			    (args->structureInputSize == 1088 && strcmp(cn, "DIDeviceIOUserClient") == 0)) {
++				ydk_di2_buf = (uint8_t *)(uintptr_t)args->structureInput;
++				ydk_di2_ver = ver;
++				*(uint32_t *)ydk_di2_buf = 9;
++				if (args->structureInputSize == 2112) {
++					ydk_di2_flg = ydk_di2_buf[7];
++					ydk_di2_buf[7] &= 0x3;
++					ydk_di2_has_flg = true;
++				}
++			}
++		}
++	}
++#endif
++
+ 	ipcEnter(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
+ 	if (uc2022) {
+ 		ret = ((IOUserClient2022 *) this)->externalMethod(selector, (IOExternalMethodArgumentsOpaque *) args);
+@@ -6629,6 +6679,15 @@
+ 		ret = externalMethod(selector, args);
+ 	}
+ 	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
++
++#if defined(YDK_XNU_USER)
++	if (ydk_di2_buf) {
++		*(uint32_t *)ydk_di2_buf = ydk_di2_ver;
++		if (ydk_di2_has_flg) {
++			ydk_di2_buf[7] = ydk_di2_flg;
++		}
++	}
++#endif
+ 
+ 	return ret;
+ }

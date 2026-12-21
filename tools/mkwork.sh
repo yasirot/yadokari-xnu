@@ -7,7 +7,7 @@
 # 作るもの (internal/design/handoff-2026-11-30.md の起動の命令が読む名前):
 #   kdkpkg/kdk.pkg、kdk26b/ (IOGraphicsFamily、IOSurface、IOPCIFamily)、hid26/、kdk26-apfs/、
 #   kdk26-kc/ (lifs、AppleGPUWrangler、AppleGraphicsDeviceControl)、kdk26-net/ (IONetworkingFamily。--net の時に渡す)、
-#   kdk26-di/ (AppleDiskImages2、IOHDIXController。ディスクイメージ)、kdk26-fsc/ (APFS の透過圧縮)、basesystem26.img、bs26/
+#   kdk26-di/ (AppleDiskImages2、IOHDIXController。ディスクイメージ)、kdk26-fsc/ (APFS の透過圧縮)、kdk26-ts/ (TimeSync。macOS 27)、basesystem26.img、bs26/
 # できているものは作り直さない (作り直すときは消してから)。BaseSystem からの取り出しは数十分かかる。
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -178,6 +178,23 @@ if [ ! -d "$AKSK/AppleSEPManager.kext" ] || [ ! -d "$AKSK/IOSlaveProcessor.kext"
 		[ -d "$T/System/Library/Extensions/$k" ] || { echo "KDK に $k が無い" >&2; exit 1; }
 		rm -rf "${AKSK:?}/$k"
 		mv "$T/System/Library/Extensions/$k" "$AKSK/"
+	done
+	rm -rf "$T"
+fi
+# macOS 27 の起動 (start-macos.ps1 -Ipsw): WindowServer が待つ clocksyncd が IOTimeSyncFamily を要る。無いと画面が出る前に止まる。
+# IOTimeSyncFamily (PlugIns の IOgPTPPlugin と TSNCaptureInterface ごと) と、それが依存する IOSkywalkFamily、Libm、
+# mDNSOffloadUserClient (IONetworkingFamily の PlugIns)。26 の起動には渡さない
+TSK=$OUT/kdk26-ts
+if [ ! -d "$TSK/IOTimeSyncFamily.kext" ] || [ ! -d "$TSK/IOSkywalkFamily.kext" ] || [ ! -d "$TSK/Libm.kext" ] || [ ! -d "$TSK/mDNSOffloadUserClient.kext" ]; then
+	echo "== kdk26-ts"
+	T=$OUT/kdk26-ts.tmp
+	rm -rf "$T"
+	"$SEVENZ" e -so "$PKG" KDK.pkg/Payload | python3 -I "$HERE/kdkextract.py" "$T" "IOTimeSyncFamily.kext/,IOSkywalkFamily.kext/,Libm.kext/,mDNSOffloadUserClient.kext/"
+	mkdir -p "$TSK"
+	for k in IOTimeSyncFamily.kext IOSkywalkFamily.kext Libm.kext IONetworkingFamily.kext/Contents/PlugIns/mDNSOffloadUserClient.kext; do
+		[ -d "$T/System/Library/Extensions/$k" ] || { echo "KDK に $k が無い" >&2; exit 1; }
+		rm -rf "${TSK:?}/$(basename "$k")"
+		mv "$T/System/Library/Extensions/$k" "$TSK/"
 	done
 	rm -rf "$T"
 fi

@@ -5,6 +5,9 @@
 #                                    [-Perf] [-NoGuard] [-WithBaseSystem] [-BootArgs '<足す起動の引数>'] [-PrintArgs]
 # 引数は前と同じ (下の param)。ydkmac-cli の引数に直して渡す (--defaults なので、ランチャーの GUI の設定 download\launcher.ini は
 # 使わない)。-PrintArgs: 起こさずに、ydkmac-cli が組み立てる ydkd-xnu の行と環境変数を出す。
+# -Ipsw <版かフォルダ>: IPSW から作ったディスク (tools/aea/ipsw-mkdisk.ps1) をフル ARM64 で起こす。例: -Ipsw 27.3。
+#   版だけなら download\macos-image.txt のイメージと同じフォルダの ipsw-<版>。要る設定は meta.json の版で決める (下の Get-IpswPlan)。
+#   -PrintArgs と合わせると、起こさずに行を見られる
 # イメージは -Image、無ければ download\macos-image.txt の 1 行目、それも無ければ download\work\target.img。NVRAM は -Nvram、
 # 無ければ <イメージ>.nvram (既定のイメージで download\work\nvram-stage3.bin があればそれ。前からの形)。
 # -NoGuard でなければ、見張り (exp/stage3/hostsample.ps1) がホストのコミットの残りを見て、2 GB を切ったらゲストに
@@ -16,7 +19,7 @@ param([string]$Image = '', [string]$Nvram = '', [int]$Cpus = 0, [int]$Mem = 0, [
 	[string]$BootArgs = '', [switch]$NoRestart, [switch]$NoClipboard, [switch]$RealGraft, [switch]$FakeGraft, [switch]$RealAmfi, [switch]$FakeAmfi,
 	[switch]$RealSandbox, [switch]$FakeSandbox, [string]$Share = '', [string]$ShareName = '', [switch]$ShareWrite, [switch]$ShareDrives,
 	[string]$ShareDrivesSkip = '', [string]$ShareDrivesWrite = '', [switch]$ShareLocal, [switch]$ShareNetwork, [switch]$PrintArgs,
-	[switch]$Launcher, [switch]$Arm64, [switch]$Arm64Full)
+	[switch]$Launcher, [switch]$Arm64, [switch]$Arm64Full, [string]$Ipsw = '')
 # -RealGraft、-RealAmfi、-RealSandbox、-ShareLocal は前の呼び方のために受けるだけ (今は既定)
 $ErrorActionPreference = 'Stop'
 # 相対のパスは呼んだ所から見る (下でリポジトリの直下に移る前に解く)
@@ -24,6 +27,62 @@ if ($Image) { $Image = (Resolve-Path $Image).Path }
 if ($Nvram) { $Nvram = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Nvram) }
 if ($Share) { $Share = (Resolve-Path $Share).Path }
 Set-Location (Resolve-Path "$PSScriptRoot\..")
+
+# IPSW のフォルダから、起動に足すものを決める
+function Get-IpswPlan([string]$where) {
+	$dir = $where
+	if (-not (Test-Path $dir -PathType Container)) {
+		if (-not (Test-Path 'download\macos-image.txt')) { throw "-Ipsw: フォルダが無い: $where" }
+		$base = Split-Path -Parent (Get-Content 'download\macos-image.txt' -TotalCount 1).Trim().Trim('"')
+		$dir = Join-Path $base "ipsw-$where"
+	}
+	if (-not (Test-Path $dir -PathType Container)) { throw "-Ipsw: フォルダが無い: $dir" }
+	$dir = (Resolve-Path $dir).Path
+	foreach ($n in 'meta.json', 'target.img', 'arm64\dyld_shared_cache_arm64e') {
+		if (-not (Test-Path (Join-Path $dir $n))) { throw "-Ipsw: $dir に $n が無い (tools\aea\ipsw-mkdisk.ps1 で作る)" }
+	}
+	$ver = (Get-Content (Join-Path $dir 'meta.json') -Raw | ConvertFrom-Json).version
+	$plan = @{ Dir = $dir; Version = $ver; Env = @("YDK_A64_AOT=$dir\jit.aot"); BootArgs = ''; KextDir = ''; Kernel = '' }
+	if (([version]$ver).Major -ge 27) {
+		# 影、カーネルの側の時刻の直し、direct map は macOS 26 の表しか知らないので切る。ydkproc の時刻の直しは 27 の表がある (tbfix.h)
+		$plan.Env += 'YDK_A64_DSC=0', 'YDK_A64_SHADOW=0', 'YDK_A64_TBFIX=1'
+		$plan.BootArgs = 'ydk_a64_ok=* ydk_a64_shadow=0 ydk_a64_tbfix_k=0'
+		# TimeSync 系の kext (無いと WindowServer の待つ clocksyncd が進まない)
+		$plan.KextDir = Join-Path (Get-Location) 'download\work\kdk26-ts'
+		if (-not (Test-Path (Join-Path $plan.KextDir 'IOTimeSyncFamily.kext'))) { throw "-Ipsw: $($plan.KextDir) が無い (tools/mkwork.sh で作る)" }
+		# play-a64 のカーネルには 27 の直し (sub-product-type など) がまだ入っていないので、build\ のを使う
+		$plan.Kernel = Join-Path (Get-Location) 'build\xnu.dylib'
+		foreach ($k in $plan.Kernel, "$($plan.Kernel).poison") { if (-not (Test-Path $k)) { throw "-Ipsw: $k が無い" } }
+	}
+	$plan
+}
+
+# ydkmac-cli が出した行に、ランチャーが知らないもの (足す kext のフォルダ、カーネルの差し替え) を入れる
+function Edit-GuestLine([string]$line) {
+	if (-not $ipswPlan) { return $line }
+	if ($ipswPlan.KextDir) {
+		if ($line -notmatch ' --fb=') { throw "ydkd-xnu の行に --fb が無い: $line" }
+		$line = $line.Replace(' --fb=', " --kextdir=$($ipswPlan.KextDir) --fb=")
+	}
+	if ($ipswPlan.Kernel) {
+		$old = Join-Path (Get-Location) 'build\play-a64\xnu.dylib'
+		if (-not $line.EndsWith($old)) { throw "ydkd-xnu の行の終わりが $old でない: $line" }
+		$line = $line.Substring(0, $line.Length - $old.Length) + $ipswPlan.Kernel
+	}
+	$line
+}
+
+$ipswPlan = $null
+if ($Ipsw) {
+	if ($Launcher) { throw '-Ipsw は -Launcher と一緒に使えない (行を直せない)' }
+	$ipswPlan = Get-IpswPlan $Ipsw
+	if (-not $Image) { $Image = Join-Path $ipswPlan.Dir 'target.img' }
+	$Arm64Full = $true
+	$env:YDK_A64_DIR = Join-Path $ipswPlan.Dir 'arm64'
+	$BootArgs = "$($ipswPlan.BootArgs) $BootArgs".Trim()
+	if ($Cpus -eq 0 -and $ipswPlan.Kernel) { $Cpus = 6 } # 27 をデスクトップまで動かして確かめた数 (-Cpus で変えられる)
+	Write-Host "macOS $($ipswPlan.Version) (IPSW): $($ipswPlan.Dir)"
+}
 $cli = (Join-Path (Get-Location) 'build\ydkmac-cli.exe')
 if (-not (Test-Path $cli)) { throw "$cli が無い (pwsh -File tools\build.ps1 build/ydkmac-cli.exe で組む)" }
 # 既定のイメージ: download\macos-image.txt が無い時だけ、前からの download\work\target.img (と nvram-stage3.bin)
@@ -57,9 +116,17 @@ if ($ShareDrives) {
 }
 if ($ShareNetwork) { $a += '--share-network' }
 if ($WithBaseSystem) { $a += '--with-basesystem' }
+if ($ipswPlan) { foreach ($e in $ipswPlan.Env) { $a += '--env', $e } }
 if ($PrintArgs) {
-	& $cli --print-args @a
-	exit $LASTEXITCODE
+	if (-not $ipswPlan) {
+		& $cli --print-args @a
+		exit $LASTEXITCODE
+	}
+	$oe = [Console]::OutputEncoding
+	[Console]::OutputEncoding = [Text.Encoding]::UTF8
+	try { $o = @(& $cli --print-args @a 2>&1); $code = $LASTEXITCODE } finally { [Console]::OutputEncoding = $oe }
+	foreach ($l in $o) { if ("$l" -match '^\S+\\ydkd-xnu\.exe ') { Edit-GuestLine "$l" } else { "$l" } }
+	exit $code
 }
 if (Get-Process ydkd-xnu -ErrorAction SilentlyContinue) { throw 'ydkd-xnu がもう動いている' }
 $log = Join-Path 'build\logs\daily' (Get-Date -Format 'yyyyMMdd-HHmmss')
@@ -116,6 +183,7 @@ $($_.ScriptStackTrace)" | Out-File (Join-Path $log 'start-macos-error.txt'); bre
 			if ($s -match '^(\S+\\ydkd-xnu\.exe) (.*)$') { $exe = $Matches[1]; $argLine = $Matches[2]; $work = Split-Path -Parent $exe }
 		}
 		if (-not $exe -or -not $work) { throw "ydkmac-cli --print-args の出力が読めない: $($o -join ' / ')" }
+		$argLine = Edit-GuestLine $argLine
 		$o | Where-Object { "$_" -notmatch '^\s+YDK_|^環境変数|ydkd-xnu\.exe ' } | Add-Content (Join-Path $log 'launcher.txt')
 		$con = Join-Path $log "console-$n.log"
 		$ply = Join-Path $log "play-$n.log"

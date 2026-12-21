@@ -1,0 +1,50 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0060] vm: a 10 GB shared region for arm64 programs
+
+The arm64e shared cache of macOS 27.3 (26C62) is 82 files that take 7.7 GB,
+more than the 6 GB (SHARED_REGION_SIZE_ARM64) of this XNU, so mapping it
+fails and nothing starts. Make the region 10 GB when YDK_XNU_USER is
+defined. The size is a constant of XNU itself (vm_shared_region_create uses
+it for arm64 programs since patch 0048), so the arch layer cannot change it.
+
+The region of x86_64 programs and builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-22.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/mach/shared_region.h
++++ b/osfmk/mach/shared_region.h
+@@ -88,7 +88,12 @@
+ /* ARM64_TODO: move to higher memory */
+ #endif
+ #define SHARED_REGION_BASE_ARM64                0x180000000ULL
++#if defined(YDK_XNU_USER)
++/* yadokari-xnu (patch 0060): the arm64e shared cache of macOS 27 needs more than 6 GB */
++#define SHARED_REGION_SIZE_ARM64                0x280000000ULL
++#else
+ #define SHARED_REGION_SIZE_ARM64                0x180000000ULL
++#endif
+ #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
+ #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
+ #define SHARED_REGION_NESTING_MIN_ARM64         ?

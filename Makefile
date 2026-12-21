@@ -76,6 +76,15 @@ build/ydkproc.exe: build/a64-jit.o src/ydkproc/main.c src/ydkproc/a64run.c src/y
 build/a64aot.exe: build/ydkproc.exe src/a64/aottool.c src/a64/tbfix.h
 	$(CC) $(CFLAGS) -Wno-unused-function -o $@ src/a64/aottool.c build/a64-interp.o build/a64-simd.o build/a64-jit.o build/a64-aot.o
 
+# Apple Silicon IPSW の AEA1 (.dmg.aea) 復号・展開ツール (tools/aea/aeadec.c)
+build/aeadec.exe: tools/aea/aeadec.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) -maes -msse4.1 -o $@ tools/aea/aeadec.c
+
+# APFS の透過圧縮 (LZBITMAP) の展開 (tools/aea/zbmdec.c。tools/aea/ipsw-host.py が使う)
+build/zbmdec.exe: tools/aea/zbmdec.c
+	$(CC) $(CFLAGS) -o $@ tools/aea/zbmdec.c
+
 # ランチャー (src/launcher)。引数なしは GUI、引数ありはコマンド (--print-args、start、stop、status)。ydkd-xnu.exe を直に
 # 起こす (start-macos.ps1 と play.ps1 の -InstallStage3 の道を C に移した。APFS の読みは apfs.c、exp/stage3/apfsr.py と同じ)
 WINDRES := x86_64-w64-mingw32-windres

@@ -166,6 +166,7 @@ MSYS2 の bash で動かします。
 ```powershell
 build\ydkmac-cli.exe start          # 引数は --help
 pwsh -File tools\start-macos.ps1
+pwsh -File tools\start-macos.ps1 -Ipsw 27.3   # tools\aea\ipsw-mkdisk.ps1 で作ったディスク (ARM64)
 ```
 
 止めるのは macOS のシステム終了か、窓を閉じます。記録は `build\logs\daily\<日時>\` に出ます。

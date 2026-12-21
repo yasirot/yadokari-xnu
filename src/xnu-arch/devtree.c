@@ -770,9 +770,14 @@ ydk_devtree_build(uint32_t *len)
 		/*
 		 * /product (ydk_a64=1 の時だけ): arm64 の libimage4.dylib (__darwin_el0_init) が起動時に
 		 * IODeviceTree:/product を引き、無ければ BRK #1 で落ちる (上の /chosen/manifest-properties と対)
+		 *
+		 * sub-product-type: libMobileGestalt の ProductTypeDescForAnalytics はこの欄を読むだけの関数で、無いと nil を返す。
+		 * macOS 27 の apsd は nil のまま dict[@"ProductType"] に入れて NSException で落ち、launchd に起こし直されるたびに
+		 * また落ちた (Setup Assistant がその apsd に同期の XPC で聞いて待つ)。値は model と同じ機種名にする
 		 */
-		dt_node(1, 0);                  /* /product */
+		dt_node(2, 0);                  /* /product */
 		dt_prop_str("name", "product");
+		dt_prop_str("sub-product-type", model);
 	}
 	if (dt_overflow) {
 		return NULL;

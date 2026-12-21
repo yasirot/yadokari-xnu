@@ -371,6 +371,22 @@ ydk_a64k_is_arm(uint64_t pc)
 }
 
 /*
+ * macOS 27 (26C62+) の IOMobileFramebuffer.framework は IOMFBSwapRec が 0x830 バイトに拡張されている
+ * (0x98 の先に +0x40、0x2cc の先に +0x20、0x51e の先に +0x10 バイト挿入)。macOS 26 の
+ * IOMobileGraphicsFamily.kext (0x588 バイト前提) と組み合わせる時、IOMobileFramebufferUserClient::externalMethod
+ * (selector=5, structureInputSize=0x830) 入口で 0x588 バイト形へ変換し、戻り時に元のポインタ・長さを復元する。
+ */
+static void
+a64k_iomfb27_swap_convert(uint8_t dst[0x588], const uint8_t *src)
+{
+	memset(dst, 0, 0x588);
+	memcpy(dst + 0x000, src + 0x000, 0x098);
+	memcpy(dst + 0x098, src + 0x0d8, 0x234);
+	memcpy(dst + 0x2cc, src + 0x32c, 0x252);
+	memcpy(dst + 0x51e, src + 0x58e, 0x06a);
+}
+
+/*
  * x86_64 から arm64 の関数への入口 (trap_ydk.c が、実行のフォルトから回す)。呼ばれた時のままのレジスタとスタックで来る:
  * rdi〜r9 が引数の 1〜6、[rsp] が戻り先、[rsp+8] から 7 番目からの引数、r11 が呼ばれた arm64 の番地
  */
@@ -385,8 +401,45 @@ a64k_from_x86(const uint64_t *regs, const uint64_t *stk, uint64_t target)
 		d->rt[1]++;
 		kprintf("ydk_a64k: x86_64 から %s の image+%#llx を呼んだ\n", d->name, target - d->img);
 	}
+	uint8_t *iomfb_args = NULL;
+	uint64_t orig_in_ptr = 0;
+	uint32_t orig_in_sz = 0;
+	uint8_t swap26[0x588];
+	if (d != NULL && a[1] == 5 && strcmp(d->name, "com.apple.iokit.IOMobileGraphicsFamily") == 0) {
+		uint64_t ap = ydk_host_addr(a[2]);
+		if (YDK_KADDR_IN_HOST_KERNEL(ap)) {
+			uint8_t *p = (uint8_t *)(uintptr_t)ap;
+			uint32_t ver = 0, sel = 0, sz = 0;
+			uint64_t sp = 0;
+			memcpy(&ver, p + 0x00, 4);
+			memcpy(&sel, p + 0x04, 4);
+			memcpy(&sp, p + 0x30, 8);
+			memcpy(&sz, p + 0x38, 4);
+			uint64_t shp = ydk_host_addr(sp);
+			if (ver == 2 && sel == 5 && sz == 0x830 && YDK_KADDR_IN_HOST_KERNEL(shp)) {
+				static int logged;
+				if (!logged) {
+					logged = 1;
+					kprintf("ydk_a64k: IOMFBSwapRec 27→26 変換 (0x830→0x588) を有効化\n");
+				}
+				a64k_iomfb27_swap_convert(swap26, (const uint8_t *)(uintptr_t)shp);
+				iomfb_args = p;
+				orig_in_ptr = sp;
+				orig_in_sz = sz;
+				uint64_t new_ptr = A64K_VA(swap26);
+				uint32_t new_sz = 0x588;
+				memcpy(p + 0x30, &new_ptr, 8);
+				memcpy(p + 0x38, &new_sz, 4);
+			}
+		}
+	}
 	/* 9 番目からの引数 (x86_64 の 7 番目から 2 つは x6、x7 にした)。何個あるかは分からないので 8 語を写す */
-	if (!a64k_run2(target, a, 8, stk + 2, 8, &r0, &r1))
+	int ok = a64k_run2(target, a, 8, stk + 2, 8, &r0, &r1);
+	if (iomfb_args != NULL) {
+		memcpy(iomfb_args + 0x30, &orig_in_ptr, 8);
+		memcpy(iomfb_args + 0x38, &orig_in_sz, 4);
+	}
+	if (!ok)
 		panic("ydk_a64k: x86_64 から呼んだ arm64 の関数 %#llx が止まった", target);
 	return ((__uint128_t)r1 << 64) | r0;
 }

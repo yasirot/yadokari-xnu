@@ -682,6 +682,9 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 			snprintf(path, sizeof path, "/%s/usr/standalone/%s", p->bi.group, src[i]);
 			swprintf(out, sizeof out / sizeof out[0], L"%ls\\%ls", efi, dst[i]);
 			if (apfs_get(&a, p->bi.preboot, path, out) < 0) {
+				/* Apple Silicon IPSW から作ったディスクには x86legacyap.im4m が無い。ydk_unauth_root=1 では manifest なしでも起動できる */
+				if (i == 1)
+					continue;
 				wchar_t wp[512], we[512];
 				swprintf(err, errcap, L"Preboot の %ls を取り出せない: %ls", W8(path, wp, 512), W8(a.err, we, 512));
 				apfs_close(&a);
@@ -840,8 +843,13 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 	}
 	if (p->real_amfi)
 		argf(cmd, cap, L"--kextdir=%ls", amfi);
-	if (p->arm)
-		argf(cmd, cap, L"--a64=%ls\\arm64", g_arm);
+	if (p->arm) {
+		const wchar_t *a64o = _wgetenv(L"YDK_A64_DIR");
+		if (a64o && *a64o)
+			argf(cmd, cap, L"--a64=%ls", a64o);
+		else
+			argf(cmd, cap, L"--a64=%ls\\arm64", g_arm);
+	}
 	int share = c->share_on && c->share[0];
 	if (share) {
 		argf(cmd, cap, L"--share=%ls", c->share);

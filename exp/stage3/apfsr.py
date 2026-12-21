@@ -358,6 +358,8 @@ if cmd == 'bootinfo':
         swalk(snode(st_oid))
     upd = sorted(s for s in snaps if s[1].startswith('com.apple.os.update-'))
     if not upd:
+        upd = sorted(s for s in snaps if s[1].startswith('com.apple.bless.'))
+    if not upd:
         raise SystemExit('System のボリューム %s に com.apple.os.update- のスナップショットが無い (%s)' % (
             sv['name'], ', '.join(s[1] for s in snaps) or 'スナップショットなし'))
     print('off=%d' % OFF)

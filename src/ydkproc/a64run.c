@@ -736,15 +736,18 @@ static void tb_fix(int idx, struct a64_cpu *c)
 	uint64_t slide = dsc_base - unslid, task = 0, kr = 0;
 	LARGE_INTEGER q0, q1, qf;
 	QueryPerformanceCounter(&q0);
-	const size_t nf = sizeof tb_fixes / sizeof *tb_fixes;
+	/* 表はキャッシュの版ごと (UUID で選ぶ)。知らない版は 25G342 の表のまま: 元の中身が合わないので何も書かない */
+	const int v27 = !memcmp(head + 0x58, tb_uuid_26C62, 16);
+	const struct tb_fix *fx = v27 ? tb_fixes_26C62 : tb_fixes;
+	const size_t nf = v27 ? sizeof tb_fixes_26C62 / sizeof *tb_fixes_26C62 : sizeof tb_fixes / sizeof *tb_fixes;
 	int pages = 0, done = 0;
 	for (size_t i = 0; i < nf;) {
 		/* 同じページの項目を [i, j) にまとめ、元の中身と合うものだけ書く (別の版か、もう直した fork の子は合わない) */
-		uint64_t pg = (tb_fixes[i].va + slide) & ~0xfffull;
+		uint64_t pg = (fx[i].va + slide) & ~0xfffull;
 		size_t j = i;
 		uint32_t hit = 0; /* 合った項目の印 (ページに 32 個まで) */
-		for (; j < nf && ((tb_fixes[j].va + slide) & ~0xfffull) == pg; j++) {
-			const struct tb_fix *f = &tb_fixes[j];
+		for (; j < nf && ((fx[j].va + slide) & ~0xfffull) == pg; j++) {
+			const struct tb_fix *f = &fx[j];
 			if (j - i < 32 && !memcmp((const void *)(uintptr_t)(f->va + slide), f->old, f->n * 4)) /* ゲストのメモリ */
 				hit |= 1u << (j - i);
 		}
@@ -757,16 +760,16 @@ static void tb_fix(int idx, struct a64_cpu *c)
 		if (!own_trap(idx, c, 14, (const uint64_t[5]){task, pg, 4096, 0, 0x10 | 2 | 1}, &kr)) /* mach_vm_protect: COPY | WRITE | READ */
 			return;
 		if (kr) {
-			fprintf(stderr, "ydkproc: arm64: %s の timebase を直せない (mach_vm_protect %#llx)\n", tb_fixes[k0].what, (unsigned long long)kr);
+			fprintf(stderr, "ydkproc: arm64: %s の timebase を直せない (mach_vm_protect %#llx)\n", fx[k0].what, (unsigned long long)kr);
 			continue;
 		}
 		for (size_t k = k0; k < j; k++) {
 			if (!(hit >> (k - k0) & 1))
 				continue;
-			volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)(tb_fixes[k].va + slide);
-			for (uint32_t m = 0; m < tb_fixes[k].n; m++)
-				if (tb_fixes[k].put[m] != tb_fixes[k].old[m])
-					w[m] = tb_fixes[k].put[m];
+			volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)(fx[k].va + slide);
+			for (uint32_t m = 0; m < fx[k].n; m++)
+				if (fx[k].put[m] != fx[k].old[m])
+					w[m] = fx[k].put[m];
 			done++;
 		}
 		if (!own_trap(idx, c, 14, (const uint64_t[5]){task, pg, 4096, 0, 1}, &kr)) /* 読みだけに戻す */
@@ -834,7 +837,11 @@ static void svc(int idx, struct a64_cpu *c)
 		uint64_t more[4] = {0, c->x[6], c->x[7], c->x[8]};
 		memcpy((void *)(uintptr_t)sp, more, sizeof more);
 	}
-	struct ydk_uregs q = {.gpr = {[RAX] = nr, [RDI] = c->x[0], [RSI] = c->x[1], [RDX] = c->x[2], [R10] = c->x[3], [R8] = c->x[4], [R9] = c->x[5], [RSP] = sp, [RCX] = next, [R11] = 0x202}, .rip = next};
+	/*
+	 * rbp には x29 を見せる (XNU は syscall で rbp を使わず、after も読まない)。ydkd-xnu の uproc_dump が枠の rbp から
+	 * 呼び出しの鎖をたどるため (arm64 のフレームの記録も [前の fp, 戻り先] で x86 と同じ形)。無いと arm64 のプロセスの鎖が空だった
+	 */
+	struct ydk_uregs q = {.gpr = {[RAX] = nr, [RDI] = c->x[0], [RSI] = c->x[1], [RDX] = c->x[2], [R10] = c->x[3], [R8] = c->x[4], [R9] = c->x[5], [RSP] = sp, [RBP] = c->x[29], [RCX] = next, [R11] = 0x202}, .rip = next};
 	if (n == 2 || n == 66) { /* fork、vfork */
 		uint64_t at = (c->sp - 128 - sizeof *c) & ~63ull;
 		memcpy((void *)(uintptr_t)at, c, sizeof *c);

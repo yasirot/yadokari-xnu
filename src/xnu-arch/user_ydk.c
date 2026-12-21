@@ -1296,6 +1296,8 @@ ydk_a64_exec_ok(struct vnode *vp)
 		}
 		if (*p == '-') {
 			no = no || a64_name_is(p + 1, e, name);
+		} else if (a64_name_is(p, e, "*") || a64_name_is(p, e, "@all")) {
+			ok = true;
 		} else if (a64_name_is(p, e, "@apps")) {
 			apps = true;
 		} else if (a64_name_is(p, e, "@agents")) {
@@ -1442,6 +1444,17 @@ ydk_a64_dsc_path(const char *path, char *out, size_t cap)
 		rp++;
 	}
 	if (strcmp(rp, A64_ROSETTA_MARK) == 0 || strcmp(rp, A64_ROSETTA_RUNTIME) == 0) {
+		/*
+		 * インストーラには見せない (2026-12-22)。PackageKit は Rosetta があると、入れた x86_64 のプログラムを前もって訳すよう oahd に頼み、
+		 * 返事を期限なしで待つ。macOS 27.3 では返らず、MRT の自動の更新が終わらないまま「インストール進行中」が居座り、システム終了も断った。
+		 * この移植は x86_64 をそのまま動かすので、訳は要らない
+		 */
+		extern const char *proc_best_name(struct proc *p);
+		struct proc *cp = get_bsdtask_info(current_task());
+		const char *pn = cp != NULL ? proc_best_name(cp) : "";
+		if (strcmp(pn, "system_installd") == 0 || strcmp(pn, "installd") == 0) {
+			return false;
+		}
 		return out == NULL || strlcpy(out, A64_ROSETTA_AS, cap) < cap;
 	}
 	{
@@ -4715,6 +4728,8 @@ static const struct a64_sysctl_ent {
 	 * 0xff (EXCLAVES_STATUS_NOT_SUPPORTED) を返すと登録を正常スキップする (x86_64 XNU には存在せず ENOENT で abort する)
 	 */
 	{ "kern.exclaves_status", 0xff, NULL },
+	/* macOS 27 (26C62+) launchd が Early boot 完了直後に参照する新設 sysctl。0 = Lockdown Mode OFF */
+	{ "security.mac.lockdown_mode_state_public", 0, NULL },
 };
 /*
  * libSystem の sysctlbyname は、名前を番号にする 0.3 (名前は新しい値の所) と、その番号の sysctl の 2 回に分かれる。表にある名前には自前の番号

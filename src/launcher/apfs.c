@@ -617,6 +617,7 @@ struct snap_ctx {
 	uint64_t best_xid;
 	char best[256];
 	int n;
+	int is_upd; /* 1 = com.apple.os.update- (優先), 0 = com.apple.bless. (フォールバック) */
 };
 
 static int snap_walk(struct apfs *a, const struct apfs_vol *v, uint64_t oid, struct snap_ctx *c, int depth)
@@ -651,11 +652,14 @@ static int snap_walk(struct apfs *a, const struct apfs_vol *v, uint64_t oid, str
 		for (; k < ln && k < sizeof nm - 1 && e[i].k[10 + k]; k++)
 			nm[k] = (char)e[i].k[10 + k];
 		nm[k] = 0;
-		if (strncmp(nm, "com.apple.os.update-", 20))
+		int upd = !strncmp(nm, "com.apple.os.update-", 20);
+		int bls = !strncmp(nm, "com.apple.bless.", 16);
+		if (!upd && !bls)
 			continue;
 		uint64_t xid = u64(e[i].v);
-		if (!c->n || xid > c->best_xid) {
+		if (!c->n || (upd && !c->is_upd) || (upd == c->is_upd && xid > c->best_xid)) {
 			c->best_xid = xid;
+			c->is_upd = upd;
 			strcpy(c->best, nm);
 		}
 		c->n++;
