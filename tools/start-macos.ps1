@@ -12,6 +12,7 @@
 #   (decisions-2026-12-22 の 5)、おかしければ -NoShareAot で切る
 # イメージは -Image、無ければ download\macos-image.txt の 1 行目、それも無ければ download\work\target.img。NVRAM は -Nvram、
 # 無ければ <イメージ>.nvram (既定のイメージで download\work\nvram-stage3.bin があればそれ。前からの形)。
+# 音は既定で鳴る (一式に audio-kexts、download\work に kdk26-audio がある時)。-NoAudio で切る。-Mic: Windows のマイクをゲストに見せる (既定は見せない)
 # -NoGuard でなければ、見張り (exp/stage3/hostsample.ps1) がホストのコミットの残りを見て、2 GB を切ったらゲストに
 # システム終了を頼み、90 秒たっても止まらなければ STOP を作り、この台本が ydkd-xnu を止める。記録は build\logs\daily\<日時>
 # (console-N.log、play-N.log、launcher.txt、host.tsv)。終了コードは ydkd-xnu のもの (11 = ふつうの電源断)
@@ -21,7 +22,8 @@ param([string]$Image = '', [string]$Nvram = '', [int]$Cpus = 0, [int]$Mem = 0, [
 	[string]$BootArgs = '', [switch]$NoRestart, [switch]$NoClipboard, [switch]$RealGraft, [switch]$FakeGraft, [switch]$RealAmfi, [switch]$FakeAmfi,
 	[switch]$RealSandbox, [switch]$FakeSandbox, [string]$Share = '', [string]$ShareName = '', [switch]$ShareWrite, [switch]$ShareDrives,
 	[string]$ShareDrivesSkip = '', [string]$ShareDrivesWrite = '', [switch]$ShareLocal, [switch]$ShareNetwork, [switch]$PrintArgs,
-	[switch]$Launcher, [switch]$Arm64, [switch]$Arm64Full, [string]$Ipsw = '', [switch]$NoShareAot, [switch]$NoShadow)
+	[switch]$Launcher, [switch]$Arm64, [switch]$Arm64Full, [string]$Ipsw = '', [switch]$NoShareAot, [switch]$NoShadow,
+	[switch]$NoAudio, [switch]$Mic)
 # -RealGraft、-RealAmfi、-RealSandbox、-ShareLocal は前の呼び方のために受けるだけ (今は既定)
 $ErrorActionPreference = 'Stop'
 # 相対のパスは呼んだ所から見る (下でリポジトリの直下に移る前に解く)
@@ -111,6 +113,8 @@ elseif ($Arm64) { $a += '--arm64' } # 開くアプリを ARM で (build\play-a64
 if ($Perf) { $a += '--perf' }
 if ($NoRestart) { $a += '--no-restart' }
 if ($NoClipboard) { $a += '--no-clipboard' }
+if ($NoAudio) { $a += '--no-audio' }
+if ($Mic) { $a += '--mic' }
 if ($FakeAmfi) { $a += '--no-real-amfi' }
 if ($FakeSandbox) { $a += '--no-real-sandbox' }
 if ($FakeGraft) { $a += @('--boot-args', 'ydk_fakegraft=1') }

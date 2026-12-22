@@ -201,7 +201,12 @@ static int find_root(void)
 		swprintf(t, sizeof t / sizeof t[0], L"%ls\\tools\\start-macos.ps1", p);
 		if (file_exists(t)) {
 			wcscpy(g_root, p);
-			swprintf(g_play, MAX_PATH, L"%ls\\build\\play-s3", g_root);
+			/* 環境変数 YDK_PLAYDIR で x86_64 の一式を替える (試すため。ふだんの一式を置き換える前に、別のフォルダの新しい一式で起こす) */
+			const wchar_t *pd = _wgetenv(L"YDK_PLAYDIR");
+			if (pd && *pd)
+				swprintf(g_play, MAX_PATH, L"%ls", pd);
+			else
+				swprintf(g_play, MAX_PATH, L"%ls\\build\\play-s3", g_root);
 			swprintf(g_arm, MAX_PATH, L"%ls\\build\\play-a64", g_root);
 			swprintf(g_work, MAX_PATH, L"%ls\\download\\work", g_root);
 			swprintf(g_ini, MAX_PATH, L"%ls\\download\\launcher.ini", g_root);
@@ -327,6 +332,7 @@ static void cfg_defaults(struct cfg *c)
 	memset(c, 0, sizeof *c);
 	c->gpu = 1;
 	c->clipboard = 1; /* Windows とゲストでクリップボードの文字を行き来させる (ydkd-xnu の --clipboard) */
+	c->audio = 1; /* 音を鳴らす (ydkd-xnu の --audio)。マイク (--audio-in) は、頼んだ時だけ */
 	c->real_amfi = 1;
 	c->real_sbx = 1;
 	/*
@@ -351,6 +357,8 @@ static void cfg_load(struct cfg *c)
 	c->gpu = ini_int(L"gpu", c->gpu);
 	c->arm = ini_int(L"arm64", c->arm);
 	c->clipboard = ini_int(L"clipboard", c->clipboard);
+	c->audio = ini_int(L"audio", c->audio);
+	c->mic = ini_int(L"mic", c->mic);
 	/* 速さの記録 (YDK_PERF=1): プロセスの名前ごとのフォルトとトラップの時間を数え、システム終了の時に記録 (play-1.log) に出す。
 	 * ふだん使いながら、重いと感じた所を後で記録と突き合わせる (利用者「実際に触ってとかになると思う」12-06) */
 	c->perf = ini_int(L"perf", c->perf);
@@ -405,6 +413,8 @@ static void cfg_save(const struct cfg *c)
 	ini_put_int(L"gpu", c->gpu);
 	ini_put_int(L"arm64", c->arm);
 	ini_put_int(L"clipboard", c->clipboard);
+	ini_put_int(L"audio", c->audio);
+	ini_put_int(L"mic", c->mic);
 	ini_put_int(L"perf", c->perf);
 	ini_put_int(L"no_restart", c->no_restart);
 	ini_put_int(L"real_amfi", c->real_amfi);
@@ -897,6 +907,20 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 			arg_append(cmd, cap, L"--net");
 			argf(cmd, cap, L"--kextdir=%ls", nk);
 			argf(cmd, cap, L"--kextdir=%ls", kn);
+		}
+	}
+	if (c->audio || c->mic) {
+		/* 音: 一式に audio-kexts (YdkAudio.kext) があり、KDK の IOAudioFamily もある時だけ。前の一式の ydkd-xnu は --audio を知らない */
+		wchar_t ak[MAX_PATH], ka[MAX_PATH];
+		swprintf(ak, MAX_PATH, L"%ls\\audio-kexts", play);
+		swprintf(ka, MAX_PATH, L"%ls\\kdk26-audio", g_work);
+		if (dir_exists(ak) && dir_exists(ka)) {
+			if (c->audio)
+				arg_append(cmd, cap, L"--audio");
+			if (c->mic)
+				arg_append(cmd, cap, L"--audio-in");
+			argf(cmd, cap, L"--kextdir=%ls", ak);
+			argf(cmd, cap, L"--kextdir=%ls", ka);
 		}
 	}
 	argf(cmd, cap, L"--fb=%ls", c->fb[0] ? c->fb : L"1280x800");
@@ -1649,6 +1673,14 @@ static int parse_opts(int argc, wchar_t **argv, int i, struct cfg *c, wchar_t *e
 			c->clipboard = 1;
 		else if (!wcscmp(a, L"--no-clipboard"))
 			c->clipboard = 0;
+		else if (!wcscmp(a, L"--audio"))
+			c->audio = 1;
+		else if (!wcscmp(a, L"--no-audio"))
+			c->audio = 0;
+		else if (!wcscmp(a, L"--mic"))
+			c->mic = 1;
+		else if (!wcscmp(a, L"--no-mic"))
+			c->mic = 0;
 		else if (!wcscmp(a, L"--real-amfi"))
 			c->real_amfi = 1;
 		else if (!wcscmp(a, L"--no-real-amfi"))
@@ -1750,6 +1782,7 @@ static const wchar_t *const usage =
 	L"  --defaults            ini を読まず既定から (スクリプト用)\r\n"
 	L"  --image <img>  --nvram <file>  --cpus <n>  --mem <MB>  --fb <WxH>\r\n"
 	L"  --[no-]gpu  --[no-]real-amfi  --[no-]real-sandbox  --[no-]restart (--no-restart)  --[no-]clipboard\r\n"
+	L"  --[no-]audio (音を鳴らす。既定は入)  --[no-]mic (マイクをゲストに見せる。既定は切)\r\n"
 	L"  --[no-]arm64          開くアプリを ARM で動かす (build\\play-a64。tools/install-arm.ps1 で作る)\r\n"
 	L"  --arm64-full          ユーザーランド全体をフル ARM64 で動かす (launchd / WindowServer / デーモン含む)\r\n"
 	L"  --share <dir> --share-name <名前> --share-write  --no-share\r\n"

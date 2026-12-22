@@ -289,6 +289,12 @@ if ($Recovery -or $RecoveryMulti -or $RecoveryGui) {
 		foreach ($k in $netk) { $argv += "`"--kextdir=$((Resolve-Path $k).Path)`"" }
 		Write-Host "ネットワーク: en0 (DHCP 10.0.2.15)、ホストのユーザーモードの NAT (libslirp)"
 	}
+	# 音: YdkAudio.kext (audio-kexts) と KDK の IOAudioFamily (download\work\kdk26-audio) が揃えば --audio
+	$audk = @((Join-Path $d 'audio-kexts'), (Join-Path $w 'kdk26-audio'))
+	if ((Test-Path $audk[0]) -and (Test-Path $audk[1])) {
+		$argv += '--audio'
+		foreach ($k in $audk) { $argv += "`"--kextdir=$((Resolve-Path $k).Path)`"" }
+	}
 	if ($RecoveryGui -or $Recovery) { $argv += "--fb=$Fb" }
 	$what = if ($img) { "Recovery を起動する ($img" } else { '入れた macOS を起動する (Recovery のイメージなし' }
 	Write-Host "$what、CPU $Cpus 個、メモリ $Mem MB)。初めての起動では、書き換えの表を作るのに数分かかる"

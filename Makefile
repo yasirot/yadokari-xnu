@@ -33,10 +33,10 @@ build/kprobe.exe: src/ydkd-xnu/kprobe.c src/ydkd-xnu/kload.c src/ydkd-xnu/kload.
 	$(CC) $(CFLAGS) -o $@ src/ydkd-xnu/kprobe.c src/ydkd-xnu/kload.c
 
 YDKD_XNU_SRC := src/ydkd-xnu/main.c src/ydkd-xnu/kload.c src/ydkd-xnu/physmem.c src/ydkd-xnu/uproc.c src/ydkd-xnu/hostfs.c src/ydkd-xnu/bootkext.c src/ydkd-xnu/hostdisk.c src/ydkd-xnu/hostfb.c src/ydkd-xnu/hostinput.c src/ydkd-xnu/gstramp.c \
-	src/ydkd-xnu/rdrewrite.c src/core/rewrite.c src/core/x86dec.c src/core/log.c src/ydkd-xnu/hostnet.c src/ydkd-xnu/hostsmc.c src/ydkd-xnu/hostshare.c src/ydkd-xnu/hostclip.c src/ydkd-xnu/hostgpu.c src/ydkd-xnu/shadow.c src/ydkd-xnu/dscfill.c \
+	src/ydkd-xnu/rdrewrite.c src/core/rewrite.c src/core/x86dec.c src/core/log.c src/ydkd-xnu/hostnet.c src/ydkd-xnu/hostaudio.c src/ydkd-xnu/hostsmc.c src/ydkd-xnu/hostshare.c src/ydkd-xnu/hostclip.c src/ydkd-xnu/hostgpu.c src/ydkd-xnu/shadow.c src/ydkd-xnu/dscfill.c \
 	src/ydkd-xnu/elog.c src/ydkd-xnu/defaults.c src/launcher/apfs.c src/a64/aottidy.c
 YDKD_XNU_HDR := src/launcher/apfs.h src/ydkd-xnu/hostfs.h src/ydkd-xnu/bootkext.h src/ydkd-xnu/hostdisk.h src/ydkd-xnu/hostfb.h src/ydkd-xnu/hostinput.h src/ydkd-xnu/gstramp.h src/ydkd-xnu/kload.h src/ydkd-xnu/physmem.h src/ydkd-xnu/uproc.h src/ydkd-xnu/perf.h src/ydkd-xnu/ushared.h 	src/xnu-arch/include/ydk_xnu/host.h src/xnu-arch/include/ydk_xnu/window.h \
-	src/ydkd-xnu/hostnet.h src/ydkd-xnu/hostsmc.h src/ydkd-xnu/hostshare.h src/ydkd-xnu/hostgpu.h src/ydkd-xnu/shadow.h src/ydkd-xnu/rzcount.h src/ydkd-xnu/elog.h src/ydkd-xnu/defaults.h src/a64/aottidy.h src/a64/aot_file.h
+	src/ydkd-xnu/hostnet.h src/ydkd-xnu/hostaudio.h src/ydkd-xnu/hostsmc.h src/ydkd-xnu/hostshare.h src/ydkd-xnu/hostgpu.h src/ydkd-xnu/shadow.h src/ydkd-xnu/rzcount.h src/ydkd-xnu/elog.h src/ydkd-xnu/defaults.h src/a64/aottidy.h src/a64/aot_file.h
 
 # ネットワーク (--net、src/ydkd-xnu/hostnet.c): libslirp は MSYS2 の mingw-w64-ucrt-x86_64-libslirp (BSD-3-Clause。
 # glib などの LGPL に依存)。取り込まず実行時に DLL を読むので、見出し (slirp/ だけ) を読み、DLL を build/ に写す。
@@ -50,7 +50,7 @@ endif
 
 build/ydkd-xnu.exe: $(YDKD_XNU_SRC) $(YDKD_XNU_HDR) build/ydkproc.exe | $(NET_DLLS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(NET_CFLAGS) -o $@ $(YDKD_XNU_SRC) build/a64-interp.o build/a64-simd.o -lgdi32 -luser32 -lws2_32 -lpsapi -lnormaliz -lntdll
+	$(CC) $(CFLAGS) $(NET_CFLAGS) -o $@ $(YDKD_XNU_SRC) build/a64-interp.o build/a64-simd.o -lgdi32 -luser32 -lws2_32 -lpsapi -lnormaliz -lntdll -lole32 -lavrt
 
 $(NET_DLLS): build/%: $(SLIRP_PREFIX)/bin/%
 	@mkdir -p build

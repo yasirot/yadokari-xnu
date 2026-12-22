@@ -44,6 +44,7 @@
 #include "hostfb.h"
 #include "hostinput.h"
 #include "hostnet.h"
+#include "hostaudio.h"
 #include "hostsmc.h"
 #include "hostshare.h"
 #include "hostclip.h"
@@ -1545,6 +1546,10 @@ static void host_dispatch_body(struct host_call *h)
 		h->ret = hostfs_page_orig(h->a, h->b, (uint32_t)h->c, (uint32_t)h->d);
 		break;
 	case HC_CODE_INGEST:
+		if ((uint32_t)h->a == YDK_INGEST_AUDIO) {
+			h->ret = hostaudio_call((uint32_t)h->b, (uint32_t)h->c, h->d, h->e);
+			break;
+		}
 		h->ret = hostfs_code_ingest((uint32_t)h->a, h->b, h->c, h->d, h->e);
 		break;
 	case HC_DISK_IO:
@@ -2884,6 +2889,10 @@ int main(int argc, char **argv)
 			stall_sec = (unsigned)strtoul(argv[i] + 8, NULL, 10);
 		else if (!strcmp(argv[i], "--bad-ops"))
 			bad_ops = 1;
+		else if (!strcmp(argv[i], "--audio"))
+			hostaudio_enable(YDK_AUDIO_HAS_OUT); /* ゲストの音を Windows で鳴らす (WASAPI。hostaudio.h) */
+		else if (!strcmp(argv[i], "--audio-in"))
+			hostaudio_enable(YDK_AUDIO_HAS_IN); /* Windows のマイクをゲストに見せる (ゲストが録る間だけ開く) */
 		else if (!strcmp(argv[i], "--net"))
 			hostnet_request(); /* ユーザーモードの NAT (libslirp)。hostnet.h */
 		else if (!strncmp(argv[i], "--nvram=", 8))
@@ -3327,6 +3336,7 @@ int main(int argc, char **argv)
 		.smbios_kv = smbios_kv,
 		.share_names = hostshare_names(),
 		.share_count = hostshare_count(),
+		.audio_present = hostaudio_present(),
 		.share_call = host_share_call,
 		.clip_call = hostclip_enabled() ? host_clip_call : NULL,
 		.udbg_site = host_udbg_site,

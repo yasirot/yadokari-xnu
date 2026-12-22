@@ -1,14 +1,14 @@
 # ARM のデグレの見張り (小さな環境。macOS は起こさない)。変換器、ydkproc、arch 層を変えるたびに通す。
 # 試しのプログラム (tests/a64/*.c、Swift の tsleep) を 1 回の起動で続けて走らせ、答えの行が期待どおりかを見る。どれかが外れたら終了コード 1
 #   pwsh -File tests\a64\regress-small.ps1 [-BuildDir build\ub-dev]
-# 要るもの: build\a64\sys\bin の tstate、ttime、tfsenum、taudio (A64_DYN='tstate ttime tfsenum taudio' bash tests/a64/build-dyn.sh)、
+# 要るもの: build\a64\sys\bin の tstate、ttime、tfsenum、taudio、twi (A64_DYN='tstate ttime tfsenum taudio twi' bash tests/a64/build-dyn.sh)、
 #   tsleep (Swift。ゲストの Xcode で作ったもの。作り方は build\a64\rcprobe\probe3.sh)
 param([string]$BuildDir = 'build\ub-dev')
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path; Set-Location $repo
-foreach ($p in 'tstate', 'ttime', 'tfsenum', 'taudio', 'tsleep') { if (-not (Test-Path "build\a64\sys\bin\$p")) { throw "build\a64\sys\bin\$p が無い" } }
-$cmds = '/apple/tstate; echo rc-tstate-$?;;/apple/ttime; echo rc-ttime-$?;;/apple/tfsenum / /usr/lib; echo rc-tfsenum-$?;;/apple/taudio; echo rc-taudio-$?;;/apple/tsleep; echo rc-tsleep-$?'
-pwsh -File tests\a64\dyn.ps1 -BuildDir $BuildDir -Tag regress -Ok 'tstate,ttime,tfsenum,taudio,tsleep' -Cmds $cmds | Out-Null
+foreach ($p in 'tstate', 'ttime', 'tfsenum', 'taudio', 'twi', 'tsleep') { if (-not (Test-Path "build\a64\sys\bin\$p")) { throw "build\a64\sys\bin\$p が無い" } }
+$cmds = '/apple/tstate; echo rc-tstate-$?;;/apple/ttime; echo rc-ttime-$?;;/apple/tfsenum / /usr/lib; echo rc-tfsenum-$?;;/apple/taudio; echo rc-taudio-$?;;/apple/twi; echo rc-twi-$?;;/apple/tsleep; echo rc-tsleep-$?'
+pwsh -File tests\a64\dyn.ps1 -BuildDir $BuildDir -Tag regress -Ok 'tstate,ttime,tfsenum,taudio,twi,tsleep' -Cmds $cmds | Out-Null
 $out = Get-Content 'build\a64\run-regress\out.txt' -Raw -Encoding utf8
 function Get-Ms([string]$pat) { $m = [regex]::Match($out, $pat); if ($m.Success) { [double]$m.Groups[1].Value } else { -1 } }
 # 期待: 名前、合うかの式。時間の幅は小さな環境の揺れを見て広めに取る
@@ -31,6 +31,6 @@ foreach ($k in $checks.Keys) {
 	if (-not $ok) { $bad++ }
 	'{0} {1}' -f $(if ($ok) { 'ok  ' } else { 'だめ' }), $k
 }
-foreach ($n in 'tstate', 'ttime', 'tfsenum', 'taudio', 'tsleep') { if ($out -notmatch "rc-$n-0") { $bad++; "だめ $n の終了コード" } }
+foreach ($n in 'tstate', 'ttime', 'tfsenum', 'taudio', 'twi', 'tsleep') { if ($out -notmatch "rc-$n-0") { $bad++; "だめ $n の終了コード" } }
 "記録 build\a64\run-regress\out.txt。外れ $bad 個"
 exit [int]($bad -gt 0)

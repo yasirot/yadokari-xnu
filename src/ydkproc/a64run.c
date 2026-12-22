@@ -736,37 +736,25 @@ static int own_trap(int idx, struct a64_cpu *c, uint32_t trapno, const uint64_t 
 }
 
 #include "../a64/tbfix.h" /* tb_fixes (timebase の直しの表。arch 層の arm64e の影も使う) */
+#include "../a64/tbfile.h" /* tb_files (共有キャッシュの外の Mach-O の分) */
 static uint64_t dsc_base; /* shared_region_check_np の答え (このプロセスの共有キャッシュの頭) */
 static int tb_on = -1;
 
-static void tb_fix(int idx, struct a64_cpu *c)
+static int tb_enabled(void)
 {
 	if (tb_on < 0) {
 		const char *e = getenv("YDK_A64_TBFIX");
 		tb_on = !(e && e[0] == '0');
 	}
-	if (!tb_on || !dsc_base)
-		return;
-	const uint8_t *h = (const uint8_t *)(uintptr_t)dsc_base; /* ゲストのメモリ (フォルトすれば XNU が置く) */
-	uint8_t head[0x68];
-	memcpy(head, h, sizeof head);
-	if (memcmp(head, "dyld_v1  arm64e", 16))
-		return;
-	/* ydk_a64_tbfix_k=1: XNU が共有領域の submap を 1 度だけ直し済み。arm64 commpage の印と UUID が合えば 18 ページに触らず抜ける */
-	const uint8_t *cm = (const uint8_t *)(uintptr_t)0xFFFFFCFC0ull;
-	if (!memcmp(cm, "YDKTBFIX", 8) && !memcmp(cm + 8, head + 0x58, 16))
-		return;
-	uint32_t moff;
-	uint64_t unslid;
-	memcpy(&moff, head + 0x10, 4);
-	memcpy(&unslid, h + moff, 8); /* 1 つ目の mapping の番地 */
-	uint64_t slide = dsc_base - unslid, task = 0, kr = 0;
+	return tb_on;
+}
+
+/* 表 fx (番地の順) の nf 個を、番地に slide を足した所へ書く */
+static void tb_apply(int idx, struct a64_cpu *c, const struct tb_fix *fx, size_t nf, uint64_t slide)
+{
+	uint64_t task = 0, kr = 0;
 	LARGE_INTEGER q0, q1, qf;
 	QueryPerformanceCounter(&q0);
-	/* 表はキャッシュの版ごと (UUID で選ぶ)。知らない版は 25G342 の表のまま: 元の中身が合わないので何も書かない */
-	const int v27 = !memcmp(head + 0x58, tb_uuid_26C62, 16);
-	const struct tb_fix *fx = v27 ? tb_fixes_26C62 : tb_fixes;
-	const size_t nf = v27 ? sizeof tb_fixes_26C62 / sizeof *tb_fixes_26C62 : sizeof tb_fixes / sizeof *tb_fixes;
 	int pages = 0, done = 0;
 	for (size_t i = 0; i < nf;) {
 		/* 同じページの項目を [i, j) にまとめ、元の中身と合うものだけ書く (別の版か、もう直した fork の子は合わない) */
@@ -808,6 +796,62 @@ static void tb_fix(int idx, struct a64_cpu *c)
 		QueryPerformanceCounter(&q1);
 		QueryPerformanceFrequency(&qf);
 		fprintf(stderr, "a64tbfix: %d か所 (%d ページ) を直した、%.0f µs\n", done, pages, (double)(q1.QuadPart - q0.QuadPart) * 1e6 / (double)qf.QuadPart);
+	}
+}
+
+static void tb_fix(int idx, struct a64_cpu *c)
+{
+	if (!tb_enabled() || !dsc_base)
+		return;
+	const uint8_t *h = (const uint8_t *)(uintptr_t)dsc_base; /* ゲストのメモリ (フォルトすれば XNU が置く) */
+	uint8_t head[0x68];
+	memcpy(head, h, sizeof head);
+	if (memcmp(head, "dyld_v1  arm64e", 16))
+		return;
+	/* ydk_a64_tbfix_k=1: XNU が共有領域の submap を 1 度だけ直し済み。arm64 commpage の印と UUID が合えば 18 ページに触らず抜ける */
+	const uint8_t *cm = (const uint8_t *)(uintptr_t)0xFFFFFCFC0ull;
+	if (!memcmp(cm, "YDKTBFIX", 8) && !memcmp(cm + 8, head + 0x58, 16))
+		return;
+	uint32_t moff;
+	uint64_t unslid;
+	memcpy(&moff, head + 0x10, 4);
+	memcpy(&unslid, h + moff, 8); /* 1 つ目の mapping の番地 */
+	uint64_t slide = dsc_base - unslid;
+	/* 表はキャッシュの版ごと (UUID で選ぶ)。知らない版は 25G342 の表のまま: 元の中身が合わないので何も書かない */
+	const int v27 = !memcmp(head + 0x58, tb_uuid_26C62, 16);
+	const struct tb_fix *fx = v27 ? tb_fixes_26C62 : tb_fixes;
+	const size_t nf = v27 ? sizeof tb_fixes_26C62 / sizeof *tb_fixes_26C62 : sizeof tb_fixes / sizeof *tb_fixes;
+	tb_apply(idx, c, fx, nf, slide);
+}
+
+/* mmap の後: 共有キャッシュの外の Mach-O (tbfile.h) の __TEXT なら直す。x は頼んだ引数、c->x[0] が置いた所 */
+static void tb_mapped(int idx, struct a64_cpu *c, const uint64_t *x)
+{
+	size_t k = 0;
+	if (!(x[2] & 4) || (x[3] & 0x1000)) /* PROT_EXEC で、MAP_ANON でないもの */
+		return;
+	while (k < sizeof tb_files / sizeof *tb_files && tb_files[k].text != x[1])
+		k++;
+	if (k == sizeof tb_files / sizeof *tb_files || !tb_enabled())
+		return;
+	const uint64_t base = c->x[0];
+	const uint8_t *h = (const uint8_t *)(uintptr_t)base; /* ゲストのメモリ (フォルトすれば XNU が置く) */
+	uint32_t w[8];
+	memcpy(w, h, sizeof w); /* mach_header_64: magic、cputype、…、ncmds、sizeofcmds */
+	if (w[0] != 0xfeedfacfu || w[1] != 0x100000cu || w[5] > 16384 - 32)
+		return;
+	for (uint32_t i = 0, o = 32; i < w[4] && o + 24 <= 32 + w[5]; i++) {
+		uint32_t lc[2];
+		memcpy(lc, h + o, sizeof lc);
+		if (lc[0] == 0x1b) { /* LC_UUID */
+			for (k = 0; k < sizeof tb_files / sizeof *tb_files; k++)
+				if (tb_files[k].text == x[1] && !memcmp(tb_files[k].uuid, h + o + 8, 16))
+					tb_apply(idx, c, tb_files[k].fx, tb_files[k].n, base);
+			return;
+		}
+		if (lc[1] < 8)
+			return;
+		o += lc[1];
 	}
 }
 
@@ -896,6 +940,8 @@ static void svc(int idx, struct a64_cpu *c)
 		sys_result(c, mach, r.gpr[RAX], r.gpr[RDX], r.rflags);
 		if (jit_on)
 			remapped(n, x, c);
+		if (n == 197 && !(c->nzcv & A64_C))
+			tb_mapped(idx, c, x);
 		/* shared_region_check_np: 共有キャッシュの頭の番地が返る (dyld は、ページインの時のつなぎ込みを終える合図に -1 も渡す) */
 		if (n == 294 && !(c->nzcv & A64_C) && x[0] && !(x[0] & 7) && x[0] < (1ull << 47)) {
 			dsc_base = *(const uint64_t *)(uintptr_t)x[0];

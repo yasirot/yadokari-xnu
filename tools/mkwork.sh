@@ -112,6 +112,20 @@ if [ ! -d "$NETK/IONetworkingFamily.kext" ]; then
 	mv "$K" "$NETK/"
 	rm -rf "$T"
 fi
+# オーディオ (ydkd-xnu --audio): IOAudioFamily (依存は KPI だけ)。yadokari-xnu のオーディオの kext (build/audio-kexts) が使う
+AUDK=$OUT/kdk26-audio
+if [ ! -d "$AUDK/IOAudioFamily.kext" ]; then
+	echo "== kdk26-audio"
+	T=$OUT/kdk26-audio.tmp
+	rm -rf "$T"
+	"$SEVENZ" e -so "$PKG" KDK.pkg/Payload | python3 -I "$HERE/kdkextract.py" "$T" "IOAudioFamily.kext/"
+	K=$T/System/Library/Extensions/IOAudioFamily.kext
+	[ -d "$K" ] || { echo "KDK に IOAudioFamily.kext が無い" >&2; exit 1; }
+	rm -f "$K/Contents/MacOS/IOAudioFamily_kasan"
+	mkdir -p "$AUDK"
+	mv "$K" "$AUDK/"
+	rm -rf "$T"
+fi
 # ディスクイメージ (AppleDiskImages2 と、古い形の IOHDIXController とその PlugIns)。インストーラーが落とした
 # InstallAssistant.pkg を付ける (hdiutil、diskimages-helper)。依存は IOStorageFamily と KPI だけ
 DIK=$OUT/kdk26-di

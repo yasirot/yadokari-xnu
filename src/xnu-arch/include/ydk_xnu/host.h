@@ -357,7 +357,7 @@ struct ydk_host_ops {
 	const char *const *share_names;
 	int32_t (YDK_SYSV *share_call)(struct ydk_share_req *req);
 	uint32_t share_count;
-	uint32_t clip_pad;
+	uint32_t audio_present; /* YDK_AUDIO_HAS_* (下の YDK_INGEST_AUDIO)。前の版では 0 の詰め物 */
 	/*
 	 * 版 33: クリップボード (ydkd-xnu の --clipboard。src/ydkd-xnu/hostclip.c、src/xnu-arch/clip_ydk.c、ゲストの agent は
 	 * tools/guest/ydkclip)。NULL なら無い。文字だけ。
@@ -551,6 +551,36 @@ struct ydk_shadow_page {
  * 1MB ずつ、位置が増える向きに送る。-1 は知らない段 (前のホスト): 頭から全部を順に送る (todo の firstrun)
  */
 #define YDK_INGEST_WANT 8
+/*
+ * オーディオ (ydkd-xnu の --audio と --audio-in。src/ydkd-xnu/hostaudio.c、src/xnu-arch/audio_ydk.c、src/kexts/ydkaudio)。版を上げずに足すため、
+ * code_ingest の段にした (版が違うと起動を断るので、上げると前のカーネルの組が起きなくなる)。audio_present のビットが立っている時だけ呼ぶ。
+ * a = YDK_AUDIO_*、b = ストリームの番号 (YDK_AUDIO_OUT / IN)。0 か -1
+ * START: c = struct ydk_audio_ring (ホストの番地)。ホストのスレッドが輪を読み (IN は書き) 始める。フレーム 0 が今。STOP まで輪を残しておく
+ * STOP: 戻った後、ホストは輪に触らない
+ * SYNC: c = 始めてからのナノ秒 (ゲストの時計)。ホストは今どのフレームかをこれで知る
+ * GAIN: c = 音量 (dB、符号つきの 16.16 の下 32 ビット)、d = 1 なら消音
+ */
+#define YDK_INGEST_AUDIO 16
+#define YDK_AUDIO_START 0
+#define YDK_AUDIO_STOP 1
+#define YDK_AUDIO_SYNC 2
+#define YDK_AUDIO_GAIN 3
+#define YDK_AUDIO_OUT 0u
+#define YDK_AUDIO_IN 1u
+#define YDK_AUDIO_NSTREAMS 2u
+#define YDK_AUDIO_HAS_OUT (1u << YDK_AUDIO_OUT)
+#define YDK_AUDIO_HAS_IN (1u << YDK_AUDIO_IN)
+/* ホストの中の遅れ (48 kHz のフレーム): 輪の頭から遅らせて読む分 + WASAPI の置き場。kext が coreaudiod に伝える */
+#define YDK_AUDIO_OUT_LAG 480u
+#define YDK_AUDIO_OUT_LATENCY (YDK_AUDIO_OUT_LAG + 1440u)
+#define YDK_AUDIO_IN_LAG 480u
+#define YDK_AUDIO_IN_LATENCY (YDK_AUDIO_IN_LAG + 480u)
+struct ydk_audio_ring {
+	uint64_t buf;      /* float (32 ビット) を channels 個ずつ並べた輪 (ホストの番地) */
+	uint32_t frames;   /* 輪の長さ (2 のべき) */
+	uint32_t rate, channels, pad;
+	volatile uint64_t done; /* ホストが書く: 読み終わった (IN は書き終わった) フレームの数。START から増えるだけ */
+};
 struct ydk_dscfill_req {
 	uint32_t slot; /* DSC_REF が返した番号 */
 	uint32_t len;  /* 読むバイト数 (YDK_DSCFILL_MAX まで) */

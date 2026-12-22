@@ -19,6 +19,7 @@ extern "C" {
 struct cfg {
 	wchar_t image[MAX_PATH];
 	int gpu, no_restart, real_amfi, real_sbx, cpus, mem, clipboard;
+	int audio, mic; /* 音を鳴らす (既定は入)、ゲストにマイクを見せる (既定は切) */
 	int arm; /* 0: x86_64、1: アプリだけ ARM (@apps)、2: フル ARM64 (@apps,@agents,@daemons,launchd。build\\play-a64) */
 	int share_on, share_write;
 	wchar_t share[MAX_PATH], share_name[64];

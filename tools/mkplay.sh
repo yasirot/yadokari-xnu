@@ -20,7 +20,7 @@ cp build/ydkd-xnu.exe build/ydkproc.exe build/xnu.dylib "$OUT/"
 # (play.ps1 -RecoveryGui) には画面 (gfx-kexts) と入力 (hid-kexts)、SMC の装置 (smc-kexts。-SmcKeyFile)、
 # AppleKeyStore の依存の代わり (aks-kexts。-InstallStage3) の kext も写す。
 # Apple の kext の取り出し (download/work の hid26、kdk26-kc) は写さず、play.ps1 がリポジトリのものを指す (ディスクのイメージと同じ)
-for k in xnu-kexts gfx-kexts hid-kexts net-kexts smc-kexts aks-kexts; do
+for k in xnu-kexts gfx-kexts hid-kexts net-kexts smc-kexts aks-kexts audio-kexts; do
 	rm -rf "${OUT:?}/$k"
 	[ -d "build/$k" ] && cp -r "build/$k" "$OUT/"
 done

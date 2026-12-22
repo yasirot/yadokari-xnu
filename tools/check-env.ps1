@@ -104,6 +104,8 @@ $mk = 'MSYS2 の bash で bash tools/mkwork.sh (KDK 25G342 と recovery-26 か�
 foreach ($f in 'hid26', 'kdk26-kc', 'kdk26-apfs', 'kdk26-di', 'kdk26-fsc', 'kdk26-aks', 'kdk26-smc', 'kdk26-net') {
 	Check "download\work\$f" boot $mk | Out-Null
 }
+Check 'build\play-s3\audio-kexts' opt $bundle '音 (YdkAudio.kext。無ければ音が出ないだけ)' | Out-Null
+Check 'download\work\kdk26-audio' opt $mk '音 (KDK の IOAudioFamily)' | Out-Null
 Check 'download\work\kdk26-smbios' opt $mk 'SMBIOS の表を読む AppleSMBIOS' | Out-Null
 foreach ($f in 'basesystem26.img', 'bs26') {
 	Check "download\work\$f" opt $mk 'Recovery のイメージ。入れた macOS の起動には使わない (Recovery、インストール、start-macos.ps1 -WithBaseSystem)' | Out-Null

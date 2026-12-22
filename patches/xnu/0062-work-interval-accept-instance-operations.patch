@@ -1,0 +1,88 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0062] work_interval: accept the instance start, update and finish operations
+
+work_interval_ctl in the open source release (xnu-12377.121.6) returns ENOTSUP
+for operations 6 to 8, which the released userland uses for
+work_interval_instance_start, _update and _finish (macOS 26 and 27.3).
+coreaudiod calls them for every I/O cycle, so playing a sound logged about 90
+"Failed to start the workgroup" errors a second. Check the thread and the task
+the way WORK_INTERVAL_OPERATION_NOTIFY does, and hand out an instance id. No
+telemetry is returned.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-22.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -297,6 +297,50 @@
+ 
+ 		break;
+ 
++#if defined(YDK_XNU_USER)
++	/*
++	 * Operations 6 to 8 are missing from the open source release, but
++	 * work_interval_instance_start / _update / _finish of the released
++	 * libsystem_kernel use them. The HAL starts and finishes one instance per
++	 * I/O cycle (os_workgroup_interval_start) and logs every failure. arg is the
++	 * 96 byte work_interval_instance: [0] interval id, [1] instance id (set by
++	 * start, 0 means not started), [2] start, [3] finish, [4] deadline,
++	 * [5] complexity, [6] create flags, [7] to [11] telemetry (left at 0).
++	 */
++	case 6: /* start */
++	case 7: /* update */
++	case 8: { /* finish */
++		static _Atomic uint64_t ydk_wi_instance = 1;
++		uint64_t wi_inst[12];
++		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id == 0 ||
++		    uap->len != sizeof(wi_inst)) {
++			return EINVAL;
++		}
++		if ((error = copyin(uap->arg, wi_inst, sizeof(wi_inst)))) {
++			return error;
++		}
++		if (uap->operation != 6 && wi_inst[1] == 0) {
++			return EINVAL;
++		}
++		struct kern_work_interval_args kwi_args = {
++			.work_interval_id   = uap->work_interval_id,
++			.start              = wi_inst[2],
++			.finish             = uap->operation == 8 ? wi_inst[3] : 0,
++			.deadline           = wi_inst[4],
++			.create_flags       = (uint32_t)wi_inst[6],
++		};
++		/* checks that this thread has joined the interval and this task made it */
++		if (kern_work_interval_notify(current_thread(), &kwi_args) != KERN_SUCCESS) {
++			return EINVAL;
++		}
++		if (uap->operation == 6) {
++			wi_inst[1] = os_atomic_inc_orig(&ydk_wi_instance, relaxed);
++			error = copyout(&wi_inst[1], uap->arg + sizeof(uint64_t), sizeof(uint64_t));
++		}
++		return error;
++	}
++#endif /* YDK_XNU_USER */
++
+ 	default:
+ 		return ENOTSUP;
+ 	}

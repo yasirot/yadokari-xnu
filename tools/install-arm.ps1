@@ -24,6 +24,9 @@ foreach ($d in 'gfx-kexts', 'hid-kexts', 'net-kexts', 'smc-kexts', 'aks-kexts') 
 }
 Copy-Item build\play-s3\*.dll $dst -Force
 if (Test-Path 'download\arm64\reims_vgpu_c.dll') { Copy-Item 'download\arm64\reims_vgpu_c.dll' $dst -Force } else { Write-Warning 'download\arm64\reims_vgpu_c.dll が無い (Shared pool 無し)' }
+# 音の kext は、ydkd-xnu と組なので -From のもの (無ければ音なし)
+if (Test-Path "$dst\audio-kexts") { Remove-Item "$dst\audio-kexts" -Recurse -Force }
+if (Test-Path "$From\audio-kexts") { Copy-Item "$From\audio-kexts" $dst -Recurse }
 if (Test-Path "$dst\xnu-kexts") { Remove-Item "$dst\xnu-kexts" -Recurse -Force }
 Copy-Item "$From\xnu-kexts" $dst -Recurse
 foreach ($f in 'xnu.dylib', 'xnu.dylib.poison', 'ydkd-xnu.exe', 'ydkproc.exe') { Copy-Item "$From\$f" $dst -Force }
@@ -54,7 +57,10 @@ if (-not $NoDsc -and (Test-Path "$dst\a64aot.exe")) {
 	$uuid = -join ($hd[0x58..0x67] | ForEach-Object { $_.ToString('x2') })
 	$ext = if ($LegacyAot) { '.aot' } else { '.dmaot' }
 	$name = $uuid + $ext
-	$keep = @($name)
+	# 時刻の定数の直し (src\a64\tbfix.h) のページは変換から外すので、表が変わったら作り直す。表のハッシュを横に置く
+	$tbStamp = "$name.tbfix"
+	$tbHash = (Get-FileHash 'src\a64\tbfix.h').Hash
+	$keep = @($name, $tbStamp)
 	$dyldUuid = $null
 	if (-not $LegacyAot -and $Dyld -and (Test-Path $Dyld)) {
 		$dfile = $null
@@ -64,11 +70,13 @@ if (-not $NoDsc -and (Test-Path "$dst\a64aot.exe")) {
 	Get-ChildItem $vdir -File -ErrorAction SilentlyContinue | Where-Object { $keep -notcontains $_.Name } | Remove-Item -Force
 	if (-not $env:YDK_A64_LOOP_PROMO) { $env:YDK_A64_LOOP_PROMO = '1' }
 	$file = Join-Path $vdir $name
-	if (-not (Test-Path $file)) {
+	$tbOld = if (Test-Path "$vdir\$tbStamp") { (Get-Content "$vdir\$tbStamp" -Raw).Trim() } else { '' }
+	if (-not (Test-Path $file) -or $tbOld -ne $tbHash) {
 		$cmd = if ($LegacyAot) { 'build-dsc' } else { 'build-dmap' }
 		Write-Host "共有キャッシュ全部を変換する ($cmd、置き場 $vdir、6.8 GB ほど、数分)"
 		& "$dst\a64aot.exe" --root $root $cmd $Cache / | Select-Object -Last 2
 		if ($LASTEXITCODE -ne 0 -or -not (Test-Path $file)) { throw "共有キャッシュの分を作れない ($cmd)" }
+		Set-Content "$vdir\$tbStamp" $tbHash
 	}
 	$dyldInfo = ''
 	if (-not $LegacyAot -and $Dyld -and (Test-Path $Dyld)) {

@@ -1,24 +1,25 @@
 #!/bin/bash
 # libSystem (と、使うなら CoreFoundation) に動的に結ぶ arm64 の試験のプログラムを作る (MSYS2 の bash で)。SDK の代わりに、使う名前だけの .tbd を
 # その場で書く (_CF と _kCF で始まる名前は CoreFoundation、ほかは libSystem)。署名は ld64.lld の付ける ad-hoc。出力は build/a64/sys/bin (dyn.ps1 が /apple として見せる)
-#   A64_DYN='ttime tfsenum' bash tests/a64/build-dyn.sh で、作るものを選べる
+#   A64_DYN='ttime tfsenum' bash tests/a64/build-dyn.sh で、作るものを選べる。A64_DYN_ARCH=x86_64 なら x86_64 のものを build/a64/x86_64 に作る
 set -eu
 cd "$(dirname "$0")/../.."
-O=build/a64; B=$O/sys/bin; mkdir -p $B $O/tbd
+ARCH=${A64_DYN_ARCH:-arm64}
+O=build/a64; B=$O/sys/bin; [ $ARCH = arm64 ] || B=$O/$ARCH; mkdir -p $B $O/tbd
 tbd() { # $1: 出力、$2: install-name、$3: 名前 (, で区切る)
 cat >$1 <<EOF
 --- !tapi-tbd
 tbd-version: 4
-targets: [ arm64-macos ]
+targets: [ $ARCH-macos ]
 install-name: '$2'
 exports:
-  - targets: [ arm64-macos ]
+  - targets: [ $ARCH-macos ]
     symbols: [ $3 ]
 ...
 EOF
 }
 for p in ${A64_DYN:-tstate cpuid recyc ttime tfsenum taudio}; do
-clang -target arm64-apple-macos13 -O1 -fno-stack-protector -fno-builtin -Wall -c tests/a64/$p.c -o $O/$p.o
+clang -target $ARCH-apple-macos13 -O1 -fno-stack-protector -fno-builtin -Wall -c tests/a64/$p.c -o $O/$p.o
 all=$(llvm-nm -u $O/$p.o | sed 's/^ *U *//; s/ *$//' | tr -d '\r')
 cf=$(echo "$all" | grep -E '^_k?CF' | tr '\n' ',' | sed 's/,$//; s/,/, /g' || true)
 mfb=$(echo "$all" | grep -E '^_k?IOMobileFramebuffer' | tr '\n' ',' | sed 's/,$//; s/,/, /g' || true)
@@ -31,6 +32,6 @@ if [ -n "$iok" ]; then tbd $O/tbd/IOKit.tbd /System/Library/Frameworks/IOKit.fra
 if [ -n "$srf" ]; then tbd $O/tbd/IOSurface.tbd /System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface "$srf"; libs="$libs $O/tbd/IOSurface.tbd"; fi
 if [ -n "$mfb" ]; then tbd $O/tbd/IOMobileFramebuffer.tbd /System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/Versions/A/IOMobileFramebuffer "$mfb"; libs="$libs $O/tbd/IOMobileFramebuffer.tbd"; fi
 if [ -n "$cf" ]; then tbd $O/tbd/CoreFoundation.tbd /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation "$cf"; libs="$libs $O/tbd/CoreFoundation.tbd"; fi
-ld64.lld -arch arm64 -platform_version macos 13.0 13.0 $O/$p.o $libs -o $B/$p
+ld64.lld -arch $ARCH -adhoc_codesign -platform_version macos 13.0 13.0 $O/$p.o $libs -o $B/$p
 ls -l $B/$p
 done

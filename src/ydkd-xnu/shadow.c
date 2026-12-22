@@ -130,8 +130,9 @@ static struct shadow {
 	HANDLE a64_tb_sec;
 	uint8_t *a64_tb_view;
 	uint32_t a64_tb_n;
-	uint32_t a64_tb_gran[32];
-	uint64_t a64_tb_addr[32];
+#define TB_GRAN_MAX 128
+	uint32_t a64_tb_gran[TB_GRAN_MAX];
+	uint64_t a64_tb_addr[TB_GRAN_MAX];
 	/* YDK_A64_SHADOW_DC=1: arm64e __DATA_CONST / __AUTH_CONST (slide info v5) を SEC_RESERVE RAM 区画で触った粒だけ遅延スライド */
 	uint64_t a64_dc_orig[YDK_SHADOW_MAXMAPS];
 	volatile LONG *a64_dc_done;
@@ -1699,11 +1700,11 @@ static DWORD WINAPI a64_build_thread(void *arg)
 	if (r == 0 && a64_tbfix_k_on()) {
 		const struct ydk_shadow_desc *d = &s->desc;
 		uint32_t ntb = 0, patched = 0;
-		uint32_t tb_file[32];
-		uint64_t tb_foff[32];
+		uint32_t tb_file[TB_GRAN_MAX];
+		uint64_t tb_foff[TB_GRAN_MAX];
 		unsigned nf;
 		const struct tb_fix *fix = tb_table(s->uuid, &nf); /* cache の版ごとの表 */
-		for (size_t k = 0; k < nf && ntb < 32; k++) {
+		for (size_t k = 0; k < nf && ntb < TB_GRAN_MAX; k++) {
 			const uint64_t va = fix[k].va, ga = va & ~(GRAN - 1);
 			uint32_t mi = UINT32_MAX, hi = UINT32_MAX;
 			for (uint32_t i = 0; i < d->nmaps; i++)

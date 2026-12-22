@@ -59,6 +59,8 @@ def main():
         f.write("_ydk_input_present\n_ydk_input_next\n_ydk_input_wait\n")
         # ネットワーク (--net。src/xnu-arch/net_ydk.c) の口: yadokari-xnu の Ethernet の kext が呼ぶ
         f.write("_ydk_net_present\n_ydk_net_mac\n_ydk_net_send\n_ydk_net_recv\n_ydk_net_wait\n")
+        # オーディオ (--audio。src/xnu-arch/audio_ydk.c) の口: yadokari-xnu のオーディオの kext が呼ぶ
+        f.write("_ydk_audio_present\n_ydk_audio_start\n_ydk_audio_stop\n_ydk_audio_sync\n_ydk_audio_gain\n_ydk_audio_done\n")
         # SMC (--smc-keys。src/xnu-arch/smc_ydk.c) の口: yadokari-xnu の SMC の kext が呼ぶ
         f.write("_ydk_smc_present\n_ydk_smc_io\n")
         # AMFI の bundle の代わりの kext (src/kexts/ydkaksdeps) が権限を問うのに使う。本物は Private の KPI だが、XNU は

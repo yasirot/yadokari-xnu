@@ -163,6 +163,9 @@ bash "$REPO/tools/wsl/hid/build-kext.sh" "$(dirname "$DYLIB_OUT")/hid-kexts" | g
 # ネットワーク: yadokari-xnu の Ethernet の kext (--net の en0)。IONetworkingFamily (KDK の出来合いのもの。tools/mkwork.sh
 # の kdk26-net) に依存するので net-kexts に置く (--kextdir で足す)
 bash "$REPO/tools/wsl/net/build-kext.sh" "$(dirname "$DYLIB_OUT")/net-kexts" | grep "^kext:"
+# オーディオ: yadokari-xnu のオーディオの kext (--audio)。IOAudioFamily (KDK の出来合いのもの。tools/mkwork.sh の kdk26-audio) に依存するので
+# audio-kexts に置く (--kextdir で足す)
+bash "$REPO/tools/wsl/audio/build-kext.sh" "$(dirname "$DYLIB_OUT")/audio-kexts" | grep -E "^(kext|vtable):"
 # SMC: yadokari-xnu の SMC の装置の kext (--smc-keys。本物の AppleSMC.kext をその上に載せる)。IOACPIFamily (KDK の
 # 出来合いのもの。kdk26-kc) に依存するので smc-kexts に置く (play.ps1 の -SmcKeyFile の時に --kextdir で足す)
 bash "$REPO/tools/wsl/smc/build-kext.sh" "$(dirname "$DYLIB_OUT")/smc-kexts" | grep -E "^(kext|vtable):"

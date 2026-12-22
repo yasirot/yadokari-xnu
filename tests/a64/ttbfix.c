@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * TBFIX (src/a64/tbfix.h) の直しが、このプロセスから見えるかを確かめる。shared cache の直す所 (26 は 24 か所、27.3 は 1 か所) を put と比べ、次に直しのある 64 KB の粒ごとに、隣のページ
+ * TBFIX (src/a64/tbfix.h) の直しが、このプロセスから見えるかを確かめる。shared cache の直す所 (tbfix.h の表の全部) を put と比べ、次に直しのある 64 KB の粒ごとに、隣のページ
  * (同じ粒の中) を mach_vm_protect の VM_PROT_COPY で写しにして (影があれば粒が切れる)、もう一度比べる。両方で put のままなら OK。影 (ydk_a64_shadow=1) の
  * 側で直した粒を置く形では、後の比べで 24 か所が元の中身に戻った (やめた。arch 層は直しのある粒を初めから穴にする)
  *   A64_DYN=ttbfix bash tests/a64/build-dyn.sh、dyn.ps1 -Ok ttbfix -Cmds '/apple/ttbfix'
