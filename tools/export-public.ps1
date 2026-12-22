@@ -168,7 +168,7 @@ try {
 	$env:GIT_AUTHOR_DATE = $date; $env:GIT_COMMITTER_DATE = $date
 	# Claude Code と一緒に作っているので Co-Authored-By を付ける (Claude-Session の行は付けない)
 	try {
-		git -C $Out -c "user.name=$AuthorName" -c "user.email=$AuthorEmail" commit -q -m $Message -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>'
+		git -C $Out -c "user.name=$AuthorName" -c "user.email=$AuthorEmail" commit -q -m $Message -m 'Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>'
 		if ($LASTEXITCODE) { throw 'コミットに失敗' }
 	} finally { Remove-Item Env:GIT_AUTHOR_DATE, Env:GIT_COMMITTER_DATE -ErrorAction SilentlyContinue }
 	"コミットした: $((git -C $Out log --oneline -1).Trim()) (非公開の $head、$date)"

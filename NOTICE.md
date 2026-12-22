@@ -31,6 +31,7 @@ APSL のファイルは、XNU と一緒に `xnu.dylib` に入る (XNU 自身が 
 |---|---|---|---|
 | XNU (xnu-12377.121.6) | github.com/apple-oss-distributions/xnu | APSL-2.0 | `patches/xnu` を当てて、ydkd-xnu が読む `xnu.dylib` を作る。arch 層 (`src/xnu-arch`、MIT) と同じバイナリに入る |
 | hfs、IOGraphics、IOPCIFamily、IOStorageFamily、IONetworkingFamily、IOHIDFamily、IOACPIFamily、libpthread、bootstrap_cmds (mig)、DiskArbitration | github.com/apple-oss-distributions | APSL-2.0 | kext とツールを作る。版はリポジトリの直下の `*_TAG`。`tools/wsl/iopci/build-kext.sh` は作る時に `IOPCIBridge.cpp` の 1 か所 (`return NULL;` → `return false;`) を変える。この変更も APSL-2.0 |
+| IOAudioFamily (740.1) | github.com/apple-oss-distributions | APSL-2.0 | 見出しだけを、オーディオの kext (`src/kexts/ydkaudio`、MIT) を作る時に読む。版は `tools/wsl/audio/build-kext.sh` に書いてある |
 | musl 1.2.5 | musl.libc.org | MIT | 試験用の小さなユーザーランド (`tools/userland`) |
 | busybox 1.37.0 | busybox.net | GPL-2.0 | 試験用のユーザーランドの中のプログラム。yadokari-xnu のバイナリには入らない。作ったものを配る時は GPL-2.0 に従う |
 | reims-vgpu | github.com/steelbrain/reims-vgpu | `GPL-2.0-or-later OR LGPL-3.0-or-later` のうち LGPL-3.0-or-later を選ぶ | GPU。ホストの側は別の DLL として `LoadLibrary` で読み、こちらで書いた C の口だけで呼ぶ。ゲストの kext と Metal の bundle は別のプログラムとしてゲストに入れる |
@@ -50,7 +51,8 @@ ydkd-xnu.exe はネットワークのために、MSYS2 (UCRT64) の次の DLL �
 
 ## 利用者が自分で用意するもの
 
-macOS の Recovery のイメージ、KDK (Kernel Debug Kit) の kext (AMFI、Sandbox、Quarantine など)、SMC の鍵、機種の情報。
+macOS の Recovery のイメージ、KDK (Kernel Debug Kit) の kext (AMFI、Sandbox、Quarantine、IOAudioFamily など)、SMC の鍵、機種の情報。
+ARM64 で使う Apple Silicon 用の共有キャッシュと、macOS 27 の IPSW も同じ (`tools/aea` のツールで、利用者が Apple のサーバーから取る)。
 どれも Apple のもので、このリポジトリには入れず、配らない。macOS そのものは、ゲストの中で動かした Recovery の
 インストーラーが Apple のサーバーから落として入れる。macOS を Apple 以外の機械で動かすことは、macOS の使用許諾の
 外にあたる場合がある。使う人が自分で確かめること。

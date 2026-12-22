@@ -10,7 +10,7 @@ Windows (ふつうのユーザーモード)
  ├─ ydkd-xnu.exe
  │    ├─ XNU (xnu.dylib。arch 層を含む)。XNU の CPU 1 個を Windows のスレッド 1 本が受け持つ
  │    ├─ kext (KDK の Apple の kext と、自前の kext)
- │    ├─ 真似る装置 (ディスク、画面、キーボードとマウス、ネットワーク、SMC、NVRAM、GPU、共有のフォルダ、クリップボード)
+ │    ├─ 真似る装置 (ディスク、画面、キーボードとマウス、音、ネットワーク、SMC、NVRAM、GPU、共有のフォルダ、クリップボード)
  │    └─ reims-vgpu の DLL (GPU。ゲストの Metal を Vulkan で描く)
  ├─ ydkproc.exe    macOS のプロセス 1 つ (launchd など)
  ├─ ydkproc.exe    macOS のプロセス 1 つ (WindowServer など)
@@ -125,7 +125,7 @@ XNU に渡す。
 起動時の kext は、本物の Intel の Mac でブートローダーが渡すのと同じ形で XNU に渡す。
 
 - Kernel Debug Kit (KDK) の出来合いの kext (apfs、AppleSMC、Dont Steal Mac OS X (DSMOS)、IOGraphicsFamily、
-  IONetworkingFamily など) は書き換えずに使う。AMFI、Sandbox、AppleMatch、Quarantine も KDK のものをそのまま渡す
+  IONetworkingFamily、IOAudioFamily など) は書き換えずに使う。AMFI、Sandbox、AppleMatch、Quarantine も KDK のものをそのまま渡す
   (`tools/mkseckexts.sh` で取り出す)
 - hfs、IOPCIFamily、IOStorageFamily、libpthread の kext は、Apple の公開ソース (`*_TAG` の版) から作る
 - GPU の ReimsGraphics.kext は、reims-vgpu から Mac で作る
@@ -137,6 +137,7 @@ XNU に渡す。
 | ydkdisplay | 起動の画面 (framebuffer) を IOGraphicsFamily の IOBootFramebuffer で見せる。GPU のある起動では出さない |
 | ydkhid | 窓のキーボードとマウスを、USB の HID の機器と同じく IOHIDFamily の IOHIDDevice として見せる |
 | ydkethernet | libslirp とフレームを交換する内蔵の Ethernet。configd が en0 と名付ける |
+| ydkaudio | IOAudioFamily の装置 (48 kHz、2 チャンネル) として音の出力とマイクを見せる。実際に鳴らすのは ydkd-xnu (WASAPI) |
 | ydksmc | Intel の Mac の SMC の装置 (ACPI) を出す。本物の AppleSMC.kext がこれに合わせて起動し、鍵の読み書きには ydkd-xnu が答える |
 | ydkpci | GPU の装置 (reims-graphics、PCI 1234:5247) を、IOPCIFamily の上の偽の bridge と nub として見せる。ReimsGraphics.kext がここに付く |
 | ydkaksdeps | KDK の AppleKeyStore.kext などが依存する AMFI と AppleUSBTDM と同じ bundle id の library kext (署名の確かめはしない)。KDK の AMFI をロードする時は AppleUSBTDM の分だけを渡す |
@@ -169,13 +170,15 @@ XNU に渡す。
 | src/xnu-arch | XNU の arch 層 (ファイルシステム ydkhost、KDK の kext をロードしない時の MAC の方針 macf_ydk.c なども) |
 | src/kexts | 自前の kext |
 | src/core、src/darwin | 共通の部品 (x86 の命令のデコーダー、syscall の書き換え) と、初期の実験 (偽のカーネルで静的な Mach-O を動かす ydkxrun.exe) |
-| src/a64 | arm64 の命令のインタプリタ (作りかけ。ydkproc.exe に入っていて、起動の引数 `ydk_a64=1` で名指しした静的な実行ファイルだけを動かす) |
+| src/a64 | arm64 の命令のインタプリタと JIT (試験中。ydkproc.exe に入る) と、共有キャッシュを先に変換するツール a64aot |
 | patches/xnu | XNU へのパッチ (APSL 2.0) |
 | patches/reims-vgpu | reims-vgpu へのパッチ (LGPL-3.0-or-later) |
 | tools/wsl | WSL2 の中のビルドのスクリプト (XNU、arch 層、kext、ユーザーランド、LLVM のパス) |
 | tools/mac | Mac で動かすスクリプト (iig の出力、reims-vgpu のゲストの kext と bundle、GPU の bundle の署名、機種の情報の集め) |
 | tools/reims | reims-vgpu のホストの DLL を作るスクリプト |
 | tools/guest | ゲストに入れるもの (クリップボードの agent の ydkclip) |
+| tools/aea | Apple Silicon 用の共有キャッシュと macOS 27 の IPSW を取り出し、起動するディスクを作るツール (試験中の ARM64 で使う) |
+| tools/dsc、tools/a64 | 共有キャッシュと、変換したコードを調べるツール |
 | tools/play | 起動のスクリプト play.ps1 (Recovery とインストールの段) と、起動の一式の説明 |
 | tools/perf | 速さを測るツール (本物の Mac でも動かして比べる) |
 | tools/userland | busybox と musl を XNU 向けに作るための差分と設定 (試験用) |
