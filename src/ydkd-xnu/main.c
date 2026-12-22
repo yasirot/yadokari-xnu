@@ -578,6 +578,44 @@ static int emulate_cr_invlpg(CONTEXT *c, const uint8_t *ip)
 	return 0;
 }
 
+/*
+ * ヒープの破壊 (0xc0000374) の時だけ: ntdll が例外に付けるもの (HEAP_FAILURE_INFORMATION: 種類、ヒープ、塊、前後の塊、見つけた時の
+ * 呼び出しの列) と、今の呼び出しの列を、モジュール + ずれで出す。壊した所ではなく、見つけた所と壊れた塊が分かる。確保はしない。
+ * ずれは addr2line -e ydkd-xnu.exe (image base を足す) で引く
+ */
+static void heap_where(const char *what, unsigned k, uint64_t v)
+{
+	HMODULE m = NULL;
+	char path[MAX_PATH] = "";
+	if (v > 0x10000 && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(uintptr_t)v, &m) && m)
+		GetModuleFileNameA(m, path, sizeof path - 1);
+	const char *b = strrchr(path, '\\');
+	if (m)
+		log_line("ヒープ: %s[%u] %#llx = %s+%#llx", what, k, (unsigned long long)v, b ? b + 1 : path, (unsigned long long)(v - (uint64_t)(uintptr_t)m));
+	else if (v)
+		log_line("ヒープ: %s[%u] %#llx", what, k, (unsigned long long)v);
+}
+static void heap_report(const EXCEPTION_RECORD *er)
+{
+	uint64_t q[46];
+	SIZE_T got = 0;
+	if (er->NumberParameters >= 1 && ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)er->ExceptionInformation[0], q, sizeof q, &got) && got == sizeof q) {
+		log_line("ヒープ: 版 %u、大きさ %u、種類 %u", (unsigned)q[0], (unsigned)(q[0] >> 32), (unsigned)q[1]);
+		for (unsigned k = 2; k < 46; k++)
+			heap_where("知らせ", k, q[k]);
+		/* 壊れた塊の前後 (塊の番地は 3 つ目) */
+		uint64_t d[24];
+		if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)(q[3] - 64), d, sizeof d, &got) && got == sizeof d)
+			for (unsigned k = 0; k < 24; k += 4)
+				log_line("ヒープ: 塊%+d: %016llx %016llx %016llx %016llx", (int)k * 8 - 64, (unsigned long long)d[k], (unsigned long long)d[k + 1],
+					 (unsigned long long)d[k + 2], (unsigned long long)d[k + 3]);
+	}
+	void *fr[40];
+	unsigned n = RtlCaptureStackBackTrace(0, 40, fr, NULL);
+	for (unsigned k = 0; k < n; k++)
+		heap_where("鎖", k, (uint64_t)(uintptr_t)fr[k]);
+}
+
 /* YDK_PROFILE: 例外の処理に来た XNU の命令の番地ごとの回数 */
 #define VEH_PROF_MAX 512
 static const uint8_t *veh_prof_ip[VEH_PROF_MAX];
@@ -845,6 +883,8 @@ static LONG veh_body(EXCEPTION_POINTERS *ep)
 			 (unsigned long long)c->Rip, describe_ip((const uint8_t *)c->Rip, where, sizeof where),
 			 (unsigned long long)(er->NumberParameters >= 2 ? er->ExceptionInformation[1] : 0));
 		print_callers(c);
+		if (er->ExceptionCode == 0xc0000374)
+			heap_report(er);
 		host_exit(4);
 	}
 	return EXCEPTION_CONTINUE_SEARCH;
@@ -2084,6 +2124,7 @@ static void veh_trampoline(void *p)
 	struct veh_call *v = p;
 	v->ret = veh_body(v->ep);
 }
+
 
 static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
 {

@@ -23,8 +23,12 @@ int ydk_a64_try_ulock(int idx, const struct ydk_uregs *q, struct ydk_uregs *out)
 void ydk_a64_fill(int idx, struct ydk_uregs *r, const void *context);
 /* main.c の VEH から: 印の付いた番地 (TBI) の #GP なら、続けられる形に CONTEXT を直して 1 */
 int ydk_a64_tbi(int idx, void *context);
+void ydk_a64_gp_report(int idx, const void *context);
 /* 同じく、特権命令の例外か #GP: 変換したコードが特権命令で知らせた所 (jit.h の a64_jit_priv。戻り番地の積みすぎ、捨てたコードへの戻り) なら、続けられる形に直して 1 */
 int ydk_a64_priv(int idx, void *context);
+/* src/a64/aot.c: 共有の変換のファイルの、まだ写していない区画に触れたのなら、写して 1 */
+int a64_view_fault(uint64_t addr);
+void a64_view_lazy(int on); /* 1: 共有の変換のファイルを、触った 2 MB の区画だけ写す */
 int ydk_a64_resume(int idx);
 /* インタプリタのスタックへ移って走る。first: 枠のレジスタから新しいスレッドを始める。0: 受けたシグナルから。戻らない */
 void __attribute__((noreturn)) ydk_a64_enter(int idx, uint64_t hstack, int first);

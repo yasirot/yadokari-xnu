@@ -8,6 +8,8 @@
 # -Ipsw <版かフォルダ>: IPSW から作ったディスク (tools/aea/ipsw-mkdisk.ps1) をフル ARM64 で起こす。例: -Ipsw 27.3。
 #   版だけなら download\macos-image.txt のイメージと同じフォルダの ipsw-<版>。要る設定は meta.json の版で決める (下の Get-IpswPlan)。
 #   -PrintArgs と合わせると、起こさずに行を見られる
+#   27 以上は、変換した共有キャッシュ (tools\aea\ipsw-aot.ps1) があれば全部のプロセスで 1 つ使う (メモリが減る)。落ち方が残っているので
+#   (decisions-2026-12-22 の 5)、おかしければ -NoShareAot で切る
 # イメージは -Image、無ければ download\macos-image.txt の 1 行目、それも無ければ download\work\target.img。NVRAM は -Nvram、
 # 無ければ <イメージ>.nvram (既定のイメージで download\work\nvram-stage3.bin があればそれ。前からの形)。
 # -NoGuard でなければ、見張り (exp/stage3/hostsample.ps1) がホストのコミットの残りを見て、2 GB を切ったらゲストに
@@ -19,7 +21,7 @@ param([string]$Image = '', [string]$Nvram = '', [int]$Cpus = 0, [int]$Mem = 0, [
 	[string]$BootArgs = '', [switch]$NoRestart, [switch]$NoClipboard, [switch]$RealGraft, [switch]$FakeGraft, [switch]$RealAmfi, [switch]$FakeAmfi,
 	[switch]$RealSandbox, [switch]$FakeSandbox, [string]$Share = '', [string]$ShareName = '', [switch]$ShareWrite, [switch]$ShareDrives,
 	[string]$ShareDrivesSkip = '', [string]$ShareDrivesWrite = '', [switch]$ShareLocal, [switch]$ShareNetwork, [switch]$PrintArgs,
-	[switch]$Launcher, [switch]$Arm64, [switch]$Arm64Full, [string]$Ipsw = '')
+	[switch]$Launcher, [switch]$Arm64, [switch]$Arm64Full, [string]$Ipsw = '', [switch]$NoShareAot)
 # -RealGraft、-RealAmfi、-RealSandbox、-ShareLocal は前の呼び方のために受けるだけ (今は既定)
 $ErrorActionPreference = 'Stop'
 # 相対のパスは呼んだ所から見る (下でリポジトリの直下に移る前に解く)
@@ -44,8 +46,16 @@ function Get-IpswPlan([string]$where) {
 	$ver = (Get-Content (Join-Path $dir 'meta.json') -Raw | ConvertFrom-Json).version
 	$plan = @{ Dir = $dir; Version = $ver; Env = @("YDK_A64_AOT=$dir\jit.aot"); BootArgs = ''; KextDir = ''; Kernel = '' }
 	if (([version]$ver).Major -ge 27) {
-		# 影、カーネルの側の時刻の直し、direct map は macOS 26 の表しか知らないので切る。ydkproc の時刻の直しは 27 の表がある (tbfix.h)
-		$plan.Env += 'YDK_A64_DSC=0', 'YDK_A64_SHADOW=0', 'YDK_A64_TBFIX=1'
+		# 影とカーネルの側の時刻の直しは macOS 26 の表しか知らないので切る。ydkproc の時刻の直しは 27 の表がある (tbfix.h)
+		$plan.Env += 'YDK_A64_SHADOW=0', 'YDK_A64_TBFIX=1'
+		# 変換した共有キャッシュ (direct map。tools\aea\ipsw-aot.ps1 が作る) があれば、全部のプロセスで 1 つ使う。無いか -NoShareAot なら切る
+		# (プロセスごとに写しを持つので、1 プロセス 50 MB ほど多く使う)。play-a64 の ydkproc の版と、キャッシュの UUID が合うものだけ
+		$root = Join-Path (Get-Location) "build\aot\ipsw-$ver"
+		$b = [byte[]]::new(16); $fs = [IO.File]::OpenRead((Join-Path $dir 'arm64\dyld_shared_cache_arm64e'))
+		try { $null = $fs.Seek(0x58, 'Begin'); $null = $fs.Read($b, 0, 16) } finally { $fs.Dispose() }
+		$vdir = if (Test-Path 'build\play-a64\a64aot.exe') { & 'build\play-a64\a64aot.exe' --root $root where | Select-Object -Last 1 } else { '' }
+		$dm = if ($vdir) { Join-Path $vdir ((-join ($b | ForEach-Object { $_.ToString('x2') })) + '.dmaot') } else { '' }
+		if (-not $NoShareAot -and $dm -and (Test-Path $dm)) { $plan.Env += "YDK_A64_AOTROOT=$root" } else { $plan.Env += 'YDK_A64_DSC=0' }
 		$plan.BootArgs = 'ydk_a64_ok=* ydk_a64_shadow=0 ydk_a64_tbfix_k=0'
 		# TimeSync 系の kext (無いと WindowServer の待つ clocksyncd が進まない)
 		$plan.KextDir = Join-Path (Get-Location) 'download\work\kdk26-ts'
@@ -81,7 +91,7 @@ if ($Ipsw) {
 	$env:YDK_A64_DIR = Join-Path $ipswPlan.Dir 'arm64'
 	$BootArgs = "$($ipswPlan.BootArgs) $BootArgs".Trim()
 	if ($Cpus -eq 0 -and $ipswPlan.Kernel) { $Cpus = 6 } # 27 をデスクトップまで動かして確かめた数 (-Cpus で変えられる)
-	Write-Host "macOS $($ipswPlan.Version) (IPSW): $($ipswPlan.Dir)"
+	Write-Host "macOS $($ipswPlan.Version) (IPSW): $($ipswPlan.Dir)、変換したコードの共有 $(if ($ipswPlan.Env -match 'AOTROOT') { 'あり' } else { 'なし' })"
 }
 $cli = (Join-Path (Get-Location) 'build\ydkmac-cli.exe')
 if (-not (Test-Path $cli)) { throw "$cli が無い (pwsh -File tools\build.ps1 build/ydkmac-cli.exe で組む)" }

@@ -347,13 +347,18 @@ struct gsv_ent {
 };
 static struct gsv_ent *gsv_tab;
 static uint8_t *gsv_arena;
-static LONG gsv_used;
+static LONG gsv_used, gsv_commit; /* gsv_commit: 前半のうちコミットした長さ */
+static volatile LONG gsv_on;       /* 1: 表をコミットした */
 static SRWLOCK gsv_lock = SRWLOCK_INIT;
 
+/*
+ * 番地だけを取り、コミットは使う時に (2026-12-22)。前は 2.5 MB + 0.6 MB を全部のプロセスで初めから確保していたが、arm64 のプロセスは使わない。
+ * 前半は gs_veh が 64 KB ずつ、後ろ半分は ydkd-xnu が書く時に (uproc.c の gsd_stub)
+ */
 /* 置き場は 2 倍取り、後ろ半分をデバッガーの口の ydkd-xnu に渡す (sh->gs_arena。ready の前に取る) */
 static void gsv_init(void)
 {
-	gsv_arena = VirtualAlloc(NULL, 2 * GSV_ARENA, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+	gsv_arena = VirtualAlloc(NULL, 2 * GSV_ARENA, MEM_RESERVE, PAGE_EXECUTE_READWRITE);
 	if (!gsv_arena)
 		return;
 	sh->gs_arena = (uint64_t)(uintptr_t)(gsv_arena + GSV_ARENA);
@@ -361,7 +366,7 @@ static void gsv_init(void)
 	const char *e = getenv("YDK_GS_VEH");
 	if (e && *e == '0')
 		return;
-	gsv_tab = VirtualAlloc(NULL, sizeof(struct gsv_ent) * GSV_N, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+	gsv_tab = VirtualAlloc(NULL, sizeof(struct gsv_ent) * GSV_N, MEM_RESERVE, PAGE_READWRITE);
 }
 
 /* rip の int3 が %gs の命令の書き換えなら、トランポリンへ向けて 1。違えば 0 (カーネルに渡す) */
@@ -384,6 +389,14 @@ static int gs_veh(CONTEXT *c)
 	p[15] = 0;
 	if (p[0] != 0xcc)
 		return 0;
+	if (!gsv_on) {
+		AcquireSRWLockExclusive(&gsv_lock);
+		if (!gsv_on && VirtualAlloc(gsv_tab, sizeof(struct gsv_ent) * GSV_N, MEM_COMMIT, PAGE_READWRITE))
+			InterlockedExchange(&gsv_on, 1);
+		ReleaseSRWLockExclusive(&gsv_lock);
+		if (!gsv_on)
+			return 0;
+	}
 	p[0] = 0x65;
 	/* sidt (0F 01 /1) の 0F を int3 にしたもの: カーネルが真似る (65 01 /1 の add と見分けられないので先に除く) */
 	if (p[1] == 0x01 && (p[2] >> 6) != 3 && ((p[2] >> 3) & 7) == 1)
@@ -430,7 +443,12 @@ static int gs_veh(CONTEXT *c)
 			break;
 		}
 	}
-	if (!stub && slot && gsv_used + GSV_STUB <= GSV_ARENA) {
+	if (!stub && slot && gsv_used + GSV_STUB <= GSV_ARENA && gsv_used + GSV_STUB > gsv_commit) {
+		const LONG k = GSV_ARENA - gsv_commit < 0x10000 ? GSV_ARENA - gsv_commit : 0x10000;
+		if (VirtualAlloc(gsv_arena + gsv_commit, (SIZE_T)k, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
+			gsv_commit += k;
+	}
+	if (!stub && slot && gsv_used + GSV_STUB <= gsv_commit) {
 		stub = gsv_arena + gsv_used;
 		gsv_used += GSV_STUB;
 		memcpy(stub, t, (size_t)sz);
@@ -449,6 +467,10 @@ static int gs_veh(CONTEXT *c)
 
 static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
 {
+	/* 共有の変換のファイルの、まだ写していない区画 (ゲストのフォルトではない。どのスレッドでも、この handler の中で触れた時も) */
+	if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[0] != 1 &&
+	    a64_view_fault(ep->ExceptionRecord->ExceptionInformation[1]))
+		return EXCEPTION_CONTINUE_EXECUTION;
 	int idx = (int)(intptr_t)TlsGetValue(tls_slot);
 	if (idx <= 0 || idx >= YDK_USLOTS)
 		return EXCEPTION_CONTINUE_SEARCH; /* ゲストのスレッドではない */
@@ -489,8 +511,11 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
 		uint64_t err = T_PF_USER | (kind == 1 ? T_PF_WRITE : 0) | (kind == 8 ? T_PF_EXECUTE : 0);
 		if (addr == UINT64_MAX && sh->a64 && ha64[idx] && (ydk_a64_priv(idx, c) || ydk_a64_tbi(idx, c)))
 			; /* arm64 の変換したコードの中の印 (下の特権命令と同じ。Windows がどちらの例外で渡しても受ける) か、印の付いた番地 */
-		else if (addr == UINT64_MAX)
+		else if (addr == UINT64_MAX) {
+			if (sh->a64 && ha64[idx])
+				ydk_a64_gp_report(idx, c);
 			trap_to_kernel(idx, c, YDK_UEV_EXCEPTION, T_GENERAL_PROTECTION, 0, 0);
+		}
 		else
 			trap_to_kernel(idx, c, YDK_UEV_FAULT, 0, addr, err);
 		return EXCEPTION_CONTINUE_EXECUTION;
@@ -518,6 +543,8 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
 	case EXCEPTION_PRIV_INSTRUCTION:
 		if (sh->a64 && ha64[idx] && ydk_a64_priv(idx, c))
 			return EXCEPTION_CONTINUE_EXECUTION; /* arm64 の変換したコードの中の印 (ゲストの例外ではない) */
+		if (sh->a64 && ha64[idx])
+			ydk_a64_gp_report(idx, c);
 		trap_to_kernel(idx, c, YDK_UEV_EXCEPTION, T_GENERAL_PROTECTION, 0, 0);
 		return EXCEPTION_CONTINUE_EXECUTION;
 	default: {

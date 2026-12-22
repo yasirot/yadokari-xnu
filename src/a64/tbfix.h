@@ -72,7 +72,7 @@ static const struct tb_fix tb_fixes[] = { /* 番地の順 (同じページのも
 
 /*
  * macOS 27.3 (26C62、IPSW) の arm64e のキャッシュの表。UUID で選ぶ (tb_fixes とは混ぜない: 26 の側は「表の全部が当たったか」で見ているので)。
- * 使うのは ydkproc の tb_fix だけ。arch 層 (ydk_a64_tbfix_k)、ydkd-xnu の影、aottool の direct map はまだ 26 の表しか知らないので、
+ * 使うのは ydkproc の tb_fix と aottool の direct map (下の tb_table)。arch 層 (ydk_a64_tbfix_k) と ydkd-xnu の影はまだ 26 の表しか知らないので、
  * 27.3 は影も tbfix_k も切って動かす。オーディオの定数は 27.3 の番地を調べただけで、まだ入れていない (internal/todo/todo.md)
  */
 static const uint8_t tb_uuid_26C62[16] __attribute__((unused)) = {0xe5, 0xc0, 0x38, 0xad, 0x82, 0x0a, 0x3c, 0xd0, 0xb4, 0xac, 0x96, 0x28, 0x03, 0xb1, 0xed, 0xb0};
@@ -80,5 +80,17 @@ static const struct tb_fix tb_fixes_26C62[] __attribute__((unused)) = {
 	/* 命令の並びは 25G342 と同じで、番地だけ違う。b の先は 0x1846aeb4c (cmp w5, #3) */
 	{0x1846aec3cull, 4, {0x54fff928, 0xb200f3e9, 0xeb09011f, 0x540006a3}, {0x54fff928, 0xaa0803f5, 0x17ffffc2, 0x540006a3}, "swift_dispatchEnqueueWithDeadline"},
 };
+
+/* 共有キャッシュの UUID (本体のファイルの 0x58) から表を選ぶ */
+__attribute__((unused)) static const struct tb_fix *tb_table(const uint8_t *uuid, unsigned *n)
+{
+	for (int k = 0; k < 16; k++)
+		if (uuid[k] != tb_uuid_26C62[k]) {
+			*n = sizeof(tb_fixes) / sizeof(tb_fixes[0]);
+			return tb_fixes;
+		}
+	*n = sizeof(tb_fixes_26C62) / sizeof(tb_fixes_26C62[0]);
+	return tb_fixes_26C62;
+}
 
 #endif

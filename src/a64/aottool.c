@@ -29,6 +29,7 @@ struct range {
 	const u8 *p; /* 読み込んだ中身 */
 };
 static struct range maps[256], code[4096];
+static u8 mapx[256]; /* maps が実行できるか (共有キャッシュの時だけ) */
 static int nmaps, ncode, bench;
 static const char *dsc_out; /* build-dsc / build-dmap: 置き場のディレクトリ */
 static int dmap_mode;       /* 1: build-dmap (direct map 用の .dmaot を作る) */
@@ -880,13 +881,50 @@ static void do_bin_dmap(const char *path)
 struct dsc_img {
 	u64 mh_va, text_va;
 	const char *nm;
+	u64 size; /* mh_va が 0 (イメージの外のコード) の時だけ */
 };
 static int cmp_img(const void *a, const void *b)
 {
 	const struct dsc_img *x = a, *y = b;
 	return x->text_va < y->text_va ? -1 : x->text_va > y->text_va;
 }
-static void do_dsc(const char *dir, char **pat, int npat)
+/*
+ * イメージの外のコード (2026-12-22)。macOS 27 の共有キャッシュは、ほかのライブラリへのスタブ (__auth_stubs) と、セレクターごとの中継
+ * (adrp x1; add x1; b _objc_msgSend) をイメージから外し、組の終わりや小さな組 (.02、.04 …) にまとめている。どのイメージの見出しにも載っていないので、
+ * 「入れるイメージの分岐の先で、実行できて、どのイメージのものでもないページ」を集め、続いたページを 1 つのイメージとみなして変換する。
+ * 外すイメージ (! の形) のページは集めない (hole_skip)。スタブと言い切れないので、フラグは要る側に倒す (nstubs = 0、nfs = 0)
+ */
+static u8 *hole, *hole_skip;
+static int hole_in(u64 pc)
+{
+	if (pc < dm_base || (pc & 3))
+		return 0;
+	const u64 pg = (pc - dm_base) >> 12;
+	if (pg >= dm_npages || dm_dense[pg] || (hole_skip[pg >> 3] >> (pg & 7) & 1))
+		return 0;
+	for (int k = 0; k < nmaps; k++)
+		if (pc - maps[k].va < maps[k].size)
+			return mapx[k];
+	return 0;
+}
+static void hole_mark(u64 pc, int flags)
+{
+	(void)flags;
+	if (hole_in(pc))
+		hole[(pc - dm_base) >> 15] |= (u8)(1u << ((pc - dm_base) >> 12 & 7));
+}
+/* im のコードの範囲を code[] に */
+static int img_code(const struct dsc_img *im)
+{
+	ncode = nstubs = 0;
+	if (im->mh_va)
+		return add_macho(at(im->mh_va, 4096), NULL, 0);
+	nfs = 0;
+	const u8 *p = at(im->text_va, im->size);
+	if (p)
+		code[ncode++] = (struct range){im->text_va, im->size, p};
+	return ncode;
+}static void do_dsc(const char *dir, char **pat, int npat)
 {
 	WIN32_FIND_DATAA fd;
 	char path[1024];
@@ -916,6 +954,7 @@ static void do_dsc(const char *dir, char **pat, int npat)
 		for (u32 k = 0; k < mc && nmaps < 256; k++) {
 			u64 v[3];
 			memcpy(v, p + mo + 32 * k, 24);
+			mapx[nmaps] = p[mo + 32 * k + 28] >> 2 & 1; /* initProt の実行のビット */
 			maps[nmaps++] = (struct range){v[0], v[1], p + v[2]};
 			top = v[0] + v[1] > top ? v[0] + v[1] : top;
 		}
@@ -951,17 +990,23 @@ static void do_dsc(const char *dir, char **pat, int npat)
 		 * これにより、ページ境界を共有するイメージやライブラリ間の直接分岐も安全に事前結合でき、分岐距離も ±2 GB 以内に収まる
 		 */
 		struct dsc_img *imgs = malloc((size_t)ic * sizeof *imgs);
-		u32 nimg = 0;
+		u32 nimg = 0, nskip = 0;
+		u64 *skips = malloc((size_t)ic * sizeof *skips);
 		for (u32 k = 0; k < ic; k++) {
 			u64 a;
 			u32 po;
 			memcpy(&a, mainf + io + 32 * k, 8);
 			memcpy(&po, mainf + io + 32 * k + 24, 4);
 			const char *nm = (const char *)mainf + po;
-			int hit = 0;
+			int hit = 0, skip = 0; /* 「!」で始まるものは外す (例 !/System/iOSSupport/) */
 			for (int q = 0; q < npat; q++)
-				hit |= strstr(nm, pat[q]) != NULL;
-			const u8 *mh = hit ? at(a, 4096) : NULL;
+				if (pat[q][0] == '!')
+					skip |= strstr(nm, pat[q] + 1) != NULL;
+				else
+					hit |= strstr(nm, pat[q]) != NULL;
+			if (skip && nskip < ic)
+				skips[nskip++] = a;
+			const u8 *mh = hit && !skip ? at(a, 4096) : NULL;
 			if (!mh)
 				continue;
 			ncode = nstubs = 0;
@@ -984,28 +1029,86 @@ static void do_dsc(const char *dir, char **pat, int npat)
 		}
 		/* TBFIX 対象のページ (コードページ 5 枚 + 定数) を除外し、通常 JIT 側へ逃がす */
 		u32 ntbfix = 0;
-		for (size_t i = 0; i < sizeof tb_fixes / sizeof *tb_fixes; i++) {
-			u64 va = tb_fixes[i].va;
-			const u8 *p = at(va, 4ull * tb_fixes[i].n);
-			if (p && !memcmp(p, tb_fixes[i].old, 4ull * tb_fixes[i].n) && va >= dm_base && ((va - dm_base) >> 12) < dm_npages) {
+		unsigned nfix;
+		const struct tb_fix *fix = tb_table(mainf + 0x58, &nfix);
+		for (unsigned i = 0; i < nfix; i++) {
+			u64 va = fix[i].va;
+			const u8 *p = at(va, 4ull * fix[i].n);
+			if (p && !memcmp(p, fix[i].old, 4ull * fix[i].n) && va >= dm_base && ((va - dm_base) >> 12) < dm_npages) {
 				u64 pg = (va - dm_base) >> 12;
 				if (dm_dense[pg] != 0xffffffffu)
 					dm_dense[pg] = 0xffffffffu, ntbfix++;
 			}
 		}
+		/* 不具合の場所を絞る時: YDK_AOT_PAGES=<から>-<まで> で、下で数えた順のこの範囲のページだけを入れる (ほかは普段の変換になる) */
+		u32 pglo = 0, pghi = 0xffffffffu, pgn = 0;
+		const char *pge = getenv("YDK_AOT_PAGES");
+		if (pge && strchr(pge, '-'))
+			pglo = (u32)strtoul(pge, NULL, 0), pghi = (u32)strtoul(strchr(pge, '-') + 1, NULL, 0);
 		/* Pass 0a: 対象コードページへ密な番号を振る */
 		for (u32 k = 0; k < nimg; k++) {
-			ncode = nstubs = 0;
-			add_macho(at(imgs[k].mh_va, 4096), NULL, 0);
+			img_code(&imgs[k]);
 			for (int c = 0; c < ncode; c++)
 				for (u64 pb = code[c].va & ~0xfffull; pb < code[c].va + code[c].size; pb += 4096) {
 					if (pb < dm_base || !at(pb, 4096))
 						continue;
 					u64 pg = (pb - dm_base) >> 12;
-					if (pg < dm_npages && !dm_dense[pg])
-						dm_dense[pg] = ++dm_ndense;
+					if (pg < dm_npages && !dm_dense[pg]) {
+						if (pgn >= pglo && pgn < pghi)
+							dm_dense[pg] = ++dm_ndense;
+						else
+							dm_dense[pg] = 0xffffffffu;
+						if (pge && pgn >= pglo && pgn < pghi && pghi - pglo <= 8)
+							printf("a64dmap: ページ %u = %#llx\n", pgn, (unsigned long long)pb);
+						pgn++;
+					}
 				}
 		}
+		/* イメージの外のコード: 分岐の先を集めて、続いたページごとにイメージとして足す */
+		hole = VirtualAlloc(NULL, dm_npages / 8 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+		hole_skip = VirtualAlloc(NULL, dm_npages / 8 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+		if (!hole || !hole_skip || !skips) {
+			fprintf(stderr, "イメージの外のコードの表を確保できない\n");
+			exit(1);
+		}
+		for (u32 k = 0; k < nskip; k++) {
+			ncode = nstubs = 0;
+			const u8 *mh = at(skips[k], 4096);
+			if (!mh || add_macho(mh, NULL, 0) <= 0)
+				continue;
+			for (int c = 0; c < ncode; c++)
+				for (u64 pg = (code[c].va - dm_base) >> 12; pg <= (code[c].va + code[c].size - 1 - dm_base) >> 12 && pg < dm_npages; pg++)
+					hole_skip[pg >> 3] |= (u8)(1u << (pg & 7));
+		}
+		free(skips);
+		for (u32 k = 0; k < nimg; k++) {
+			img_code(&imgs[k]);
+			for (int c = 0; c < ncode; c++)
+				a64_jit_scan_ex(code[c].p, code[c].va, code[c].size, hole_mark, hole_in);
+		}
+		u32 nhole = 0, nrun = 0;
+		for (u64 pg = 0; pg < dm_npages && !pge; pg++) {
+			if (!(hole[pg >> 3] >> (pg & 7) & 1))
+				continue;
+			u64 e = pg;
+			while (e < dm_npages && (hole[e >> 3] >> (e & 7) & 1) && at(dm_base + (pg << 12), (e - pg + 1) << 12))
+				dm_dense[e++] = ++dm_ndense;
+			if (e == pg)
+				continue;
+			struct dsc_img *ni = realloc(imgs, ((size_t)nimg + 1) * sizeof *imgs);
+			if (!ni) {
+				fprintf(stderr, "イメージの表を確保できない\n");
+				exit(1);
+			}
+			imgs = ni;
+			imgs[nimg++] = (struct dsc_img){.mh_va = 0, .text_va = dm_base + (pg << 12), .nm = "(イメージの外)", .size = (e - pg) << 12};
+			nhole += (u32)(e - pg), nrun++;
+			pg = e - 1;
+		}
+		qsort(imgs, nimg, sizeof *imgs, cmp_img);
+		printf("a64dmap: イメージの外のコード %u ページ (%u か所)\n", nhole, nrun);
+		VirtualFree(hole, 0, MEM_RELEASE);
+		VirtualFree(hole_skip, 0, MEM_RELEASE);
 		dm_bits = VirtualAlloc(NULL, (size_t)dm_ndense * 128 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 		dm_calls = VirtualAlloc(NULL, (size_t)dm_ndense * 128 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 		dm_ext = VirtualAlloc(NULL, (size_t)dm_ndense * 128 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -1016,8 +1119,7 @@ static void do_dsc(const char *dir, char **pat, int npat)
 		}
 		/* Pass 0b: 全体で入口と BL 先を集める */
 		for (u32 k = 0; k < nimg; k++) {
-			ncode = nstubs = 0;
-			add_macho(at(imgs[k].mh_va, 4096), NULL, 0);
+			img_code(&imgs[k]);
 			for (int c = 0; c < ncode; c++)
 				a64_jit_scan_ex(code[c].p, code[c].va, code[c].size, dm_mark, dm_in_code);
 		}
@@ -1025,8 +1127,7 @@ static void do_dsc(const char *dir, char **pat, int npat)
 		fflush(stdout);
 		/* Pass 1: VA 順にライブラリを変換して書き出す */
 		for (u32 k = 0; k < nimg; k++) {
-			ncode = nstubs = 0;
-			if (add_macho(at(imgs[k].mh_va, 4096), NULL, 0) <= 0)
+			if (img_code(&imgs[k]) <= 0)
 				continue;
 			u64 p0 = total_pages;
 			run();

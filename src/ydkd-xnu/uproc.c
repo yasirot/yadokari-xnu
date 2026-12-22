@@ -126,6 +126,12 @@ struct uproc {
 	/* この ydkproc の枠を取る / 止める / 捨てる (新しいスレッド、ustop、uthread_exit) を 1 つずつにする */
 	CRITICAL_SECTION cs;
 	/*
+	 * 置いたページの帳簿 (下の mapped、ph、ph64、hv) と、その番地のビューの置き外し。umap / uunmap / uprotect / 影の置き直しの全体で持つ
+	 * (入れ子に入れる)。同じ ydkproc の umap が 2 つの CPU から同時に来ることがあり (12-22 の起動で
+	 * ログイン前だけで 5 回以上)、錠が無いと 2 つが同時に表を広げ得る (ps_grow の free で ydkd-xnu が 0xc0000374 で 2 回終わった)。順番は map_cs → sv_lock。持ったまま裏のスレッドを待たない (uproc_async_drain は取る前に)
+	 */
+	CRITICAL_SECTION map_cs;
+	/*
 	 * デバッガーの口のトラップで止めた時のスレッドの本当のレジスタ (CONTEXT の汎用のレジスタ、rip、rflags)。再開の
 	 * レジスタがこれと同じなら (ページフォルトの多く) SetThreadContext を省く
 	 */
@@ -1163,6 +1169,9 @@ static uint64_t gs_dbg_stub(struct uproc *u, uint64_t site, int dr)
 	if (u->gsd_used + GSD_STUB > u->sh->gs_arena_size)
 		return 0;
 	uint64_t stub = u->sh->gs_arena + u->gsd_used;
+	/* 置き場は番地だけ取ってある (src/ydkproc/main.c の gsv_init)。コミット済みの所に重ねてもよい */
+	if (!VirtualAllocEx(u->proc, (void *)(uintptr_t)stub, GSD_STUB, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
+		return 0;
 	if (!WriteProcessMemory(u->proc, (void *)(uintptr_t)stub, t, sz, &w) || w != sz)
 		return 0;
 	FlushInstructionCache(u->proc, (void *)(uintptr_t)stub, sz);
@@ -2475,6 +2484,7 @@ static int32_t create_one(int final_state, int use_dbg)
 	struct uproc *u = &up[id];
 	memset(u, 0, sizeof *u);
 	InitializeCriticalSection(&u->cs);
+	InitializeCriticalSection(&u->map_cs);
 	u->used = UP_BUSY;
 	uproc_unlock();
 	uint64_t t0 = __rdtsc();
@@ -2509,8 +2519,10 @@ static int32_t create_one(int final_state, int use_dbg)
 		InterlockedAdd64(&perf_cr_total, (LONG64)u->create_tsc);
 	}
 	uproc_lock();
-	if (r < 0)
+	if (r < 0) {
 		DeleteCriticalSection(&u->cs);
+		DeleteCriticalSection(&u->map_cs);
+	}
 	u->used = r < 0 ? UP_FREE : final_state == UP_READY_A64 ? UP_READY : final_state;
 	uproc_unlock();
 	return r < 0 ? -1 : id;
@@ -2813,6 +2825,7 @@ static void destroy_rest(struct uproc *u)
 	}
 	/* UP_BUSY にして rd_sync で待った後は、読みの区間の取り決めはこの項目に来ないので、u->cs はもう誰も持たない */
 	DeleteCriticalSection(&u->cs);
+	DeleteCriticalSection(&u->map_cs);
 	if (u->mapped) {
 		ps_free(u->mapped);
 		free(u->mapped);
@@ -3395,6 +3408,20 @@ static void pta_note(struct uproc *u, uint64_t va)
 /* 外側: 遅かった回 (100 µs を超えた) を、YDK_SLOWTRAP の名前の ydkproc なら輪に入れる (番地、長さ、通った道) */
 static int32_t uproc_map_inner(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot);
 
+/* map_cs を取る。ほかのスレッドとぶつかった初めの 5 回 (と 1024 回からの 2 の累乗の回) は記録に出す */
+static void map_lock(struct uproc *u, const char *who)
+{
+	static volatile LONG n;
+	if (TryEnterCriticalSection(&u->map_cs))
+		return;
+	DWORD owner = (DWORD)(uintptr_t)u->map_cs.OwningThread;
+	EnterCriticalSection(&u->map_cs);
+	LONG k = InterlockedIncrement(&n);
+	if (k <= 5 || (k >= 1024 && !(k & (k - 1))))
+		eprintf("ydkd-xnu: 帳簿の錠: %s がスレッド %lu を待った (ydkproc %s、裏の係 %ld、通算 %ld 回)\n", who,
+			(unsigned long)owner, u->name[0] ? u->name : "?", (long)u->async_lane, (long)k);
+}
+
 static inline void uproc_async_drain(struct uproc *u, int32_t upid);
 
 int32_t uproc_map(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
@@ -3769,7 +3796,18 @@ static int32_t uproc_map_inner(int32_t upid, uint64_t va, uint64_t pa, uint64_t 
 	return r;
 }
 
+static int32_t umap_locked(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot);
 static int32_t umap_do(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
+{
+	struct uproc *u = get(upid);
+	if (!u)
+		return -1;
+	map_lock(u, "umap");
+	int32_t r = umap_locked(upid, va, pa, size, prot);
+	LeaveCriticalSection(&u->map_cs);
+	return r;
+}
+static int32_t umap_locked(int32_t upid, uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
 {
 	struct uproc *u = get(upid);
 	if (!u)
@@ -4135,7 +4173,18 @@ int32_t uproc_unmap(int32_t upid, uint64_t va, uint64_t size)
 	return r;
 }
 
+static int32_t uunmap_locked(int32_t upid, uint64_t va, uint64_t size);
 static int32_t uunmap_do(int32_t upid, uint64_t va, uint64_t size)
+{
+	struct uproc *u = get(upid);
+	if (!u)
+		return -1;
+	map_lock(u, "uunmap");
+	int32_t r = uunmap_locked(upid, va, size);
+	LeaveCriticalSection(&u->map_cs);
+	return r;
+}
+static int32_t uunmap_locked(int32_t upid, uint64_t va, uint64_t size)
 {
 	struct uproc *u = get(upid);
 	if (!u)
@@ -4240,12 +4289,20 @@ int32_t uproc_range_free(int32_t upid, uint64_t va, uint64_t size)
 	return 0;
 }
 
+static int32_t uprotect_locked(struct uproc *u, uint64_t va, uint64_t size, uint32_t prot);
 int32_t uproc_protect(int32_t upid, uint64_t va, uint64_t size, uint32_t prot)
 {
 	struct uproc *u = get(upid);
 	if (!u)
 		return -1;
 	uproc_async_drain(u, upid);
+	map_lock(u, "uprotect");
+	int32_t r = uprotect_locked(u, va, size, prot);
+	LeaveCriticalSection(&u->map_cs);
+	return r;
+}
+static int32_t uprotect_locked(struct uproc *u, uint64_t va, uint64_t size, uint32_t prot)
+{
 	if (!u->mapped || u->mapped->n == 0 || size == 0)
 		return 0;
 	/*
@@ -5178,6 +5235,10 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 #define REUSE_A64_AOT_HI (REUSE_A64_JIT + (8ull << 30))
 #define REUSE_A64_DSC_LO (REUSE_A64_JIT + (16ull << 30))
 #define REUSE_A64_DSC_HI (REUSE_A64_JIT + (80ull << 30))
+/* その帯の、写したビューか、まだ写していない区画の placeholder (aot.c の a64_view_fault) */
+#define REUSE_A64_KEPT(m, b, e) \
+	(((m).Type == MEM_MAPPED && (b) >= REUSE_A64_AOT_LO && (e) <= REUSE_A64_AOT_HI) || \
+	 (((m).Type == MEM_MAPPED || (m).State == MEM_RESERVE) && (b) >= REUSE_A64_DSC_LO && (e) <= REUSE_A64_DSC_HI))
 	struct pageset *kept_ph = NULL, *kept_ph64 = NULL;
 	uint64_t a = 0x10000;
 	MEMORY_BASIC_INFORMATION m;
@@ -5205,7 +5266,7 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 		 * (ゲストが shared cache を聞いた時) に置くので、初期のスナップショットに無く、前はここで外していた。ydkproc はビューがあるつもりで読み、
 		 * 使い回した子が SIGSEGV で落ちた (2026-12-20、ubench の fork)。ydkproc はこの帯の外には置かない (aot.c)
 		 */
-		if (to_veh == REUSE_TO_A64 && m.Type == MEM_MAPPED && ((b >= REUSE_A64_AOT_LO && e <= REUSE_A64_AOT_HI) || (b >= REUSE_A64_DSC_LO && e <= REUSE_A64_DSC_HI))) {
+		if (to_veh == REUSE_TO_A64 && REUSE_A64_KEPT(m, b, e)) {
 			a = e;
 			continue;
 		}
@@ -5414,8 +5475,7 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 			int kept_ok = kept_ph64 && mv.State == MEM_RESERVE && mv.Type == MEM_PRIVATE &&
 				      mv.AllocationProtect == PAGE_NOACCESS && b >= REUSE_PH_ALL_LO && e <= 0x800000000000ull &&
 				      (b & ~0xffffull) == ((e - 1) & ~0xffffull) && ps_has(kept_ph64, b & ~0xffffull);
-			const int a64_kept = to_veh == REUSE_TO_A64 && mv.Type == MEM_MAPPED &&
-					     ((b >= REUSE_A64_AOT_LO && e <= REUSE_A64_AOT_HI) || (b >= REUSE_A64_DSC_LO && e <= REUSE_A64_DSC_HI)); /* 上の 3. で残した arm64 の ydkproc のビュー */
+			const int a64_kept = to_veh == REUSE_TO_A64 && REUSE_A64_KEPT(mv, b, e); /* 上の 3. で残した arm64 の ydkproc のビュー */
 			if (mv.State != MEM_FREE && !busy_contains(u, b, e) && !(keep_sv && sv_covers(u, b, e)) && !kept_ok && !a64_kept) {
 				eprintf("ydkd-xnu: REUSE_VERIFY 失敗: ydkproc %d に残存領域 [%#llx, %#llx) state=%#lx type=%#lx\n",
 					(int)(u - up), (unsigned long long)b, (unsigned long long)e, (unsigned long)mv.State,
@@ -5812,14 +5872,25 @@ static int sv_covers(const struct uproc *u, uint64_t lo, uint64_t hi)
 	return cur >= hi;
 }
 
+static int32_t shadow_sync_locked(int32_t upid, int32_t sid, uint64_t slide, uint64_t va, uint64_t size, uint8_t *holes);
 int32_t uproc_shadow_sync(int32_t upid, int32_t sid, uint64_t slide, uint64_t va, uint64_t size, uint8_t *holes)
+{
+	struct uproc *u = get(upid);
+	if (!u)
+		return -1;
+	uproc_async_drain(u, upid); /* 錠を取る前に */
+	map_lock(u, "影");
+	int32_t r = shadow_sync_locked(upid, sid, slide, va, size, holes);
+	LeaveCriticalSection(&u->map_cs);
+	return r;
+}
+static int32_t shadow_sync_locked(int32_t upid, int32_t sid, uint64_t slide, uint64_t va, uint64_t size, uint8_t *holes)
 {
 	struct uproc *u = get(upid);
 	const struct ydk_shadow_desc *d = shadow_desc(sid);
 	HANDLE sec = shadow_section(sid);
 	if (!u || !d || !sec || sv_init() < 0)
 		return -1;
-	uproc_async_drain(u, upid);
 	uint64_t t0 = ydk_perf ? __rdtsc() : 0;
 	uint32_t nn = 0;
 	int sim = sim_on();

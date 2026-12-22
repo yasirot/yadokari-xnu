@@ -120,6 +120,116 @@ static i64 slot_of(u64 h)
 	return -1;
 }
 /*
+ * --- 使う所だけ写すビュー (2026-12-22) ---
+ *
+ * 大きいファイルを丸ごと写すと、触らなくてもページの表の分 (2 MB ごとに 4 KB。8.46 GB で 17 MB) がプロセスごとにコミットされる。27.3 の約 600
+ * プロセスで 10 GB になっていた。番地だけを placeholder で押さえておき、触った 2 MB の区画を例外 (ydkproc の veh の頭) で写す。1 つのプロセスが
+ * 触る区画は、direct map で平均 147 個、a64.aot で 49 個 (実測)。
+ * 例外を受ける人がいる時だけ (a64_view_lazy)。先に変換する道具と試験は、前のとおり丸ごと写す。錠は葉 (この中でほかの錠を取らない。ビューの中も触らない)
+ */
+#define LZ_CHUNK ((u64)2 << 20)
+#define LZ_MAX ((u64)32 << 30)
+enum { LZ_DSC, LZ_DSC2, LZ_AOT, LZ_N };
+static struct lazyv {
+	u8 *volatile base;   /* 最後に書く (読む側は錠なしで範囲を見る) */
+	volatile u64 size;   /* 4 KB に切り上げた長さ。a64.aot は伸びる */
+	u64 fsize;	     /* m の長さ */
+	HANDLE m;
+	DWORD prot;
+	u8 done[LZ_MAX / LZ_CHUNK]; /* 区画の頭から写してある長さ (64 KB の数、切り上げ) */
+} lzv[LZ_N];
+static SRWLOCK lz_lock = SRWLOCK_INIT;
+static int lz_want;
+static u64 lz_maps; /* 写した区画の数 (a64_aot_detail) */
+static mv3_t lz_mv3;
+void a64_view_lazy(int on)
+{
+	lz_want = on != 0;
+}
+/* 読むか実行するかで addr に触れて落ちた。まだ写していない所なら写して 1 (同じ命令からやり直す)。違えば 0 */
+int a64_view_fault(u64 addr)
+{
+	for (int k = 0; k < LZ_N; k++) {
+		struct lazyv *z = &lzv[k];
+		u8 *base = __atomic_load_n(&z->base, __ATOMIC_ACQUIRE);
+		if (!base || addr - (u64)(uintptr_t)base >= z->size)
+			continue;
+		const u64 i = (addr - (u64)(uintptr_t)base) / LZ_CHUNK;
+		int ok = 1;
+		AcquireSRWLockExclusive(&lz_lock);
+		const u64 off = i * LZ_CHUNK + ((u64)z->done[i] << 16);
+		const u64 end = (i + 1) * LZ_CHUNK < z->size ? (i + 1) * LZ_CHUNK : z->size;
+		if ((u64)(uintptr_t)base + off <= addr) { /* 違えば、ほかのスレッドが先に写した */
+			/* 切り出し。両隣が先に写してあれば、もうちょうどの大きさなので失敗する (そのまま置ける) */
+			(void)VirtualFree(base + off, (SIZE_T)(end - off), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+			/* ファイルの終わりは端数のまま渡す (4 KB に切り上げると、ファイルより大きいと断られる) */
+			ok = lz_mv3(z->m, GetCurrentProcess(), base + off, off, (SIZE_T)((end < z->fsize ? end : z->fsize) - off), MEM_REPLACE_PLACEHOLDER, z->prot, NULL, 0) == base + off;
+			if (ok) {
+				z->done[i] = (u8)((end - i * LZ_CHUNK + 0xffff) >> 16);
+				lz_maps++;
+			} else {
+				fprintf(stderr, "ydkproc: 変換のファイル %d の区画 %llu を写せない (%lu)\n", k, (unsigned long long)i, GetLastError());
+			}
+		}
+		ReleaseSRWLockExclusive(&lz_lock);
+		return ok;
+	}
+	return 0;
+}
+/* section m (長さ size) を at に、使う所だけ写す形で置く。後ろは resv まで番地を押さえる (0 なら size まで)。m はここが持つ。できなければ 0 (m は呼んだ側のまま) */
+static int lz_open(int slot, HANDLE m, u64 size, u64 resv, u8 *at, DWORD prot)
+{
+	struct lazyv *z = &lzv[slot];
+	va2_t va2 = (va2_t)(void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "VirtualAlloc2");
+	const u64 full = (size + 4095) & ~(u64)4095;
+	if (!lz_mv3)
+		lz_mv3 = (mv3_t)(void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "MapViewOfFile3");
+	if (!lz_want || z->base || !va2 || !lz_mv3 || !size || size > LZ_MAX || resv > LZ_MAX ||
+	    va2(NULL, at, (SIZE_T)(resv > full ? resv : full), MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0) != at)
+		return 0;
+	memset(z->done, 0, sizeof z->done);
+	z->size = full;
+	z->fsize = size;
+	z->m = m;
+	z->prot = prot;
+	__atomic_store_n(&z->base, at, __ATOMIC_RELEASE);
+	if (a64_view_fault((u64)(uintptr_t)at)) /* 見出し */
+		return 1;
+	__atomic_store_n(&z->base, NULL, __ATOMIC_RELEASE);
+	VirtualFree(at, 0, MEM_RELEASE);
+	return 0;
+}
+/* lz_open で置いたものを外す (形が違った時だけ。ほかのスレッドはまだ見ていない)。違えば 0 */
+static int lz_drop(const u8 *v)
+{
+	for (int k = 0; k < LZ_N; k++) {
+		struct lazyv *z = &lzv[k];
+		if (!v || z->base != v)
+			continue;
+		u8 *base = z->base;
+		__atomic_store_n(&z->base, NULL, __ATOMIC_RELEASE);
+		for (;;) { /* 頭から: 押さえた番地が無くなるまで */
+			MEMORY_BASIC_INFORMATION mi;
+			if (!VirtualQuery(base, &mi, sizeof mi) || mi.State == MEM_FREE)
+				break;
+			base = (u8 *)mi.BaseAddress + mi.RegionSize;
+			if (mi.Type == MEM_MAPPED ? !UnmapViewOfFile(mi.AllocationBase) : !VirtualFree(mi.AllocationBase, 0, MEM_RELEASE))
+				break;
+			if ((u64)(base - (u8 *)(uintptr_t)v) >= z->size)
+				break;
+		}
+		CloseHandle(z->m);
+		return 1;
+	}
+	return 0;
+}
+/* direct map のファイルを写す。*own = 1 なら m はビューが持つ */
+static const u8 *dmap_view(HANDLE m, u64 size, int slot, u8 *at, int *own)
+{
+	*own = lz_open(slot, m, size, 0, at, PAGE_EXECUTE_READ);
+	return *own ? at : MapViewOfFileEx(m, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0, at);
+}
+/*
  * 先に開いた後でファイルが伸びた分を、ビューのすぐ後ろに足す。見えないままだと、新しい所に書き直されたページが全部「無い」になり、変換し直して、
  * 中身の少ないものを書き足していた (2026-12-17)。jit_lock の中で
  */
@@ -134,6 +244,17 @@ static int view_grow(void)
 	HANDLE m = len ? CreateFileMappingA(fh, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
 	if (!m)
 		return 0;
+	if (lzv[LZ_AOT].base == view) { /* 新しい長さの section に替えるだけ。写してある所はそのまま使える */
+		struct lazyv *lz = &lzv[LZ_AOT];
+		AcquireSRWLockExclusive(&lz_lock);
+		CloseHandle(lz->m);
+		lz->m = m;
+		lz->fsize = view_size + len;
+		__atomic_store_n(&lz->size, view_size + len, __ATOMIC_RELEASE);
+		ReleaseSRWLockExclusive(&lz_lock);
+		__atomic_store_n(&view_size, view_size + len, __ATOMIC_RELEASE);
+		return 1;
+	}
 	int ok = (view_size + len == view_resv || VirtualFree(at, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) &&
 		 mv3(m, GetCurrentProcess(), at, view_size, len, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, NULL, 0) == at;
 	CloseHandle(m);
@@ -410,10 +531,11 @@ int a64_dmap_attach(const char *path, u64 va, const u8 *uuid)
 	}
 	LARGE_INTEGER z;
 	HANDLE m = GetFileSizeEx(f, &z) && z.QuadPart >= (LONGLONG)DSC_INDEX ? CreateFileMappingA(f, NULL, PAGE_EXECUTE_READ, 0, 0, NULL) : NULL;
-	const u8 *v = m ? MapViewOfFileEx(m, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0, jit_base + ((size_t)16 << 30)) : NULL;
+	int own = 0; /* 1: m はビューが持つ (使う所だけ写す) */
+	const u8 *v = m ? dmap_view(m, (u64)z.QuadPart, LZ_DSC, jit_base + ((size_t)16 << 30), &own) : NULL;
 	if (m && !v && (u64)z.QuadPart <= (32ull << 30))
-		v = MapViewOfFileEx(m, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0, jit_base + ((size_t)48 << 30));
-	if (m)
+		v = dmap_view(m, (u64)z.QuadPart, LZ_DSC2, jit_base + ((size_t)48 << 30), &own);
+	if (m && !own)
 		CloseHandle(m);
 	CloseHandle(f);
 	const struct dmhead *h = (const struct dmhead *)(const void *)v;
@@ -422,7 +544,7 @@ int a64_dmap_attach(const char *path, u64 va, const u8 *uuid)
 		a64_dsc_why = !v ? "direct map を写せない" : h->magic != DMAP_MAGIC ? "direct map の形が違うか、作りかけ" :
 			h->stamp != jit_stamp() || h->feat != (u32)jit_feat ? "変換器が違う (作り直しが要る)" :
 			memcmp(h->uuid, uuid, 16) ? "UUID が違う" : "大きさが合わない";
-		if (v)
+		if (v && !lz_drop(v))
 			UnmapViewOfFile(v);
 		return 0;
 	}
@@ -780,12 +902,34 @@ void a64_aot_detail(void *file)
 {
 	fprintf(file, "a64aot: 読み込み %llu ページ: hash %.2f ms、塊を引く %.2f ms、写してつなぐ %.2f ms (置き場 %.2f、写す %.2f、直す %.2f、表に入れる %.2f、つなぐ %.2f)\n", (unsigned long long)ld_n, (double)ld_hash / 3.9e6, (double)ld_find / 3.9e6, (double)ld_load / 3.9e6,
 		(double)lc_room / 3.9e6, (double)lc_copy / 3.9e6, (double)lc_fix / 3.9e6, (double)lc_pub / 3.9e6, (double)lc_relink / 3.9e6);
+	fprintf(file, "a64aot: 触って写したファイルの区画 %llu\n", (unsigned long long)lz_maps);
+}
+/*
+ * find (jit.c) が pg->bytes に取ったばかりのページの写し (4 KB) を返す。帳簿の置き場 (jit_meta) は積むだけなので、いちばん上にある時だけ、
+ * 負の長さで戻す (jit.o は作り直さない: 作り直すと取り置きのファイルが全部使えなくなる)。jit_lock の中で
+ */
+static void bytes_back(struct jpage *pg)
+{
+	if (pg->bytes && (u8 *)jit_meta(0) == pg->bytes + 4096)
+		jit_meta((size_t)0 - 4096);
+	pg->bytes = NULL;
 }
 int a64_aot_load(struct jpage *pg, const u8 *bytes)
 {
 	u64 t0 = __rdtsc(), h = hash64(bytes, 4096), th = __rdtsc();
 	ld_hash += th - t0;
 	ld_n++;
+	/*
+	 * direct map にあるページ: 足りないのは先に見つけられなかった入口だけ。a64.aot の塊 (direct map の無かった頃の、ページの全部の変換) は入れずに、
+	 * その入口だけを変換する (2026-12-22。前は 1 プロセスに 8,000 ブロックを写していた)。中身の写しは持たず、ハッシュで比べる
+	 */
+	if (a64_dmap_active() && dmap_has_page(pg->base)) {
+		bytes_back(pg);
+		pg->khash = h;
+		pg->dsc = 1;
+		a64_jstat.aot_miss++;
+		return 0;
+	}
 	/*
 	 * 共有キャッシュの分が先 (ページを丸ごと変換してある)。そこから入れたページは a64.aot に書かない (pg->dsc): 中身はハッシュでしか確かめて
 	 * いないので、ゲストの作った同じハッシュのページの写しと一緒に a64.aot に入れば、ほかのプロセスに渡ってしまう。実行中に足される入口は
@@ -798,10 +942,15 @@ int a64_aot_load(struct jpage *pg, const u8 *bytes)
 	u64 tf = __rdtsc();
 	ld_find += tf - th;
 	int r = 0;
-	if (c)
+	if (c) {
+		if (!dsc) { /* 中身は塊が持っている (chunk_of が比べた)。写しを返して、ファイルのビューを指す */
+			bytes_back(pg);
+			pg->bytes = (u8 *)(uintptr_t)(c + 1);
+		}
 		r = load_chunk(pg, c);
-	else
+	} else {
 		a64_jstat.aot_miss++;
+	}
 	ld_load += __rdtsc() - tf;
 	pg->dsc = (dsc && r > 0) || dmap_has_page(pg->base);
 	a64_jstat.dsc_pages += dsc && r > 0;
@@ -1455,7 +1604,15 @@ int a64_aot_open(const char *path, uint64_t limit)
 	va2_t va2 = (va2_t)(void *)GetProcAddress(kb, "VirtualAlloc2");
 	mv3_t mv3 = (mv3_t)(void *)GetProcAddress(kb, "MapViewOfFile3");
 	LARGE_INTEGER fz;
-	if (va2 && mv3 && GetFileSizeEx(fh, &fz) && fz.QuadPart > 0 && (u64)fz.QuadPart < VIEW_MAX && !(fz.QuadPart & 0xffff) &&
+	int lazy = 0;
+	if (GetFileSizeEx(fh, &fz) && fz.QuadPart > 0 && (u64)fz.QuadPart < VIEW_MAX && !(fz.QuadPart & 0xffff) &&
+	    lz_open(LZ_AOT, m, (u64)fz.QuadPart, VIEW_MAX, want, PAGE_READONLY)) {
+		view = want;
+		view_resv = VIEW_MAX;
+		view_size = (u64)fz.QuadPart;
+		lazy = 1;
+	}
+	if (!lazy && va2 && mv3 && GetFileSizeEx(fh, &fz) && fz.QuadPart > 0 && (u64)fz.QuadPart < VIEW_MAX && !(fz.QuadPart & 0xffff) &&
 	    va2(NULL, want, VIEW_MAX, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0) == want) {
 		if (VirtualFree(want, (size_t)fz.QuadPart, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) &&
 		    mv3(m, GetCurrentProcess(), want, 0, (size_t)fz.QuadPart, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, NULL, 0) == want) {
@@ -1467,21 +1624,25 @@ int a64_aot_open(const char *path, uint64_t limit)
 		view = MapViewOfFileEx(m, FILE_MAP_READ, 0, 0, 0, want);
 	if (!view)
 		view = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
-	CloseHandle(m);
+	if (!lazy)
+		CloseHandle(m);
 	if (!view)
 		goto bad;
 	LARGE_INTEGER sz;
-	view_size = GetFileSizeEx(fh, &sz) ? (u64)sz.QuadPart : 0;
-	MEMORY_BASIC_INFORMATION mi; /* 伸ばしている最中なら、ビューの方が小さいことがある */
-	if (VirtualQuery(view, &mi, sizeof mi) && mi.RegionSize < view_size)
-		view_size = mi.RegionSize;
+	if (!lazy) {
+		view_size = GetFileSizeEx(fh, &sz) ? (u64)sz.QuadPart : 0;
+		MEMORY_BASIC_INFORMATION mi; /* 伸ばしている最中なら、ビューの方が小さいことがある */
+		if (VirtualQuery(view, &mi, sizeof mi) && mi.RegionSize < view_size)
+			view_size = mi.RegionSize;
+	}
 	HANDLE w = CreateFileMappingA(fh, NULL, PAGE_READWRITE, 0, 0, NULL);
 	if (w) {
 		hot = MapViewOfFileEx(w, FILE_MAP_READ | FILE_MAP_WRITE, 0, (DWORD)HOT_OFF, sizeof *hot, jit_base + ((size_t)7 << 30));
 		CloseHandle(w);
 	}
 	if (view_size < DATA_OFF) {
-		UnmapViewOfFile(view);
+		if (!lz_drop(view))
+			UnmapViewOfFile(view);
 		view = NULL;
 		goto bad;
 	}

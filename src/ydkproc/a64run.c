@@ -196,6 +196,33 @@ int ydk_a64_priv(int idx, void *context)
 	return !t->busy && jit_on && a64_jit_priv(&t->j, context);
 }
 
+/*
+ * main.c の VEH から: arm64 のプロセスで、印でも印付きの番地でもない #GP (このままゲストの SIGSEGV になる)。XNU に渡るのは最後にそろえた cpu
+ * なので、本当の場所をここで残す: ホストの命令とその中身、変換したコードなら対応するゲストの pc。1 プロセス 2 回まで
+ */
+void ydk_a64_gp_report(int idx, const void *context)
+{
+	static volatile LONG n;
+	const CONTEXT *c = context;
+	struct a64_thr *t = thr[idx];
+	if (InterlockedIncrement(&n) > 2)
+		return;
+	struct a64_where w = {0};
+	const int in = jit_on > 0 && a64_jit_where((const void *)(uintptr_t)c->Rip, &w);
+	uint8_t b[32] = {0};
+	SIZE_T got = 0;
+	ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)(c->Rip - 12), b, sizeof b, &got);
+	char hex[32 * 3 + 1] = "";
+	for (int k = 0; k < 32; k++)
+		snprintf(hex + 3 * k, 4, k == 12 ? "[%02x" : " %02x", b[k]);
+	fprintf(stderr, "ydkproc: arm64 #GP: rip %#llx (置き場から %+lld MB) 中 %d pc %#llx ブロック %#llx+%u/%u %s busy %d in_jit %d cpu.pc %#llx\n"
+			"ydkproc: arm64 #GP: 命令%s\nydkproc: arm64 #GP: rax %#llx rcx %#llx rdx %#llx rbx %#llx rsp %#llx rbp %#llx rsi %#llx rdi %#llx r8 %#llx r9 %#llx r10 %#llx r11 %#llx r12 %#llx r13 %#llx r14 %#llx r15 %#llx (t %p)\n",
+		(unsigned long long)c->Rip, (long long)(c->Rip - JIT_AT) >> 20, in, (unsigned long long)w.pc, (unsigned long long)w.bpc, w.off, w.bsize, w.stub ? w.stub : "", t->busy, t->j.in_jit,
+		(unsigned long long)t->j.cpu.pc, hex, (unsigned long long)c->Rax, (unsigned long long)c->Rcx, (unsigned long long)c->Rdx, (unsigned long long)c->Rbx, (unsigned long long)c->Rsp,
+		(unsigned long long)c->Rbp, (unsigned long long)c->Rsi, (unsigned long long)c->Rdi, (unsigned long long)c->R8, (unsigned long long)c->R9, (unsigned long long)c->R10, (unsigned long long)c->R11,
+		(unsigned long long)c->R12, (unsigned long long)c->R13, (unsigned long long)c->R14, (unsigned long long)c->R15, (void *)&t->j);
+	fflush(stderr);
+}
 /* XNU が cpu を書き換えていた: XNU の見せる場所がそこと違えば、その上にシグナルが来ている */
 static void take_set(int idx)
 {
@@ -1014,6 +1041,8 @@ void ydk_a64_warm(int idx)
 			a64_jit_lo = (uint32_t)strtoul(e, NULL, 0);
 			a64_jit_hi = (uint32_t)strtoul(strchr(e, '-') + 1, NULL, 0);
 		}
+		e = getenv("YDK_A64_LAZYVIEW"); /* 0: 共有のファイルを丸ごと写す (比べるため) */
+		a64_view_lazy(!(e && *e == '0'));
 		e = getenv("YDK_A64_AOT");
 		if (on && e && *e && strcmp(e, "0"))
 			a64_aot_open(e, 0);
