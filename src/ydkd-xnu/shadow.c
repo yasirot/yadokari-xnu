@@ -40,6 +40,7 @@
 #define SHADOW_VERSION 1
 #define SHADOW_HDR 0x10000ull
 #define MAX_SHADOWS 8
+#define A64_MAXFILES 96 /* arm64e の cache の組の file の数 (26 は 13、27.3 は 82) */
 #define GRAN (1ull << YDK_SHADOW_GRAN_SHIFT)
 
 struct shadow_hdr {
@@ -122,9 +123,9 @@ static struct shadow {
 	 * file は a64_sec の番号、foff は file の中の位置 (64KB にそろわないことがある。placeholder を割れば 4KB の境で置ける)
 	 */
 	int a64;
-	HANDLE a64_sec[16];
-	const uint8_t *a64_view[16];
-	uint64_t a64_vsize[16];
+	HANDLE a64_sec[A64_MAXFILES];
+	const uint8_t *a64_view[A64_MAXFILES];
+	uint64_t a64_vsize[A64_MAXFILES];
 	/* YDK_A64_TBFIX_K=1: TBFIX のある 64KB の粒 (17 粒) だけ RAM の写しで直し、XNU の共有領域 (ydk_a64_tbfix_k=1) と中身を揃える */
 	HANDLE a64_tb_sec;
 	uint8_t *a64_tb_view;
@@ -1454,7 +1455,7 @@ static int a64_find(const uint8_t *uuid, char (*paths)[MAX_PATH], int max)
 		if (paths && n < max)
 			snprintf(paths[n], MAX_PATH, "%s\\%s", dir, fd.cFileName);
 		n++;
-	} while (FindNextFileA(h, &fd) && n < 16);
+	} while (FindNextFileA(h, &fd) && n < A64_MAXFILES + 1); /* 多すぎれば呼んだ側が使わない */
 	FindClose(h);
 	return n;
 }
@@ -1637,10 +1638,10 @@ static void a64_dc_prepare(struct shadow *s, int n)
 static DWORD WINAPI a64_build_thread(void *arg)
 {
 	struct shadow *s = arg;
-	char paths[16][MAX_PATH];
+	char paths[A64_MAXFILES][MAX_PATH];
 	ULONGLONG t0 = GetTickCount64();
-	const int n = a64_find(s->uuid, paths, 16);
-	int r = n > 0 && n <= 16 ? 0 : -1;
+	const int n = a64_find(s->uuid, paths, A64_MAXFILES);
+	int r = n > 0 && n <= A64_MAXFILES ? 0 : -1;
 	struct shadow_hdr *h = &s->hdr;
 	memset(h, 0, sizeof *h);
 	memcpy(h->magic, SHADOW_MAGIC, 8);
@@ -1700,12 +1701,13 @@ static DWORD WINAPI a64_build_thread(void *arg)
 		uint32_t ntb = 0, patched = 0;
 		uint32_t tb_file[32];
 		uint64_t tb_foff[32];
-		const size_t nf = sizeof tb_fixes / sizeof *tb_fixes;
+		unsigned nf;
+		const struct tb_fix *fix = tb_table(s->uuid, &nf); /* cache の版ごとの表 */
 		for (size_t k = 0; k < nf && ntb < 32; k++) {
-			const uint64_t va = tb_fixes[k].va, ga = va & ~(GRAN - 1);
+			const uint64_t va = fix[k].va, ga = va & ~(GRAN - 1);
 			uint32_t mi = UINT32_MAX, hi = UINT32_MAX;
 			for (uint32_t i = 0; i < d->nmaps; i++)
-				if (va >= d->maps[i].addr && va + tb_fixes[k].n * 4ull <= d->maps[i].addr + d->maps[i].size) {
+				if (va >= d->maps[i].addr && va + fix[k].n * 4ull <= d->maps[i].addr + d->maps[i].size) {
 					mi = i;
 					break;
 				}
@@ -1720,7 +1722,7 @@ static DWORD WINAPI a64_build_thread(void *arg)
 				continue;
 			const uint32_t f = h->maps[hi].file;
 			const uint64_t fo = h->maps[hi].foff + (va - h->maps[hi].addr);
-			if (fo + tb_fixes[k].n * 4ull > s->a64_vsize[f] || memcmp(s->a64_view[f] + fo, tb_fixes[k].old, tb_fixes[k].n * 4))
+			if (fo + fix[k].n * 4ull > s->a64_vsize[f] || memcmp(s->a64_view[f] + fo, fix[k].old, fix[k].n * 4))
 				continue;
 			uint32_t sl = 0;
 			while (sl < ntb && s->a64_tb_addr[sl] != ga)
@@ -1741,14 +1743,14 @@ static DWORD WINAPI a64_build_thread(void *arg)
 				for (uint32_t sl = 0; sl < ntb; sl++)
 					memcpy(v + (uint64_t)sl * GRAN, s->a64_view[tb_file[sl]] + tb_foff[sl], GRAN);
 				for (size_t k = 0; k < nf; k++) {
-					const uint64_t va = tb_fixes[k].va, ga = va & ~(GRAN - 1);
+					const uint64_t va = fix[k].va, ga = va & ~(GRAN - 1);
 					for (uint32_t sl = 0; sl < ntb; sl++)
 						if (s->a64_tb_addr[sl] == ga) {
 							uint32_t *w = (uint32_t *)(void *)(v + (uint64_t)sl * GRAN + (va - ga));
-							if (!memcmp(w, tb_fixes[k].old, tb_fixes[k].n * 4)) {
-								for (uint32_t m = 0; m < tb_fixes[k].n; m++)
-									if (tb_fixes[k].put[m] != tb_fixes[k].old[m])
-										w[m] = tb_fixes[k].put[m];
+							if (!memcmp(w, fix[k].old, fix[k].n * 4)) {
+								for (uint32_t m = 0; m < fix[k].n; m++)
+									if (fix[k].put[m] != fix[k].old[m])
+										w[m] = fix[k].put[m];
 								patched++;
 							}
 							break;
@@ -1876,7 +1878,21 @@ static DWORD WINAPI build_thread(void *arg)
 	return 0;
 }
 
-int32_t shadow_open(const uint8_t *uuid, uint64_t slide, struct ydk_shadow_desc *desc, uint64_t *stats)
+/* 表の k 番目のページ (YDK_SHADOW_PAGEMAPS 個ずつ) を渡す形に写す */
+static void desc_page(const struct ydk_shadow_desc *d, uint32_t k, struct ydk_shadow_page *p)
+{
+	const uint32_t at = k * YDK_SHADOW_PAGEMAPS;
+	memset(p, 0, sizeof *p);
+	memcpy(p->uuid, d->uuid, 16);
+	p->ngran = d->ngran;
+	p->nmaps = d->nmaps <= at ? 0 : d->nmaps - at < YDK_SHADOW_PAGEMAPS ? d->nmaps - at : YDK_SHADOW_PAGEMAPS;
+	memcpy(p->maps, d->maps + (p->nmaps ? at : 0), p->nmaps * sizeof p->maps[0]);
+	p->total = d->nmaps > YDK_SHADOW_PAGEMAPS ? d->nmaps : 0;
+	p->ncheck = d->ncheck;
+	memcpy(p->check, d->check, sizeof p->check);
+}
+
+int32_t shadow_open(const uint8_t *uuid, uint64_t slide, struct ydk_shadow_page *page, uint64_t *stats)
 {
 	if (!sh_enabled && !a64_on())
 		return -1;
@@ -1919,8 +1935,9 @@ int32_t shadow_open(const uint8_t *uuid, uint64_t slide, struct ydk_shadow_desc 
 	struct shadow *s = &sh[i];
 	int32_t r = s->state == 2 ? i + 1 : s->state == 1 ? 0 : -1;
 	if (r > 0) {
-		*desc = s->desc;
-		if (stats)
+		const uint32_t k = (uintptr_t)stats < 16 ? (uint32_t)(uintptr_t)stats : 0; /* YDK_SHADOW_PAGE: 続きのページ */
+		desc_page(&s->desc, k, page);
+		if (stats && !k)
 			s->stats = stats;
 	}
 	ReleaseSRWLockExclusive(&sh_lock);

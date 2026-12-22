@@ -13,7 +13,7 @@
 int shadow_init(const char *dir);
 int shadow_enabled(void);
 /* host ops 版 26 の shadow_open (slide はその共有領域のスライド) と shadow_same */
-int32_t shadow_open(const uint8_t *uuid, uint64_t slide, struct ydk_shadow_desc *desc, uint64_t *stats);
+int32_t shadow_open(const uint8_t *uuid, uint64_t slide, struct ydk_shadow_page *page, uint64_t *stats);
 int32_t shadow_same(int32_t sid, uint64_t addr, uint64_t page);
 /*
  * uproc.c が使う: 区画、arch 層に渡した表、スライド前の番地の影のファイルの中の位置 (外なら UINT64_MAX)。

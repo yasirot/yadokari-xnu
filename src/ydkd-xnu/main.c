@@ -1121,7 +1121,7 @@ static struct perf_hc {
 static const char *const idle_hist_names[IDLE_HIST] = {"<1ms", "1-2ms", "2-5ms", "5-10ms", "10-16ms", "16-50ms",
 	"50-200ms", "200ms-1s", ">=1s"};
 static struct perf_idle {
-	uint64_t n, n_inf, n_early, n_spin_hit, n_block, n_timeout, n_wake_cpu, n_wake_trap;
+	uint64_t n, n_inf, n_early, n_spin_hit, n_block, n_timeout, n_wake_cpu, n_wake_trap, n_short;
 	uint64_t spin_tsc, block_tsc, req_ns_timed, over_tsc;
 	uint64_t req_hist[IDLE_HIST], over_hist[IDLE_HIST];
 } perf_idle[YDK_MAX_CPUS];
@@ -1577,6 +1577,8 @@ static void host_dispatch_body(struct host_call *h)
 		struct hcpu *hc = &hcpu[cur_cpu()];
 		struct perf_idle *pi = &perf_idle[cur_cpu()];
 		uint64_t it0 = ydk_perf ? __rdtsc() : 0;
+		LARGE_INTEGER idle_t0;
+		QueryPerformanceCounter(&idle_t0);
 		if (ydk_perf) {
 			pi->n++;
 			if (h->a == UINT64_MAX)
@@ -1688,6 +1690,34 @@ static void host_dispatch_body(struct host_call *h)
 				break; /* 届いた */
 			}
 		}
+		/*
+		 * 環境変数 YDK_IDLE_SHORT_US=µs (既定 0 は使わない。--a64 の時は 250): 頼まれた時間がこれより短ければ、眠らずに時刻まで見張る。下の
+		 * WaitForMultipleObjects は 1 ms 刻みなので、10〜200 µs の待ちが 1〜2 ms になっていた。XNU の mutex_pause (VM の錠がぶつかった時に少し
+		 * 待ってやり直す) がこの長さで、fork の直後に親と子が同じページを写す時によく当たる (27.3 の fork 1 回で平均 2 ms。2026-12-22)
+		 */
+		static int64_t idle_short_ns = -1;
+		if (idle_short_ns < 0) {
+			const char *e = getenv("YDK_IDLE_SHORT_US");
+			idle_short_ns = e && *e ? (int64_t)atoi(e) * 1000 : 0;
+		}
+		if (idle_short_ns > 0 && h->a <= (uint64_t)idle_short_ns) {
+			LARGE_INTEGER f, t;
+			QueryPerformanceFrequency(&f);
+			QueryPerformanceCounter(&t);
+			const int64_t end = idle_t0.QuadPart + (int64_t)(h->a * (uint64_t)f.QuadPart / 1000000000u);
+			/* 起こされたか、見張りの CPU がいない間にトラップが届いたら、時刻の前でも戻る (呼んだ側が見直すので、早く戻るのは構わない) */
+			while (t.QuadPart < end && !hc->kick && !(mbc && mbc[1] == 0 && mbc[2] == 0 && *mbc != uproc_poll_seen)) {
+				YieldProcessor();
+				QueryPerformanceCounter(&t);
+			}
+			InterlockedExchange(&hc->idle, 0);
+			InterlockedExchange(&hc->kick, 0);
+			if (ydk_perf) {
+				pi->n_short++;
+				pi->spin_tsc += __rdtsc() - it0;
+			}
+			break;
+		}
 		uint64_t it1 = ydk_perf ? __rdtsc() : 0;
 		HANDLE ws[2] = {hc->wake, wake_event};
 		DWORD wr = WaitForMultipleObjects(2, ws, FALSE, ms);
@@ -1754,7 +1784,7 @@ static void host_dispatch_body(struct host_call *h)
 		h->ret = hostdisk_unmap((uint32_t)h->a, h->b, h->c);
 		break;
 	case HC_SHADOW_OPEN:
-		h->ret = shadow_open((const uint8_t *)(uintptr_t)h->a, h->d, (struct ydk_shadow_desc *)(uintptr_t)h->b,
+		h->ret = shadow_open((const uint8_t *)(uintptr_t)h->a, h->d, (struct ydk_shadow_page *)(uintptr_t)h->b,
 				     (uint64_t *)(uintptr_t)h->c);
 		break;
 	case HC_SHADOW_SAME:
@@ -2048,9 +2078,9 @@ static int32_t YDK_SYSV host_nvram_io(uint32_t write, uint64_t buf, uint32_t len
 }
 
 /* 共有キャッシュのビュー (版 24。shadow.c と uproc.c) */
-static int32_t YDK_SYSV host_shadow_open(const uint8_t *uuid, uint64_t slide, struct ydk_shadow_desc *desc, uint64_t *stats)
+static int32_t YDK_SYSV host_shadow_open(const uint8_t *uuid, uint64_t slide, struct ydk_shadow_page *page, uint64_t *stats)
 {
-	return (int32_t)host_call(HC_SHADOW_OPEN, (uint64_t)(uintptr_t)uuid, (uint64_t)(uintptr_t)desc, (uint64_t)(uintptr_t)stats,
+	return (int32_t)host_call(HC_SHADOW_OPEN, (uint64_t)(uintptr_t)uuid, (uint64_t)(uintptr_t)page, (uint64_t)(uintptr_t)stats,
 				  slide);
 }
 
@@ -2643,6 +2673,10 @@ static void perf_dump(void)
 			(unsigned long long)p->n_wake_cpu, (unsigned long long)p->n_wake_trap, (double)p->spin_tsc / tpm,
 			(double)p->block_tsc / tpm, (double)p->req_ns_timed / 1e6, (double)p->over_tsc / tpm);
 	}
+	uint64_t nshort = 0;
+	for (unsigned c = 0; c < ncpus; c++)
+		nshort += perf_idle[c].n_short;
+	eprintf("ydkd-xnu: perf: idle_wait の短い待ち (YDK_IDLE_SHORT_US) を眠らずに待った %llu 回\n", (unsigned long long)nshort);
 	char line[512];
 	int n = snprintf(line, sizeof line, "ydkd-xnu: perf: idle_wait の頼んだ時間 (全 CPU):");
 	for (int i = 0; i < IDLE_HIST; i++) {
@@ -2923,6 +2957,8 @@ int main(int argc, char **argv)
 				_putenv("YDK_A64_JC_KEEP=1");
 			if (!getenv("YDK_UPROC_BELOW_NORMAL"))
 				_putenv("YDK_UPROC_BELOW_NORMAL=1");
+			if (!getenv("YDK_IDLE_SHORT_US"))
+				_putenv("YDK_IDLE_SHORT_US=250");
 			/* Reims の Shared pool (hostgpu.c)。x86_64 だけの起動は前の形のままにするので、ここで入れる */
 			if (!getenv("YDK_GPU_POOL_MB"))
 				_putenv("YDK_GPU_POOL_MB=4096");

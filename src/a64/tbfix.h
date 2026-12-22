@@ -72,8 +72,7 @@ static const struct tb_fix tb_fixes[] = { /* 番地の順 (同じページのも
 
 /*
  * macOS 27.3 (26C62、IPSW) の arm64e のキャッシュの表。UUID で選ぶ (tb_fixes とは混ぜない: 26 の側は「表の全部が当たったか」で見ているので)。
- * 使うのは ydkproc の tb_fix と aottool の direct map (下の tb_table)。arch 層 (ydk_a64_tbfix_k) と ydkd-xnu の影はまだ 26 の表しか知らないので、
- * 27.3 は影も tbfix_k も切って動かす。オーディオの定数は 27.3 の番地を調べただけで、まだ入れていない (internal/todo/todo.md)
+ * ydkproc の tb_fix、aottool の direct map、arch 層 (ydk_a64_tbfix_k) と ydkd-xnu の影が、下の tb_table で選ぶ。オーディオの定数は 27.3 の番地を調べただけで、まだ入れていない (internal/todo/todo.md)
  */
 static const uint8_t tb_uuid_26C62[16] __attribute__((unused)) = {0xe5, 0xc0, 0x38, 0xad, 0x82, 0x0a, 0x3c, 0xd0, 0xb4, 0xac, 0x96, 0x28, 0x03, 0xb1, 0xed, 0xb0};
 static const struct tb_fix tb_fixes_26C62[] __attribute__((unused)) = {

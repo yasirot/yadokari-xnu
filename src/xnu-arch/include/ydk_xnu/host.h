@@ -100,7 +100,7 @@ struct ydk_hfile {
 };
 
 struct ydk_input_event; /* 版 19 (下) */
-struct ydk_shadow_desc; /* 版 24 (下) */
+struct ydk_shadow_page; /* 版 24 (下) */
 
 struct ydk_share_req; /* 版 30 (下で定義) */
 struct ydk_umap_ent; /* 版 41 (下で定義) */
@@ -309,7 +309,7 @@ struct ydk_host_ops {
 	uint32_t shadow_enabled;
 	uint32_t shadow_pad;
 	/* 版 26: slide はその共有領域のスライド (スライドを当てた __DATA_CONST の影の中身を決める) */
-	int32_t (YDK_SYSV *shadow_open)(const uint8_t *uuid, uint64_t slide, struct ydk_shadow_desc *desc, uint64_t *stats);
+	int32_t (YDK_SYSV *shadow_open)(const uint8_t *uuid, uint64_t slide, struct ydk_shadow_page *page, uint64_t *stats);
 	int32_t (YDK_SYSV *shadow_same)(int32_t sid, uint64_t addr, uint64_t page);
 	int32_t (YDK_SYSV *ushadow_sync)(int32_t upid, int32_t sid, uint64_t slide, uint64_t va, uint64_t size, uint8_t *holes);
 	/*
@@ -473,7 +473,12 @@ struct ydk_sh_units_req {
 
 /* 版 24: 共有キャッシュのビュー (上の shadow_open) */
 #define YDK_SHADOW_GRAN_SHIFT 16 /* 粒は 64KB (Windows の割り当ての単位) */
-#define YDK_SHADOW_MAXMAPS 32
+/*
+ * mapping の数の上限。32 までは shadow_open が 1 回で渡せる (struct ydk_shadow_page)。macOS 27.3 の arm64e の cache は file が 82 個で、影にする mapping が
+ * 85 個ある (26 は 13 個と 23 個) ので、残りは続きのページで渡す (YDK_SHADOW_PAGE)
+ */
+#define YDK_SHADOW_MAXMAPS 96
+#define YDK_SHADOW_PAGEMAPS 32
 #define YDK_SHADOW_NSTATS 20
 /*
  * 影にする粒の数の上限 (ホストの make_desc と arch 層の holes のビットの数)。前は 65536 (4GB) で、macOS 26 の x86_64h の
@@ -497,7 +502,7 @@ struct ydk_shadow_map {
  */
 #define YDK_SHADOW_MAP_RAW 2
 #define YDK_SHADOW_MAXCHECK 24
-struct ydk_shadow_desc {
+struct ydk_shadow_desc { /* 両側がそれぞれ持つ表 (受け渡しは下の ydk_shadow_page) */
 	uint8_t uuid[16];
 	uint32_t nmaps;
 	uint32_t ngran; /* 粒の数 (holes のビットの数) */
@@ -506,6 +511,20 @@ struct ydk_shadow_desc {
 	uint32_t ncheck, pad;
 	uint64_t check[YDK_SHADOW_MAXCHECK];
 };
+/*
+ * shadow_open が埋める形。並びは mapping が 32 個までだった時の ydk_shadow_desc と同じ (版を上げずに、前の dylib や前のホストとも動く)。
+ * total は前の版では 0 の詰め物だった: 32 個を超える時だけ全部の数を入れる。arch 層は total が nmaps より大きければ、stats の代わりに
+ * YDK_SHADOW_PAGE(1)、(2) … を渡して shadow_open を呼び、続きの mapping (nmaps 個) を受け取る
+ */
+struct ydk_shadow_page {
+	uint8_t uuid[16];
+	uint32_t nmaps; /* この maps に入れた数 */
+	uint32_t ngran; /* 全部の粒の数 */
+	struct ydk_shadow_map maps[YDK_SHADOW_PAGEMAPS];
+	uint32_t ncheck, total;
+	uint64_t check[YDK_SHADOW_MAXCHECK];
+};
+#define YDK_SHADOW_PAGE(k) ((uint64_t *)(uintptr_t)(k)) /* 1 から 15。数の欄の番地にはならない値 */
 #define YDK_INGEST_BEGIN 0
 #define YDK_INGEST_WRITE 1
 #define YDK_INGEST_END   2

@@ -1140,16 +1140,44 @@ sid_for(const uint8_t *uuid, uint64_t slide)
 	}
 	if (i < nsids && sids[i].sid == 0) {
 		/* まだ: ホストに聞く (初めてならホストが作り始める) */
-		struct ydk_shadow_desc d;
-		int32_t sid = ydk_host->shadow_open(uuid, slide, &d, sh_stats);
+		struct ydk_shadow_page pg;
+		int32_t sid = ydk_host->shadow_open(uuid, slide, &pg, sh_stats);
 		if (sid > 0) {
-			sids[i].d = d;
+			/* sid を入れるまでは誰も読まないので、置き場に直に写す。32 個を超える mapping は続きのページで受け取る (host.h の ydk_shadow_page) */
+			struct ydk_shadow_desc *dp = &sids[i].d;
+			memset(dp, 0, sizeof(*dp));
+			memcpy(dp->uuid, pg.uuid, 16);
+			dp->ngran = pg.ngran;
+			dp->ncheck = pg.ncheck;
+			memcpy(dp->check, pg.check, sizeof(dp->check));
+			const uint32_t total = pg.total;
+			for (uint32_t k = 1;; k++) {
+				if (pg.nmaps > YDK_SHADOW_PAGEMAPS || dp->nmaps + pg.nmaps > YDK_SHADOW_MAXMAPS) {
+					sid = -1;
+					break;
+				}
+				memcpy(&dp->maps[dp->nmaps], pg.maps, pg.nmaps * sizeof(pg.maps[0]));
+				dp->nmaps += pg.nmaps;
+				if (dp->nmaps >= total) {
+					break;
+				}
+				if (k > 15 || ydk_host->shadow_open(uuid, slide, &pg, YDK_SHADOW_PAGE(k)) != sid || pg.nmaps == 0) {
+					sid = -1;
+					break;
+				}
+			}
+			if (sid < 0) {
+				kprintf("ydk: shadow: cannot read the mapping table (%u of %u)\n", dp->nmaps, total);
+			}
+		}
+		if (sid > 0) {
+			const struct ydk_shadow_desc *dp = &sids[i].d;
 			/* 単位の番号: mapping ごとに単位の端数を切り上げて並べる (単位の大きさはここで決まる) */
 			(void)lazy_on();
 			uint32_t nu = 0;
-			for (uint32_t k = 0; k < d.nmaps && k < YDK_SHADOW_MAXMAPS; k++) {
+			for (uint32_t k = 0; k < dp->nmaps && k < YDK_SHADOW_MAXMAPS; k++) {
 				sids[i].ubase[k] = nu;
-				nu += (uint32_t)((d.maps[k].size + SH_UNIT - 1) >> SH_UNIT_SHIFT);
+				nu += (uint32_t)((dp->maps[k].size + SH_UNIT - 1) >> SH_UNIT_SHIFT);
 			}
 			sids[i].nunits = nu;
 			if (nu > SH_MAX_UNITS) {
@@ -1157,7 +1185,7 @@ sid_for(const uint8_t *uuid, uint64_t slide)
 				sid = -1;
 			}
 			/* arm64e の cache (ydk_a64_shadow) はホストが元の file を置く。band には入れない */
-			if (sid > 0 && !(d.nmaps > 0 && d.maps[0].addr < SHARED_REGION_BASE_X86_64)) {
+			if (sid > 0 && !(dp->nmaps > 0 && dp->maps[0].addr < SHARED_REGION_BASE_X86_64)) {
 				extern void ydk_band_sid(int sidx, int32_t sid, const struct ydk_shadow_desc *d);
 				ydk_band_sid(i, sid, &sids[i].d); /* band_ydk.c (起動の引数 ydk_band=1) */
 			}
@@ -1316,8 +1344,10 @@ place(pmap_t pmap, int32_t upid, int sidx, uint64_t slide, const struct sh_bad *
 	 * ydk_a64_tbfix_k=1 かつホスト側の影にも TBFIX が当たっている時は、srmap と影の両方が直し済みなので穴にしない
 	 */
 	if (s->lo < SHARED_REGION_BASE_X86_64 && sids[sidx].tb_shadow_state != 1) {
-		for (size_t k = 0; k < sizeof(tb_fixes) / sizeof(tb_fixes[0]); k++) {
-			uint64_t va = tb_fixes[k].va + slide;
+		unsigned nf;
+		const struct tb_fix *fix = tb_table(sids[sidx].uuid, &nf); /* cache の版ごとの表 */
+		for (unsigned k = 0; k < nf; k++) {
+			uint64_t va = fix[k].va + slide;
 			for (uint32_t i = 0; i < d->nmaps; i++) {
 				uint64_t a = d->maps[i].addr + slide;
 				if (va >= a && va < a + d->maps[i].size) {
@@ -1625,13 +1655,14 @@ a64_tbfix_apply_sr(task_t task, vm_shared_region_t sr)
 	}
 	vm_map_t srmap = vm_shared_region_vm_map(sr);
 	uint64_t slide = sr->sr_slide;
-	const size_t nf = sizeof(tb_fixes) / sizeof(tb_fixes[0]);
+	unsigned nf;
+	const struct tb_fix *fix = tb_table(sr->sr_uuid, &nf); /* cache の版ごとの表 */
 	uint64_t pa0 = 0;
 	size_t done = 0, pages = 0, fail = 0;
 	for (size_t i = 0; i < nf;) {
-		uint64_t pg = (tb_fixes[i].va + slide) & ~(uint64_t)PAGE_MASK;
+		uint64_t pg = (fix[i].va + slide) & ~(uint64_t)PAGE_MASK;
 		size_t j = i;
-		while (j < nf && ((tb_fixes[j].va + slide) & ~(uint64_t)PAGE_MASK) == pg) {
+		while (j < nf && ((fix[j].va + slide) & ~(uint64_t)PAGE_MASK) == pg) {
 			j++;
 		}
 		vm_map_ilk_lock_shared(task->map);
@@ -1655,10 +1686,10 @@ a64_tbfix_apply_sr(task_t task, vm_shared_region_t sr)
 		uint8_t *kp = (uint8_t *)(uintptr_t)(YDK_PHYSMAP_BASE_XNU + pa);
 		uint32_t hit = 0, already = 0;
 		for (size_t k = i; k < j; k++) {
-			uint32_t off = (uint32_t)(tb_fixes[k].va & PAGE_MASK);
-			if (k - i < 32 && memcmp(kp + off, tb_fixes[k].old, tb_fixes[k].n * 4) == 0) {
+			uint32_t off = (uint32_t)(fix[k].va & PAGE_MASK);
+			if (k - i < 32 && memcmp(kp + off, fix[k].old, fix[k].n * 4) == 0) {
 				hit |= 1u << (k - i);
-			} else if (memcmp(kp + off, tb_fixes[k].put, tb_fixes[k].n * 4) == 0) {
+			} else if (memcmp(kp + off, fix[k].put, fix[k].n * 4) == 0) {
 				already++;
 			}
 		}
@@ -1692,10 +1723,10 @@ a64_tbfix_apply_sr(task_t task, vm_shared_region_t sr)
 					if (!(hit >> (k - i) & 1)) {
 						continue;
 					}
-					uint32_t *w = (uint32_t *)(void *)(kp + (tb_fixes[k].va & PAGE_MASK));
-					for (uint32_t b = 0; b < tb_fixes[k].n; b++) {
-						if (tb_fixes[k].put[b] != tb_fixes[k].old[b]) {
-							w[b] = tb_fixes[k].put[b];
+					uint32_t *w = (uint32_t *)(void *)(kp + (fix[k].va & PAGE_MASK));
+					for (uint32_t b = 0; b < fix[k].n; b++) {
+						if (fix[k].put[b] != fix[k].old[b]) {
+							w[b] = fix[k].put[b];
 						}
 					}
 					done++;
@@ -1736,7 +1767,7 @@ a64_tbfix_apply_sr(task_t task, vm_shared_region_t sr)
 		ydk_a64_comm_set_tbfix(sr->sr_uuid);
 		kprintf("ydk: a64 tbfix_k: patched %zu sites (%zu pages) in shared region srmap\n", done, pages);
 	} else if (pages > 0 || fail > 0) {
-		kprintf("ydk: a64 tbfix_k: incomplete (done=%zu/%zu pages=%zu fail=%zu); falling back to ydkproc\n", done, nf, pages, fail);
+		kprintf("ydk: a64 tbfix_k: incomplete (done=%zu/%u pages=%zu fail=%zu); falling back to ydkproc\n", done, nf, pages, fail);
 	}
 	return ok ? pa0 : 0;
 }
@@ -1755,7 +1786,8 @@ ydk_shared_region_attached(task_t task, vm_shared_region_t sr)
 			if (tb_pa0 != 0) {
 				int sidx = sid_for(sr->sr_uuid, sr->sr_slide);
 				if (sidx >= 0 && sids[sidx].tb_shadow_state == 0) {
-					int same = ydk_host->shadow_same(sids[sidx].sid, tb_fixes[0].va & ~(uint64_t)PAGE_MASK,
+					unsigned nf;
+					int same = ydk_host->shadow_same(sids[sidx].sid, tb_table(sr->sr_uuid, &nf)->va & ~(uint64_t)PAGE_MASK,
 					    YDK_PHYSMAP_BASE + tb_pa0) == 1;
 					sids[sidx].tb_shadow_state = same ? 1 : 2;
 					kprintf("ydk: a64 tbfix_k: host shadow %s TBFIX (sidx=%d)\n", same ? "matches" : "does not match", sidx);

@@ -21,7 +21,7 @@ param([string]$Image = '', [string]$Nvram = '', [int]$Cpus = 0, [int]$Mem = 0, [
 	[string]$BootArgs = '', [switch]$NoRestart, [switch]$NoClipboard, [switch]$RealGraft, [switch]$FakeGraft, [switch]$RealAmfi, [switch]$FakeAmfi,
 	[switch]$RealSandbox, [switch]$FakeSandbox, [string]$Share = '', [string]$ShareName = '', [switch]$ShareWrite, [switch]$ShareDrives,
 	[string]$ShareDrivesSkip = '', [string]$ShareDrivesWrite = '', [switch]$ShareLocal, [switch]$ShareNetwork, [switch]$PrintArgs,
-	[switch]$Launcher, [switch]$Arm64, [switch]$Arm64Full, [string]$Ipsw = '', [switch]$NoShareAot)
+	[switch]$Launcher, [switch]$Arm64, [switch]$Arm64Full, [string]$Ipsw = '', [switch]$NoShareAot, [switch]$NoShadow)
 # -RealGraft、-RealAmfi、-RealSandbox、-ShareLocal は前の呼び方のために受けるだけ (今は既定)
 $ErrorActionPreference = 'Stop'
 # 相対のパスは呼んだ所から見る (下でリポジトリの直下に移る前に解く)
@@ -46,8 +46,9 @@ function Get-IpswPlan([string]$where) {
 	$ver = (Get-Content (Join-Path $dir 'meta.json') -Raw | ConvertFrom-Json).version
 	$plan = @{ Dir = $dir; Version = $ver; Env = @("YDK_A64_AOT=$dir\jit.aot"); BootArgs = ''; KextDir = ''; Kernel = '' }
 	if (([version]$ver).Major -ge 27) {
-		# 影とカーネルの側の時刻の直しは macOS 26 の表しか知らないので切る。ydkproc の時刻の直しは 27 の表がある (tbfix.h)
-		$plan.Env += 'YDK_A64_SHADOW=0', 'YDK_A64_TBFIX=1'
+		# 影 (共有キャッシュのビュー) は 26 と同じくランチャーの既定で入る。-NoShadow で切る (プロセスを起こすのが遅くなる)
+		$plan.Env += 'YDK_A64_TBFIX=1'
+		if ($NoShadow) { $plan.Env += 'YDK_A64_SHADOW=0', 'YDK_A64_TBFIX_K=0' }
 		# 変換した共有キャッシュ (direct map。tools\aea\ipsw-aot.ps1 が作る) があれば、全部のプロセスで 1 つ使う。無いか -NoShareAot なら切る
 		# (プロセスごとに写しを持つので、1 プロセス 50 MB ほど多く使う)。play-a64 の ydkproc の版と、キャッシュの UUID が合うものだけ
 		$root = Join-Path (Get-Location) "build\aot\ipsw-$ver"
@@ -56,7 +57,7 @@ function Get-IpswPlan([string]$where) {
 		$vdir = if (Test-Path 'build\play-a64\a64aot.exe') { & 'build\play-a64\a64aot.exe' --root $root where | Select-Object -Last 1 } else { '' }
 		$dm = if ($vdir) { Join-Path $vdir ((-join ($b | ForEach-Object { $_.ToString('x2') })) + '.dmaot') } else { '' }
 		if (-not $NoShareAot -and $dm -and (Test-Path $dm)) { $plan.Env += "YDK_A64_AOTROOT=$root" } else { $plan.Env += 'YDK_A64_DSC=0' }
-		$plan.BootArgs = 'ydk_a64_ok=* ydk_a64_shadow=0 ydk_a64_tbfix_k=0'
+		$plan.BootArgs = "ydk_a64_ok=*$(if ($NoShadow) { ' ydk_a64_shadow=0 ydk_a64_tbfix_k=0' })"
 		# TimeSync 系の kext (無いと WindowServer の待つ clocksyncd が進まない)
 		$plan.KextDir = Join-Path (Get-Location) 'download\work\kdk26-ts'
 		if (-not (Test-Path (Join-Path $plan.KextDir 'IOTimeSyncFamily.kext'))) { throw "-Ipsw: $($plan.KextDir) が無い (tools/mkwork.sh で作る)" }
