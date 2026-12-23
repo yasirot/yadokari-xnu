@@ -1759,6 +1759,7 @@ struct ydk_uthread {
 	pmap_t fk_pmap;
 	uint32_t fk_nvas;
 	uint64_t fk_vas[256];
+	int fk_pool; /* 控えを fk_pool_vas から借りている時、その番号 + 1 (arm64 のプロセスだけ。0 は fk_vas を使う) */
 	/* alloc_prof: 直近の無名確保 8 件を控え、50ms 以内の初回フォルト位置を学習して次回先置き (12-14) */
 #define YDK_AP_RING 8
 	struct {
@@ -2881,6 +2882,45 @@ syscall_prefault_init(void)
 static int ydk_forkcow = -1;
 static uint64_t fk_calls, fk_pages;
 
+/*
+ * arm64 のプロセスの fork の間だけ借りる、大きい控え。fk_vas (256 枚) からあふれた分は 1 ページごとの同期に落ちる。macOS 27.3 の arm64 は
+ * fork で読むだけに戻すページが 260〜320 枚あり (26 は 140〜160 枚)、親の fork が 250 → 600 µs に延びていた (2026-12-23)。
+ * 途中で流して空ける形は、親がすぐ書くページを 2 度置くことになり、かえって遅い。uthread[] は 16,384 個あるので、中の表は広げない。
+ * 空きが無ければ fk_vas を使う
+ */
+#define FK_POOL_N 16
+#define FK_POOL_CAP 1024
+static uint64_t fk_pool_vas[FK_POOL_N][FK_POOL_CAP];
+static int fk_pool_used[FK_POOL_N];
+
+static void
+fk_pool_put(struct ydk_uthread *u)
+{
+	if (u->fk_pool > 0) {
+		int i = u->fk_pool - 1;
+		u->fk_pool = 0;
+		__atomic_store_n(&fk_pool_used[i], 0, __ATOMIC_RELEASE);
+	}
+}
+
+static uint64_t *
+fk_pool_get(struct ydk_uthread *u, uint32_t *cap)
+{
+	*cap = 256;
+	if (!ydk_a64_self()) {
+		return u->fk_vas;
+	}
+	for (int i = 0; i < FK_POOL_N; i++) {
+		int z = 0;
+		if (__atomic_compare_exchange_n(&fk_pool_used[i], &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+			u->fk_pool = i + 1;
+			*cap = FK_POOL_CAP;
+			return fk_pool_vas[i];
+		}
+	}
+	return u->fk_vas;
+}
+
 static void
 pp_snapshot(struct ydk_uthread *u, thread_t th)
 {
@@ -2894,6 +2934,7 @@ pp_snapshot(struct ydk_uthread *u, thread_t th)
 		u->fk_dslot = 0;
 		u->fk_nvas = 0;
 		u->fk_pmap = PMAP_NULL;
+		fk_pool_put(u);
 	}
 	u->pp_bits = 0;
 	u->pp_hi = 0;
@@ -2908,10 +2949,14 @@ pp_snapshot(struct ydk_uthread *u, thread_t th)
 		}
 		if (ydk_forkcow > 0 && current_task()->thread_count == 1) {
 			pmap_t pm = vm_map_pmap(th->map);
-			int sl = ydk_replay_sync_begin_collect(pm, u->fk_vas, 256, &u->fk_nvas);
+			uint32_t cap;
+			uint64_t *vas = fk_pool_get(u, &cap);
+			int sl = ydk_replay_sync_begin_collect(pm, vas, cap, &u->fk_nvas);
 			if (sl >= 0) {
 				u->fk_dslot = sl + 1;
 				u->fk_pmap = pm;
+			} else {
+				fk_pool_put(u);
 			}
 		}
 		return;
@@ -3505,7 +3550,8 @@ prot_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 		}
 		uint32_t nv = u->fk_nvas;
 		u->fk_nvas = 0;
-		replay_sync_flush_impl(dslot, pmap, u->fk_vas, nv, 0, 1);
+		replay_sync_flush_impl(dslot, pmap, u->fk_pool > 0 ? fk_pool_vas[u->fk_pool - 1] : u->fk_vas, nv, 0, 1);
+		fk_pool_put(u); /* 流し終えてから返す */
 		return;
 	}
 	if (u != NULL && u->pp_dslot > 0) {
@@ -4465,6 +4511,7 @@ ut_drop_host(struct ydk_uthread *u)
 		u->fk_dslot = 0;
 		u->fk_nvas = 0;
 		u->fk_pmap = PMAP_NULL;
+		fk_pool_put(u);
 	}
 	fs_leave(u);
 	__atomic_store_n(&u->utid, 0, __ATOMIC_SEQ_CST);

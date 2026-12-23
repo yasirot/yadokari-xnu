@@ -1,0 +1,59 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0063] vm: spin before sleeping for the copy object lock
+
+When vm_fault_page cannot take the lock of the copy object, it calls
+mutex_pause, which sleeps on a 50 us timer the first time. The page stays busy
+meanwhile. Right after a fork of an arm64 program the parent and the child
+resolve the same pages at the same time, so the parent slept here and the
+child slept on the busy page: both lost about 60 us, twice per fork on macOS
+27.3. The lock is free again within about a microsecond.
+
+Ask the arch layer first. For arm64 programs it spins for up to 31 us in five
+steps before it falls back to mutex_pause. It has to be here because the wait
+is in the middle of vm_fault_page. x86_64 programs and builds without
+YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-23.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -2429,7 +2429,17 @@
+ 			vm_object_unlock(object);
+ 			try_failed_count++;
+ 
++#if defined(YDK_XNU_USER)
++			{
++				extern uint32_t ydk_a64_fault_backoff(uint32_t n);
++				uint32_t n = ydk_a64_fault_backoff(try_failed_count);
++				if (n != 0) {
++					mutex_pause(n);
++				}
++			}
++#else
+ 			mutex_pause(try_failed_count);  /* wait a bit */
++#endif
+ 			vm_object_lock(object);
+ 
+ 			continue;

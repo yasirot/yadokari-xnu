@@ -50,4 +50,6 @@ jointest.c: スレッドが終わってから pthread_join が戻るまでの遅
 fedist.c: fork + exec を 300 回、1 回ずつ測った分布 (中央値、p99、遅い回の番号)。ubench の平均は初めの 1 回 (約 100 ms) に引かれる。
 fedist は -Only exit で fork + _exit だけを測る。
 keeptest.c: 使い回した ydkproc に残したビュー (ydk_keepro=1) から、古い中身や別のプロセスの中身が見えないかの確かめ。
+a64bench.ps1: ARM64 (macOS 26 と 27.3) の ubench と fedist を、小さな環境で本物の起動と同じ設定で回す。tests\a64\dyn.ps1 は --a64= を
+渡さないので、そのままでは YDK_IDLE_SHORT_US などの既定が入らず、27.3 の fork が 0.9 ms と 3〜6 ms に割れて見える (2026-12-23)。
 3 つとも SDK なしで作れる (MSYS2 の bash で build-jointest.sh)。できた build/jointest、build/fedist、build/keeptest を -Bin に渡す

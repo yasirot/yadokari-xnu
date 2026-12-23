@@ -125,7 +125,8 @@ static uint64_t abs_time(void)
 
 /*
  * gettimeofday を、x86_64 の commpage の時刻の欄 (XNU が毎秒書き直す) から答える。libsyscall の __commpage_gettimeofday_internal と同じ計算。
- * arm64 の commpage には時刻の欄を置いていないので、libSystem はいつもシステムコールに来る。欄が古い時などは 0 (XNU に聞く)
+ * ふだんは libSystem が arm64 の commpage の欄 (a64_ydk.c の ydk_a64_comm_timestamp) から自分で答える。ここに来るのは
+ * 欄が空の時 (commpage を作ってから 1 秒まで、ydk_a64_commtime=0) と、svc 116 を直に呼ぶもの。欄が古い時などは 0 (XNU に聞く)
  */
 static int time_of_day(uint64_t tv, uint64_t tz, uint64_t mat)
 {

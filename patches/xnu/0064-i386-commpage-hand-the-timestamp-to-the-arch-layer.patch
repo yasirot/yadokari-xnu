@@ -1,0 +1,52 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0064] i386: commpage: hand the timestamp to the arch layer
+
+arm64 programs have their own commpage, made by the arch layer. Its
+gettimeofday fields were empty, so libsystem always fell back to a system
+call. commpage_set_timestamp is the only place where XNU publishes these
+values (every second, and zeros before the clock is changed), and nothing in
+the arch layer is called at that time. So it has to be here.
+
+Pass the same values on after the x86_64 commpages are written. Nothing
+happens until the first arm64 program has started, and builds without
+YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-24.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/i386/commpage/commpage.c
++++ b/osfmk/i386/commpage/commpage.c
+@@ -818,6 +818,12 @@
+ 
+ 	p32->TimeStamp_tick = abstime;
+ 	p64->TimeStamp_tick = abstime;
++#if defined(YDK_XNU_USER)
++	{
++		extern void ydk_a64_comm_timestamp(uint64_t tick, uint64_t sec, uint64_t frac, uint64_t scale, uint64_t per);
++		ydk_a64_comm_timestamp(abstime, sec, frac, scale, tick_per_sec);
++	}
++#endif
+ }
+ 
+ /* Update _COMM_PAGE_MEMORY_PRESSURE.  Called periodically from vm's compute_memory_pressure()  */

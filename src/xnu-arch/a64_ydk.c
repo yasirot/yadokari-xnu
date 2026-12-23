@@ -63,6 +63,55 @@ ydk_a64_fast_on(void)
 	return a64_fast_mode;
 }
 
+/*
+ * パッチ 0063 (vm_fault.c の vm_fault_page) から: 書くページを写し先の object (vo_copy) へ移す前に、その錠が取れなかった時の待ち方。
+ * n は続けて失敗した回数。0 を返したらここで待ち終えている (呼び元は取り直す)。0 でなければ、その数で mutex_pause する。
+ *
+ * mutex_pause(1) は 50 µs のタイマーで眠る。arm64 のプロセスの fork の直後は、親 (ydk_forkcow) と子 (replay_ydk.c の fork_start) が
+ * 同じページを同時に解くので、親がここで眠り、親が busy にしたページを子も待って、2 つとも 60 µs ほど止まっていた (27.3 で fork 1 回に
+ * 約 2 回。2026-12-23)。錠は 1 µs ほどで空くので、初めの 5 回は眠らずに 1、2、4、8、16 µs 回って取り直す。錠は何も持っていない。
+ * x86_64 のプロセスは前のまま。起動の引数 ydk_a64_faultspin=0 で切る
+ */
+#define A64_FAULTSPIN_N 5
+uint32_t ydk_a64_fault_backoff(uint32_t n);
+uint32_t
+ydk_a64_fault_backoff(uint32_t n)
+{
+	extern bool ydk_a64_self(void);
+	static int on = -1;
+	if (on < 0) {
+		int v = 1;
+		(void)PE_parse_boot_argn("ydk_a64_faultspin", &v, sizeof(v));
+		on = v > 0;
+	}
+	if (on == 0 || n == 0 || !ydk_a64_self()) {
+		return n;
+	}
+	if (n > A64_FAULTSPIN_N) {
+		return n - A64_FAULTSPIN_N;
+	}
+	uint64_t end = mach_absolute_time() + ((uint64_t)NSEC_PER_USEC << (n - 1));
+	do {
+		__builtin_ia32_pause();
+	} while (mach_absolute_time() < end);
+	return 0;
+}
+
+/*
+ * 起動の引数 ydk_a64_commtime (既定 3): arm64 の commpage の時刻の欄。1: gettimeofday の欄、2: mach_absolute_time に mrs で時計を読ませる。
+ * 欄が無いと、gettimeofday は svc -3 (mach_absolute_time) と svc 116 の 2 回、変換したコードから抜ける (88 ns。2026-12-24)
+ */
+static int
+a64_commtime(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		int n = 3;
+		(void)PE_parse_boot_argn("ydk_a64_commtime", &n, sizeof(n));
+		v = n & 3;
+	}
+	return v;
+}
 static void
 a64_comm_fill(uint8_t *p)
 {
@@ -86,6 +135,33 @@ a64_comm_fill(uint8_t *p)
 		/* _COMM_PAGE_BOOTTIME_USEC: x86_64 (+0x0c8) → arm64 (+0x0a0)。0 のままだと libsystem が kern.boottime を毎回 34 回 sysctl する */
 		*(uint64_t *)(p + 0xa0) = *(const uint64_t *)(x + 0xc8);
 	}
+	if (a64_commtime() & 2) {
+		p[0x90] = 2; /* _COMM_PAGE_USER_TIMEBASE = USER_TIMEBASE_NOSPEC: mach_absolute_time は mrs CNTVCTSS_EL0 + 0x88 の欄 (0) */
+	}
+}
+
+/*
+ * パッチ 0064 (i386 の commpage_set_timestamp の終わり) から: gettimeofday の欄 (_COMM_PAGE_NEWTIMEOFDAY_DATA、+0x120) を x86_64 と同じ値にする。
+ * mach_absolute_time は x86_64 と同じ値なので、そのまま使える。毎秒と、時刻を直す時に来る (直す前は全部 0 で、libsystem は XNU に聞く)。
+ * commpage を作った直後は 0 のままで、次に来た時から効く。呼び元が時計の錠を持っているので、書くのはここだけ
+ */
+void ydk_a64_comm_timestamp(uint64_t tick, uint64_t sec, uint64_t frac, uint64_t scale, uint64_t per);
+void
+ydk_a64_comm_timestamp(uint64_t tick, uint64_t sec, uint64_t frac, uint64_t scale, uint64_t per)
+{
+	uint8_t *kva = __atomic_load_n(&a64_comm_kva, __ATOMIC_ACQUIRE);
+	if (kva == NULL || !(a64_commtime() & 1)) {
+		return;
+	}
+	volatile uint64_t *g = (volatile uint64_t *)(kva + 0x120);
+	g[0] = 0;
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	g[1] = sec;
+	g[2] = frac;
+	g[3] = scale;
+	g[4] = per;
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	g[0] = tick;
 }
 
 /* 1 枚を作って配線し、メモリの項目にする (osfmk/i386/commpage/commpage.c の commpage_allocate と同じ手順) */
@@ -113,7 +189,7 @@ a64_comm_make(void)
 	VME_OBJECT(e)->copy_strategy = MEMORY_OBJECT_COPY_NONE; /* 利用者の側に置いても写しを作らない */
 	vm_map_ilk_unlock(kernel_map);
 	a64_comm_fill((uint8_t *)ka);
-	a64_comm_kva = (uint8_t *)ka;
+	__atomic_store_n(&a64_comm_kva, (uint8_t *)ka, __ATOMIC_RELEASE); /* ydk_a64_comm_timestamp は錠なしで読む */
 	kr = mach_make_memory_entry(kernel_map, &size, ka, VM_PROT_READ, &h, NULL);
 	if (kr == KERN_SUCCESS) {
 		a64_comm_handle = h;
