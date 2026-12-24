@@ -1,0 +1,133 @@
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 4455d1dd7..a21b2f260 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -1925,7 +1925,12 @@ impl Creating {
+ /// present until it is shown, by the display while it shows the texture, and by each window draw
+ /// of it until the draw has finished on the GPU, so the block's memory stays while any of them
+ /// may read it. A `BLOCK_RELEASE` of a block that meets the span is answered only once every hold
+-/// of it has gone ([`Presented::after_shown`]).
++/// of it has gone ([`Presented::after_shown`]). A texture over a block's device cache lies in the
++/// host's own memory, which the texture itself keeps, so its hold names no span and holds up no
++/// release (yadokari-xnu's patch): an arm64 guest's display goes to sleep with no present after
++/// its last, and its WindowServer, which lets the shown surface's block go meanwhile, waits at the
++/// wake for that release's answer before it draws the next frame, the only thing that would end
++/// the hold.
+ pub(crate) struct DisplayHold {
+     /// The block the texture lies in, its offset and size; `None` for one in none.
+     span: Option<(u64, u64)>,
+@@ -4692,6 +4697,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 writers,
+                 owner,
+                 queued,
++                own_memory,
+             }) => {
+                 // The process that made the texture over the surface the display shows owns the
+                 // scanout (WindowServer): its compiles go first.
+@@ -4700,7 +4706,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 // compositor by it.
+                 reims_vgpu_vulkan::rt_platform::diag::presented(owner);
+                 // Its block is held from here, before the texture's destroy and the block's
+-                // release can come: the present shows it later.
++                // release can come: the present shows it later. One in the host's own memory
++                // holds no block ([`DisplayHold`]).
++                let span = span.filter(|_| !own_memory);
+                 let shown = presented.hold(texture, view, span, queued);
+                 let color = staging.lock().take();
+                 self.presents.present(
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index fa9197159..47d0f9c0c 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -894,6 +894,10 @@ pub(crate) struct SurfacePresent<P: Platform> {
+     /// pages), nor one over the block's view of its pages (a wide home there): the guest's CPU
+     /// writes those.
+     pub(crate) queued: bool,
++    /// Whether the texture lies in the host's own memory alone, its block's device cache, which
++    /// the texture keeps: nothing of the block or of the surface's pages is read through it, so
++    /// the display may show it past the block's `BLOCK_RELEASE` (yadokari-xnu's patch).
++    pub(crate) own_memory: bool,
+ }
+ 
+ /// The context an object id lies in.
+@@ -4074,10 +4078,10 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 _ => None,
+             })
+             .flatten()?;
+-        let queued = over_cache
+-            && span.is_some_and(|(block, _)| {
+-                self.surface_caches.has(block) && self.surface_caches.identity(block).is_none()
+-            });
++        let own_memory =
++            over_cache && span.is_some_and(|(block, _)| self.surface_caches.has(block));
++        let queued = own_memory
++            && span.is_some_and(|(block, _)| self.surface_caches.identity(block).is_none());
+         let mut writers: Vec<RgfxSurfaceWriter> = writers_at
+             .and_then(|at| self.region.surface_writers(at))
+             .map(|record| {
+@@ -4105,6 +4109,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             writers,
+             owner: context_of(obj_id),
+             queued,
++            own_memory,
+         })
+     }
+ 
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index 674d3fbdb..cc963ed76 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -9813,6 +9813,53 @@ fn a_presented_surface_s_block_waits_for_the_display() {
+     assert_eq!(answer_of(&mut guest, release), RGFX_STATUS_OK);
+ }
+ 
++/// A presented surface that lies in its block's device cache, the host's own memory, holds up no
++/// release of the block: the release is answered while the display still shows the surface, as an
++/// arm64 guest whose display sleeps with no later present needs it to be, and the display goes on
++/// showing the texture, which keeps the memory, until the next present
++#[test]
++fn a_shown_surface_in_a_device_cache_holds_up_no_release_of_its_block() {
++    let features =
++        pages_16k_here() | u64::from(RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_SURFACE_CACHE);
++    let (device, _platform, _ram, page) = surface_device_taking(8, features);
++    let mut guest = Guest::new(&device);
++    guest.send(&device, block_grant(1, SURFACE_BLOCK, SURFACE_BLOCK_SIZE));
++    let mut pages = surface_pages(&device, page, &[(1, 4)]);
++    pages.extend_from_slice(
++        RgfxSurfacePagesCache {
++            flags: reims_vgpu_graphics::wire::RGFX_SURFACE_PAGES_CACHED,
++            reserved_04: 0,
++        }
++        .as_bytes(),
++    );
++    assert_eq!(answered(&device, &mut guest, pages), RGFX_STATUS_OK);
++    guest.send(&device, resource_id_chunk(1, 0));
++    guest.send(&device, buffer_over_surface_pages(obj(1, 2), 4 * page));
++    guest.send(
++        &device,
++        texture_from_iosurface(obj(1, 3), 1, obj(1, 2), 0x77, 64, 0x400),
++    );
++    assert_eq!(
++        answered(&device, &mut guest, present_surface(0x77)),
++        RGFX_STATUS_OK
++    );
++    assert_eq!(shown_width(&device), Some(64));
++
++    guest.send(&device, object_destroy(obj(1, 3)));
++    guest.send(&device, object_destroy(obj(1, 2)));
++    guest.send(&device, block_release(1, SURFACE_BLOCK, SURFACE_BLOCK_SIZE));
++    let release = guest.seqno;
++    assert_eq!(answer_of(&mut guest, release), RGFX_STATUS_OK);
++    assert_eq!(shown_width(&device), Some(64), "shown past the release");
++
++    // The scanout is presented: the display lets go of the texture.
++    assert_eq!(
++        answered(&device, &mut guest, present_surface(0)),
++        RGFX_STATUS_OK
++    );
++    assert_eq!(shown_width(&device), None);
++}
++
+ /// The host's read of the display holds a presented surface's block while its draw reads it, and
+ /// a release of the block that waits for that hold alone is answered once the draw has finished,
+ /// raising the control vector on a thread the header names for the raise, never inside the read

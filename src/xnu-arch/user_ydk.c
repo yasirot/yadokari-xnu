@@ -533,7 +533,38 @@ static struct {
 	uint64_t *c_vas; /* 非 NULL なら単一ページ同期の VA を収集するモード (単一スレッド fork 用) */
 	uint32_t *c_n;
 	uint32_t c_cap;
+	uint64_t cur; /* ydk_rp_fault が今解いているページ (無ければ UINT64_MAX) */
 } rp_defer[RP_DEFER_SLOTS];
+static uint64_t rp_unmaps, rp_pipe_stale; /* 先送りせずに外した同期、渡す前に変わっていたページ (faround_print が出す) */
+
+extern bool ydk_a64_on(void);
+
+/*
+ * 全部の範囲を先送りしている間に来た同期が「外す」方か (PTE の無いページがあるか)。先送りの終わりは、解いたページ (done[]) を置くだけで、
+ * 外す方は見ない。だから外す同期まで飲み込むと、ホストのビューは古い物理ページを指したまま残る。
+ * 空きメモリが少ない時、vm_fault の中のファイルの読み込み (vm_object_upl_request) は、同じファイルのきれいなページを vm_object_page_grab で
+ * 盗んで使い回す。そのページをこのプロセスも写していると、その pmap_disconnect の同期がここに来る (2026-12-24、iOS シミュレーターの
+ * プロセスで、共有キャッシュの実行ページに別のファイルの中身が見えていた)。
+ * 今解いているページ (cur) だけは、COW の置き換えで一度 PTE が消えるが、すぐ新しいページが入り done[] に載るので、先送りしてよい
+ */
+static bool
+rp_is_unmap(pmap_t pmap, uint64_t start, uint64_t end, uint64_t cur)
+{
+	uint64_t va = start & ~(uint64_t)PAGE_MASK;
+	if (va == cur && end - va <= PAGE_SIZE) {
+		return false;
+	}
+	if (end - va > 512 * PAGE_SIZE) {
+		return true; /* 大きい範囲は見ずに、その場で合わせる */
+	}
+	for (; va < end; va += PAGE_SIZE) {
+		pt_entry_t *pte = pmap_pte(pmap, va);
+		if (pte == NULL || !(*pte & INTEL_PTE_VALID)) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static bool
 replay_defers(pmap_t pmap, uint64_t start, uint64_t end)
@@ -552,10 +583,30 @@ replay_defers(pmap_t pmap, uint64_t start, uint64_t end)
 				}
 				return false;
 			}
+			/* 範囲を限った先送り (pp_snapshot) は、終わりに範囲の全部を外す方も含めて合わせるので、飲み込んでよい */
+			if (rp_defer[i].hi == UINT64_MAX && ydk_a64_on() && rp_is_unmap(pmap, start, end, rp_defer[i].cur)) {
+				__atomic_fetch_add(&rp_unmaps, 1, __ATOMIC_RELAXED);
+				return false;
+			}
 			return true;
 		}
 	}
 	return false;
+}
+
+/* 先送りの間の、書きもありうる vm_fault (COW の置き換えの「外す」を先送りさせるため、今のページを覚えさせる) */
+kern_return_t ydk_rp_fault(int slot, vm_map_t map, uint64_t va, vm_prot_t prot);
+kern_return_t
+ydk_rp_fault(int slot, vm_map_t map, uint64_t va, vm_prot_t prot)
+{
+	if (slot >= 0) {
+		rp_defer[slot].cur = va & ~(uint64_t)PAGE_MASK;
+	}
+	kern_return_t kr = vm_fault(map, va, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
+	if (slot >= 0) {
+		rp_defer[slot].cur = UINT64_MAX;
+	}
+	return kr;
 }
 
 static int
@@ -570,6 +621,7 @@ ydk_replay_sync_begin_range(pmap_t pmap, uint64_t lo, uint64_t hi)
 			rp_defer[i].c_vas = NULL;
 			rp_defer[i].c_n = NULL;
 			rp_defer[i].c_cap = 0;
+			rp_defer[i].cur = UINT64_MAX;
 			rp_defer[i].pmap = pmap;
 			__atomic_fetch_add(&ydk_replay_defer_active, 1, __ATOMIC_RELEASE);
 			return i;
@@ -591,6 +643,7 @@ ydk_replay_sync_begin_collect(pmap_t pmap, uint64_t *vas, uint32_t cap, uint32_t
 			rp_defer[i].c_vas = vas;
 			rp_defer[i].c_n = n_out;
 			rp_defer[i].c_cap = cap;
+			rp_defer[i].cur = UINT64_MAX;
 			rp_defer[i].pmap = pmap;
 			__atomic_fetch_add(&ydk_replay_defer_active, 1, __ATOMIC_RELEASE);
 			return i;
@@ -700,6 +753,33 @@ ydk_replay_pipe_upid(pmap_t pmap)
 	return upmap[idx].upid;
 }
 
+/*
+ * ためたページをホストへ渡す。ためている間に pageout がそのページを外していると、古い物理ページを後から置いてしまうので、同期の錠の中で
+ * PTE を読み直し、変わったものは渡さない (外した方の同期は済んでいる。要れば次のフォルトで置く)
+ */
+static int
+pipe_push(pmap_t pmap, int32_t upid, struct ydk_umap_ent *buf, uint32_t n, uint32_t fl)
+{
+	if (!ydk_a64_on()) {
+		return ydk_host->umap_batch(upid, buf, n, fl);
+	}
+	ydk_pmap_sync_lock(pmap);
+	uint32_t k = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		pt_entry_t *pte = pmap_pte(pmap, buf[i].va);
+		if (pte != NULL && (*pte & INTEL_PTE_VALID) && pte_to_pa(*pte) == buf[i].pa) {
+			buf[k] = buf[i];
+			buf[k++].prot = pte_prot(*pte);
+		}
+	}
+	if (k != n) {
+		__atomic_fetch_add(&rp_pipe_stale, n - k, __ATOMIC_RELAXED);
+	}
+	int r = (k > 0 || (fl & YDK_UMAP_F_SYNC)) ? ydk_host->umap_batch(upid, buf, k, fl) : 0;
+	ydk_pmap_sync_unlock(pmap);
+	return r;
+}
+
 void ydk_replay_pipe_add(pmap_t pmap, int32_t upid, uint64_t va, struct ydk_umap_ent *buf, uint32_t *nbuf, uint32_t thresh, int *pushed);
 void
 ydk_replay_pipe_add(pmap_t pmap, int32_t upid, uint64_t va, struct ydk_umap_ent *buf, uint32_t *nbuf, uint32_t thresh, int *pushed)
@@ -735,7 +815,7 @@ ydk_replay_pipe_add(pmap_t pmap, int32_t upid, uint64_t va, struct ydk_umap_ent 
 	buf[n].pad = 0;
 	n++;
 	if (n >= thresh && ydk_host->umap_batch != NULL) {
-		if (ydk_host->umap_batch(upid, buf, n, YDK_UMAP_F_ASYNC) != 0) {
+		if (pipe_push(pmap, upid, buf, n, YDK_UMAP_F_ASYNC) != 0) {
 			panic("ydk: user map async batch failed upid %d n %u va %#llx", upid, n, (unsigned long long)buf[0].va);
 		}
 		*pushed = 1;
@@ -756,7 +836,7 @@ ydk_replay_pipe_finish(int slot, pmap_t pmap, int32_t upid, struct ydk_umap_ent 
 	}
 	uint32_t fl = (pushed ? YDK_UMAP_F_SYNC : 0u) | (prefetch ? YDK_UMAP_F_PREFETCH : 0u);
 	if (ydk_host->umap_batch != NULL) {
-		if (ydk_host->umap_batch(upid, buf, nbuf, fl) != 0) {
+		if (pipe_push(pmap, upid, buf, nbuf, fl) != 0) {
 			panic("ydk: user map sync batch failed upid %d n %u", upid, nbuf);
 		}
 	} else {
@@ -766,7 +846,6 @@ ydk_replay_pipe_finish(int slot, pmap_t pmap, int32_t upid, struct ydk_umap_ent 
 			}
 		}
 	}
-	(void)pmap;
 }
 
 /* pmap_sync.c から: ユーザーの pmap の [start, end) が変わった */
@@ -2832,6 +2911,10 @@ faround_print(void)
 		kprintf("ydk_fc: ファイルの私的な写しへの書きの先置き (ydk_facow=1) %llu 回で %llu 枚\n", (unsigned long long)fw_trips,
 		    (unsigned long long)fw_pages);
 	}
+	if (rp_unmaps > 0 || rp_pipe_stale > 0) {
+		kprintf("ydk_fc: 先送りの間に来た「外す」同期をその場で流した %llu 回、渡す前に変わっていて置かなかった %llu 枚\n",
+		    (unsigned long long)rp_unmaps, (unsigned long long)rp_pipe_stale);
+	}
 	/* ydk_diskwho=1: 読みを process の名前ごとに (disk_ydk.c) */
 	extern void ydk_diskwho_print(void);
 	ydk_diskwho_print();
@@ -3079,7 +3162,7 @@ forkcow_return(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 		if (pte != NULL && (*pte & INTEL_PTE_VALID) && (*pte & INTEL_PTE_WRITE)) {
 			continue;
 		}
-		if (vm_fault(map, u->fc_va[i], VM_PROT_READ | VM_PROT_WRITE, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) ==
+		if (ydk_rp_fault(dslot, map, u->fc_va[i], VM_PROT_READ | VM_PROT_WRITE) ==
 		    KERN_SUCCESS) {
 			__atomic_fetch_add(&fk_pages, 1, __ATOMIC_RELAXED);
 			if (ndone < 64) {
@@ -3373,7 +3456,7 @@ stack_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 		uint32_t ndone = 0;
 		for (uint64_t i = 0; i < npg; i++) {
 			uint64_t va = lo + i * PAGE_SIZE;
-			if (vm_fault(map, va, VM_PROT_READ | VM_PROT_WRITE, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) ==
+			if (ydk_rp_fault(dslot, map, va, VM_PROT_READ | VM_PROT_WRITE) ==
 			    KERN_SUCCESS) {
 				__atomic_fetch_add(&sf_pages, 1, __ATOMIC_RELAXED);
 				if (pipe_upid > 0) {
@@ -3385,7 +3468,7 @@ stack_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 		}
 		if (pipe_upid > 0) {
 			if (npbuf > 0) {
-				(void)ydk_host->umap_batch(pipe_upid, pbuf, npbuf, YDK_UMAP_F_ASYNC);
+				(void)pipe_push(pmap, pipe_upid, pbuf, npbuf, YDK_UMAP_F_ASYNC);
 			}
 			replay_sync_end_slot(dslot);
 		} else {
@@ -3539,7 +3622,7 @@ stack_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 		    !vm_map_check_protection(map, va, va + PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE, VM_SANITIZE_CALLER_USERACC)) {
 			continue;
 		}
-		if (vm_fault(map, va, VM_PROT_READ | VM_PROT_WRITE, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) ==
+		if (ydk_rp_fault(dslot, map, va, VM_PROT_READ | VM_PROT_WRITE) ==
 		    KERN_SUCCESS) {
 			__atomic_fetch_add(&sf_pages, 1, __ATOMIC_RELAXED);
 			if (ndone < AP_OFFS) {
@@ -3676,7 +3759,7 @@ prot_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 				if (pte != NULL && (*pte & INTEL_PTE_VALID) && (*pte & INTEL_PTE_WRITE)) {
 					continue;
 				}
-				if (vm_fault(map, va, VM_PROT_READ | VM_PROT_WRITE, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) ==
+				if (ydk_rp_fault(dslot, map, va, VM_PROT_READ | VM_PROT_WRITE) ==
 				    KERN_SUCCESS) {
 					__atomic_fetch_add(&pp_copy_pages, 1, __ATOMIC_RELAXED);
 					if (ndone < 64) {
@@ -3802,7 +3885,7 @@ prot_prefault(struct ydk_uthread *u, thread_t th, x86_saved_state64_t *ss)
 	uint64_t done[64];
 	uint32_t ndone = 0;
 	for (uint32_t i = 0; i < nro; i++) {
-		if (vm_fault(map, ro[i], VM_PROT_READ | VM_PROT_WRITE, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) ==
+		if (ydk_rp_fault(dslot, map, ro[i], VM_PROT_READ | VM_PROT_WRITE) ==
 		    KERN_SUCCESS) {
 			__atomic_fetch_add(&pp_pages, 1, __ATOMIC_RELAXED);
 			done[ndone++] = ro[i];
@@ -6212,8 +6295,7 @@ urun_retry:;
 							if (pte != NULL && (*pte & INTEL_PTE_VALID) && (*pte & INTEL_PTE_WRITE)) {
 								continue;
 							}
-							if (vm_fault(th->map, va, VM_PROT_READ | VM_PROT_WRITE, FALSE, VM_KERN_MEMORY_NONE,
-							        THREAD_UNINT, NULL, 0) == KERN_SUCCESS && ndone < 16) {
+							if (ydk_rp_fault(dslot, th->map, va, VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS && ndone < 16) {
 								done[ndone++] = va;
 							}
 						}

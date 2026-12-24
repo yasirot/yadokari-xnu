@@ -654,6 +654,7 @@ static void prof_flush(void)
 	VirtualFree(bl, 0, MEM_RELEASE);
 }
 
+static int dsc_gone; /* 1: 共有領域を外した (dsc_removed) */
 /* 終わる前 (exit、exec): 変換したものを取っておき、数を出す */
 static void leaving(void)
 {
@@ -661,7 +662,8 @@ static void leaving(void)
 		return;
 	prof_flush();
 	a64_aot_save((uint64_t)16 << 20);
-	a64_aot_count();
+	if (!dsc_gone) /* 共有領域の番地に別のものを置いたプロセス: よく使うページの一覧 (番地で覚える) に混ぜない */
+		a64_aot_count();
 	if (stat_on) {
 		LARGE_INTEGER f, q;
 		QueryPerformanceFrequency(&f);
@@ -739,6 +741,8 @@ static int own_trap(int idx, struct a64_cpu *c, uint32_t trapno, const uint64_t 
 #include "../a64/tbfix.h" /* tb_fixes (timebase の直しの表。arch 層の arm64e の影も使う) */
 #include "../a64/tbfile.h" /* tb_files (共有キャッシュの外の Mach-O の分) */
 static uint64_t dsc_base; /* shared_region_check_np の答え (このプロセスの共有キャッシュの頭) */
+#define DSC_REGION 0x180000000ull     /* arm64 の共有領域 (XNU の SHARED_REGION_BASE_ARM64) */
+#define DSC_REGION_LEN 0x280000000ull /* SHARED_REGION_SIZE_ARM64 (10 GB) */
 static int tb_on = -1;
 
 static int tb_enabled(void)
@@ -825,12 +829,38 @@ static void tb_fix(int idx, struct a64_cpu *c)
 	tb_apply(idx, c, fx, nf, slide);
 }
 
+/*
+ * shared_region_check_np(NULL) の後: XNU が共有領域をプロセスから外した。iOS シミュレーターのプログラムでは、Mac の dyld が頭を聞いた後でこれを呼び、
+ * dyld_sim が iOS 用のキャッシュを同じ領域の中 (0x1C0000000) に置く。頭の番地を忘れ、そこにあったコードの変換を全部捨てる。忘れずにいた時は、
+ * libpthread の初めの bsdthread_register の後の tb_fix が外した頭を読んで SIGBUS になり、launchd_sim が起き上がらなかった (2026-12-24)
+ */
+static void dsc_removed(void)
+{
+	extern volatile long a64_dsc_state; /* aot.c。1 のままだと、領域の中のコードを初めて走らせる時に、一覧の覚えている頭 (もう無い) を読む */
+	dsc_base = 0;
+	dsc_gone = 1;
+	if (!jit_on)
+		return;
+	extern void a64_aot_region_gone(void);
+	InterlockedExchange(&a64_dsc_state, 0);
+	a64_jit_inval(DSC_REGION, DSC_REGION_LEN);
+	a64_aot_region_gone();
+}
+
 /* mmap の後: 共有キャッシュの外の Mach-O (tbfile.h) の __TEXT なら直す。x は頼んだ引数、c->x[0] が置いた所 */
 static void tb_mapped(int idx, struct a64_cpu *c, const uint64_t *x)
 {
 	size_t k = 0;
 	if (!(x[2] & 4) || (x[3] & 0x1000)) /* PROT_EXEC で、MAP_ANON でないもの */
 		return;
+	if (x[1] == TB_SIM_TEXT && tb_enabled()) { /* iOS シミュレーターの共有キャッシュ (dyld_sim が置く) */
+		const uint64_t at = c->x[0];
+		uint8_t head[0x68];
+		memcpy(head, (const void *)(uintptr_t)at, sizeof head); /* ゲストのメモリ */
+		if (!memcmp(head, "dyld_v1   arm64", 16) && !memcmp(head + 0x58, tb_uuid_sim27, 16))
+			tb_apply(idx, c, tb_fixes_sim27, sizeof tb_fixes_sim27 / sizeof *tb_fixes_sim27, at - TB_SIM_VA);
+		return;
+	}
 	while (k < sizeof tb_files / sizeof *tb_files && tb_files[k].text != x[1])
 		k++;
 	if (k == sizeof tb_files / sizeof *tb_files || !tb_enabled())
@@ -950,6 +980,8 @@ static void svc(int idx, struct a64_cpu *c)
 			if (jit_on && jc_keep_on())
 				a64_dmap_jc_restore(&thr[idx]->j);
 		}
+		if (n == 294 && !(c->nzcv & A64_C) && !x[0])
+			dsc_removed();
 		/* bsdthread_register (libpthread の初め。dyld の後で、共有キャッシュのコードはまだほとんど走っていない): timebase の決め打ちを直す */
 		if (n == 366 && !(c->nzcv & A64_C))
 			tb_fix(idx, c);
@@ -1123,6 +1155,8 @@ int ydk_a64_clean(int idx)
 		a64_dmap_jc_save(&thr[idx]->j);
 	if (!a64_aot_recycle())
 		return 0;
+	dsc_base = 0;
+	dsc_gone = 0;
 	memset(thr[idx], 0, sizeof *thr[idx]); /* スレッドの一覧は a64_jit_rewind が空にした */
 	st_born = st_fault_at[idx] = 0;
 	st_fault_n = st_fault_tsc = st_sys_n = st_sys_tsc = 0;

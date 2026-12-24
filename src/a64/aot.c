@@ -94,9 +94,18 @@ int a64_dmap_active(void)
 {
 	return dmap_dsc_active() || a64_dmap_bin_active();
 }
+/*
+ * 1: 共有領域を外したプロセス (iOS シミュレーター)。同じ番地に iOS のキャッシュが来るので、番地だけで direct map のページとみなすと、変換したものを
+ * a64.aot に書かず、プロセスごとに変換し直していた (2026-12-24)
+ */
+static int region_gone;
+void a64_aot_region_gone(void)
+{
+	region_gone = 1;
+}
 static int dmap_has_page(u64 base)
 {
-	if (dmap_on && dview && base >= dsc_va) {
+	if (dmap_on && dview && !region_gone && base >= dsc_va) {
 		const u64 pg = (base - dsc_va) >> 12;
 		if (pg < dmap_npages && dmap_index[pg])
 			return 1;
@@ -1104,6 +1113,7 @@ int a64_aot_recycle(void)
 		return 0;
 	int keep = !hot_at || (!hot_old && hot->va == hot_va && !memcmp(hot->uuid, hot_uuid, 16) && (u32)(hot->gen - hot_gen) < HOT_STALE);
 	region_va = 0;
+	region_gone = 0;
 	if (dmap_on)
 		__atomic_store_n(&dmap_dead, 0, __ATOMIC_RELEASE);
 	if (bmap_on) {

@@ -25,6 +25,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include "hostnet.h"
+#include "pushbrake.h"
 #ifdef YDK_HAVE_SLIRP
 #include <libslirp.h>
 #endif
@@ -255,8 +256,16 @@ static void log_frame(int out, const uint8_t *p, size_t len)
 		log_line("%s IPv4 proto %u %s → %s", dir, proto, src, dst);
 }
 
+static struct pushbrake brake;
+static int brake_on; /* YDK_NET_PUSH_BRAKE=1 (main.c が --a64 の時に入れる) */
+
 static void net_summary(void)
 {
+	if (enabled && brake_on)
+		log_line("push の sandbox: 「無い」と答えた DNS %llu 個、出さなかったフレーム %llu 個 (番地 %u 個)", (unsigned long long)brake.dns,
+			 (unsigned long long)brake.sandbox, brake.nip);
+	if (enabled && brake.dropped)
+		log_line("push サーバーへのつなぎ直しが多すぎるので、外へ出さなかった SYN %llu 個 (pushbrake.h)", (unsigned long long)brake.dropped);
 	if (enabled)
 		log_line("送った %lld フレーム、受けた %lld フレーム (%.1f MB)、落とした (送る輪 %ld、受ける輪 %ld)", (long long)n_tx,
 			 (long long)n_rx, (double)rx_bytes / 1e6, (long)tx_dropped, (long)rx_dropped);
@@ -469,6 +478,22 @@ static DWORD WINAPI net_thread(void *arg)
 	for (;;) {
 		while (pop_tx(&f)) {
 			n_tx++;
+			if (brake_on && pb_dns_block(&brake, f.data, f.len)) {
+				if (brake.dns == 1)
+					log_line("push の sandbox サーバーの名前は、外へ聞かずに「無い」と答える (YDK_NET_PUSH_BRAKE=0 で切る)");
+				cb_send_packet(f.data, f.len, NULL);
+				continue;
+			}
+			if (brake_on && pb_sandbox(&brake, f.data, f.len)) {
+				if (brake.sandbox == 1)
+					log_line("push の sandbox サーバーに DNS を通らずにつないだ: この番地へは、もう出さない");
+				continue;
+			}
+			if (brake_on && !pb_allow(&brake, f.data, f.len, now_ns() / 1000000)) {
+				if (brake.dropped == 1)
+					log_line("push サーバーへのつなぎ直しが多すぎる: ここから 1 分に 1 回だけ通す (YDK_NET_PUSH_BRAKE=0 で切る)");
+				continue;
+			}
 			log_frame(1, f.data, f.len);
 			sl.input(slirp, f.data, (int)f.len);
 		}
@@ -565,6 +590,8 @@ int hostnet_start(void (*wake)(void))
 	const char *lm = getenv("YDK_NET_LOG");
 	if (lm && *lm)
 		log_mode = atoi(lm) == 1 ? 2 : atoi(lm) == 0 ? 0 : 1;
+	const char *pb = getenv("YDK_NET_PUSH_BRAKE");
+	brake_on = pb && *pb && *pb != '0';
 	const char *rl = getenv("YDK_NET_RX_LIMIT_MB");
 	if (rl && *rl) {
 		rx_limit = atoll(rl) * 1000000;

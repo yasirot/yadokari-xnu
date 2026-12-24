@@ -3766,10 +3766,19 @@ int hostfs_finish(char *err, size_t errlen)
 	return r;
 }
 
-/* 共有キャッシュのファイルの頭か。arm64 のもの ("dyld_v1  arm64e") は書き換える命令が無いので数えない */
+/*
+ * x86_64 の共有キャッシュのファイルの頭か。arm64 のものは書き換える命令が無いので数えない。名前は 15 文字になるように空白で右に寄せてある:
+ * Mac は "dyld_v1  arm64e"、iOS シミュレーターは "dyld_v1   arm64"。空白 2 つだけを見ていた時は、シミュレーターのキャッシュを x86_64 とみなして
+ * 2931 ページを書き換えていた (2026-12-24)
+ */
 static int dsc_x86(const uint8_t *h)
 {
-	return !memcmp(h, "dyld_v1", 7) && memcmp(h + 7, "  arm64", 7);
+	int i = 7;
+	if (memcmp(h, "dyld_v1", 7))
+		return 0;
+	while (i < 10 && h[i] == ' ')
+		i++;
+	return memcmp(h + i, "arm64", 5) != 0;
 }
 
 static int hostfs_finish_scan(char *err, size_t errlen)

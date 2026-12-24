@@ -1,0 +1,66 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0068] host_info: tell an arm64 program that the host is arm64
+
+host_info(HOST_BASIC_INFO) answers slot_type(), the CPU this kernel is built
+for (x86_64). The sysctls (hw.cputype and others) already answer arm64 to an
+arm64 program, so the two disagreed. CoreSimulator of Xcode 27.3 asks
+host_info() which architectures a simulator can use, found none in common with
+an arm64-only runtime, and CoreSimulatorService aborted on the first element of
+an empty array when a simulator was started.
+
+Answer CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E and CPU_THREADTYPE_NONE when the
+calling process is arm64.
+
+x86_64 programs and builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-24.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -253,6 +253,24 @@
+ 			*count = HOST_BASIC_INFO_OLD_COUNT;
+ 		}
+ 
++#if defined(YDK_XNU_USER) && !defined(__arm64__)
++		{
++			/*
++			 * yadokari-xnu (patch 0068): slot_type() is the x86_64 this
++			 * kernel is built for. Tell an arm64 program the CPU it runs
++			 * as, the same as its sysctl hw.cputype.
++			 */
++			extern bool ydk_a64_self(void);
++			if (ydk_a64_self()) {
++				basic_info->cpu_type = CPU_TYPE_ARM64;
++				basic_info->cpu_subtype = CPU_SUBTYPE_ARM64E;
++				if (*count >= HOST_BASIC_INFO_COUNT) {
++					basic_info->cpu_threadtype = CPU_THREADTYPE_NONE;
++				}
++			}
++		}
++#endif
++
+ 		return KERN_SUCCESS;
+ 	}
+ 

@@ -86,12 +86,20 @@ static unsigned ydk_cs_marked, ydk_cs_platform;
 extern void *ydk_ent_from_blob(const void *blob, size_t len);
 extern int csblob_get_entitlements(struct cs_blob *csblob, void **out_start, size_t *out_length);
 
+/* 起動の引数 ydk_dyld_env=1 (小さな環境での確かめ用) か。ydk_a64=1 の時だけ */
+static bool
+ydk_dyld_env(void)
+{
+	extern bool ydk_a64_on(void);
+	uint32_t v = 0;
+	return ydk_a64_on() && PE_parse_boot_argn("ydk_dyld_env", &v, sizeof(v)) && v != 0;
+}
 static int
 ydk_vnode_check_signature(struct vnode *vp, struct label *label, cpu_type_t cpu_type, struct cs_blob *cs_blob,
     unsigned int *cs_flags, unsigned int *signer_type, int flags, unsigned int platform, char **fatal_failure_desc,
     size_t *fatal_failure_desc_len)
 {
-	(void)label, (void)cpu_type, (void)signer_type, (void)flags, (void)platform;
+	(void)label, (void)cpu_type, (void)signer_type, (void)platform;
 	(void)fatal_failure_desc, (void)fatal_failure_desc_len;
 	static int cslog = -1;
 	if (cslog < 0 && !PE_parse_boot_argn("ydk_cslog", &cslog, sizeof(cslog))) {
@@ -154,6 +162,10 @@ ydk_vnode_check_signature(struct vnode *vp, struct label *label, cpu_type_t cpu_
 		if (csblob_get_entitlements(cs_blob, &start, &len) == 0 && start != NULL) {
 			cs_blob->csb_entitlements = ydk_ent_from_blob(start, len); /* 作った参照をそのまま渡す */
 		}
+	}
+	/* iOS シミュレーターの dyld_sim: 本物の AMFI は Apple の署名を見て platform binary にする。署名の platform の欄は 0 なので、確かめ用の ydk_dyld_env=1 (下の ydk_amfi_dyld_policy) の時だけまねる */
+	if ((flags & MAC_VNODE_CHECK_DYLD_SIM) && ydk_dyld_env()) {
+		*cs_flags |= CS_PLATFORM_BINARY;
 	}
 	if (cs_blob != NULL && cs_blob->csb_cd != NULL && cs_blob->csb_cd->platform != 0) {
 		*cs_flags |= CS_PLATFORM_BINARY;
@@ -922,10 +934,13 @@ ydk_macsc_log(const char *pol, int call, user_addr_t arg)
  * 共有キャッシュの古い SafariCore を読み、SafariBookmarksSyncAgent などが「Symbol missing」で落ち続けた (2026-12-17)。
  * ydk_a64=1 の時だけ (ほかの起動の動きは変えない)。許すのは @ のパスとこれだけ。外から渡す環境変数 (DYLD_*) の差し替えや表示、別の共有キャッシュ、fallback のパス、interpose は
  * 今までどおり許さない (SIP の効いたプラットフォームのバイナリと同じ。全部のプロセスの動きを一度に変えないため)
+ * 起動の引数 ydk_dyld_env=1 (小さな環境での確かめ用。ydk_a64=1 の時だけ) では、それも許す: iOS シミュレーターのプログラムは、DYLD_ROOT_PATH が
+ * 無いと dyld が始めない
  */
 #define YDK_AMFI_DYLD_INPUT_RESTRICT_SEG        (1ULL << 1)
 #define YDK_AMFI_DYLD_OUTPUT_ALLOW_AT_PATH      (1ULL << 0)
 #define YDK_AMFI_DYLD_OUTPUT_ALLOW_EMBEDDED_VARS (1ULL << 7)
+#define YDK_AMFI_DYLD_OUTPUT_ALLOW_ENV_VARS     (0x1eULL) /* パス (bit 1)、別の共有キャッシュ (2)、fallback のパス (3)、表示 (4) */
 
 static uint64_t
 ydk_amfi_dyld_policy(struct proc *p, uint64_t in)
@@ -934,7 +949,10 @@ ydk_amfi_dyld_policy(struct proc *p, uint64_t in)
 		return 0;
 	}
 	extern bool ydk_a64_on(void);
-	return YDK_AMFI_DYLD_OUTPUT_ALLOW_AT_PATH | (ydk_a64_on() ? YDK_AMFI_DYLD_OUTPUT_ALLOW_EMBEDDED_VARS : 0);
+	if (!ydk_a64_on()) {
+		return YDK_AMFI_DYLD_OUTPUT_ALLOW_AT_PATH;
+	}
+	return YDK_AMFI_DYLD_OUTPUT_ALLOW_AT_PATH | YDK_AMFI_DYLD_OUTPUT_ALLOW_EMBEDDED_VARS | (ydk_dyld_env() ? YDK_AMFI_DYLD_OUTPUT_ALLOW_ENV_VARS : 0);
 }
 
 /*

@@ -350,6 +350,20 @@ static const struct tb_fix tb_fixes_26C62[] __attribute__((unused)) = {
 	{0x2bfac76acull, 1, {0x52800fa9}, {0x52800069}, "CoreAudioKit ×125÷3"},
 };
 
+/*
+ * iOS 27 のシミュレーターのキャッシュ (dyld_sim_shared_cache_arm64。Xcode 27.3 のランタイム) の表。dyld_sim がファイルから mmap で置く (共有領域ではない) ので、
+ * ydkproc が置いた後に、__TEXT の mapping の長さと UUID で選んで直す (a64run.c の tb_mapped)。直さないと Task.sleep がすぐ戻り、homed (「30 分後」の予約を
+ * 毎秒 1,000 回)、axassetsd、suggestd、parsecd が空回りして、シミュレーターを起こしている間ずっと CPU が 100% だった (2026-12-24)。
+ * まだ: オーディオの一式 (24e6 と ×125÷3 が AudioToolboxCore などにある)
+ */
+#define TB_SIM_VA 0x1c0000000ull
+#define TB_SIM_TEXT 0x614b0000ull /* 1 つ目の mapping の長さ */
+static const uint8_t tb_uuid_sim27[16] __attribute__((unused)) = {0x28, 0x14, 0x46, 0x8a, 0xfb, 0xe5, 0x36, 0x8d, 0xb4, 0xe9, 0x3e, 0xd0, 0xf3, 0x91, 0x18, 0x8b};
+static const struct tb_fix tb_fixes_sim27[] __attribute__((unused)) = {
+	/* b の先は 0x1c157d3b4 (cmp w5, #3) */
+	{0x1c157d49cull, 4, {0x54fff968, 0xb200f3e9, 0xeb09011f, 0x54000663}, {0x54fff968, 0xaa0803f5, 0x17ffffc4, 0x54000663}, "iOS swift_dispatchEnqueueWithDeadline"},
+};
+
 /* 共有キャッシュの UUID (本体のファイルの 0x58) から表を選ぶ */
 __attribute__((unused)) static const struct tb_fix *tb_table(const uint8_t *uuid, unsigned *n)
 {

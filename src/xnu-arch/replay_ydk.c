@@ -66,6 +66,7 @@ extern int ydk_proc_did_exec(void *p); /* threadname_ydk.c: p_flag の P_EXEC */
 extern int ydk_proc_ppid(void *p);     /* threadname_ydk.c: p_ppid */
 extern int ydk_replay_sync_begin(pmap_t pmap);
 extern void ydk_replay_sync_flush(int slot, pmap_t pmap, uint64_t *vas, uint32_t n);
+extern kern_return_t ydk_rp_fault(int slot, vm_map_t map, uint64_t va, vm_prot_t prot);
 extern void ydk_replay_sync_flush_ex(int slot, pmap_t pmap, uint64_t *vas, uint32_t n, int prefetch);
 extern int32_t ydk_replay_pipe_upid(pmap_t pmap);
 extern void ydk_replay_pipe_add(pmap_t pmap, int32_t upid, uint64_t va, struct ydk_umap_ent *buf, uint32_t *nbuf, uint32_t thresh, int *pushed);
@@ -537,7 +538,7 @@ ydk_replay_attach(task_t task)
 			continue;
 		}
 		vm_prot_t prot = VM_PROT_READ | ((fl & RP_W) ? VM_PROT_WRITE : 0) | ((fl & RP_X) ? VM_PROT_EXECUTE : 0);
-		if (vm_fault(map, a, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
+		if (ydk_rp_fault(dslot, map, a, prot) == KERN_SUCCESS) {
 			__atomic_fetch_add(&st.pages, 1, __ATOMIC_RELAXED);
 			if (use_pipe) {
 				ydk_replay_pipe_add(pmap, pipe_upid, a, pbuf, &pnbuf, 4, &ppushed);
@@ -691,10 +692,10 @@ file_replay(task_t task, vm_map_t map, const struct fp_ent *pl, uint32_t n, bool
 			if (is_bss && !vm_map_check_protection(map, a, a + PAGE_SIZE, prot, VM_SANITIZE_CALLER_USERACC)) {
 				continue;
 			}
-			kern_return_t kr = vm_fault(map, a, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
+			kern_return_t kr = ydk_rp_fault(dslot, map, a, prot);
 			if (kr != KERN_SUCCESS && prot != VM_PROT_READ) {
 				/* 書けない時もある (dyld が後で mach_vm_protect で書けるようにするページ): 読みだけでも置く */
-				kr = vm_fault(map, a, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
+				kr = ydk_rp_fault(dslot, map, a, VM_PROT_READ);
 				if (kr == KERN_SUCCESS) {
 					__atomic_fetch_add(&st.fretry, 1, __ATOMIC_RELAXED);
 				}
@@ -1084,9 +1085,9 @@ fork_start(task_t task, int32_t ppid)
 			continue;
 		}
 		vm_prot_t prot = VM_PROT_READ | ((fl & RP_W) ? VM_PROT_WRITE : 0) | ((fl & RP_X) ? VM_PROT_EXECUTE : 0);
-		kern_return_t kr = vm_fault(map, a, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
+		kern_return_t kr = ydk_rp_fault(dslot, map, a, prot);
 		if (kr != KERN_SUCCESS && prot != VM_PROT_READ) {
-			kr = vm_fault(map, a, VM_PROT_READ, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
+			kr = ydk_rp_fault(dslot, map, a, VM_PROT_READ);
 		}
 		if (kr == KERN_SUCCESS) {
 			__atomic_fetch_add(&st.kpages, 1, __ATOMIC_RELAXED);

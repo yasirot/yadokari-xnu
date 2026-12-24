@@ -274,6 +274,7 @@ static LCK_MTX_DECLARE(ar_mtx, &a64_comm_grp);
 
 extern void proc_selfname(char *buf, int size);
 extern int ydk_replay_sync_begin(pmap_t pmap);
+extern kern_return_t ydk_rp_fault(int slot, vm_map_t map, uint64_t va, vm_prot_t prot);
 extern void ydk_replay_sync_flush_ex(int slot, pmap_t pmap, uint64_t *vas, uint32_t n, int prefetch);
 
 static void
@@ -437,7 +438,7 @@ ydk_a64_replay_attach(task_t task)
 			if (pte != NULL && (*pte & INTEL_PTE_VALID) && (!(va[i] & AR_W) || (*pte & INTEL_PTE_WRITE))) {
 				continue;
 			}
-			if (vm_fault(map, a, VM_PROT_READ | ((va[i] & AR_W) ? VM_PROT_WRITE : 0), FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) == KERN_SUCCESS) {
+			if (ydk_rp_fault(slot, map, a, VM_PROT_READ | ((va[i] & AR_W) ? VM_PROT_WRITE : 0)) == KERN_SUCCESS) {
 				done[k++] = a;
 			}
 		}

@@ -2966,6 +2966,9 @@ int main(int argc, char **argv)
 				_putenv("YDK_A64_JC_KEEP=1");
 			if (!getenv("YDK_UPROC_BELOW_NORMAL"))
 				_putenv("YDK_UPROC_BELOW_NORMAL=1");
+			/* iOS シミュレーターの apsd が Apple の push サーバーにつなぎ直し続けるのを止める (pushbrake.h) */
+			if (!getenv("YDK_NET_PUSH_BRAKE"))
+				_putenv("YDK_NET_PUSH_BRAKE=1");
 			if (!getenv("YDK_IDLE_SHORT_US"))
 				_putenv("YDK_IDLE_SHORT_US=250");
 			/* Reims の Shared pool (hostgpu.c)。x86_64 だけの起動は前の形のままにするので、ここで入れる */
