@@ -20,6 +20,7 @@
  */
 #include "jit_int.h"
 #include "tbfix.h"
+#include "aot_file.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <x86intrin.h>
@@ -661,7 +662,7 @@ static int add_macho(const u8 *h, const u8 *file, u64 fsize)
 	const u8 *lc = h + 32;
 	/* 関数の頭 (共有キャッシュの分の時だけ。__LINKEDIT はキャッシュのビューで at() から引く) */
 	nfs = 0;
-	if (!file) {
+	{
 		u64 text_va = 0, le_va = 0, le_fo = 0;
 		u32 fso = 0, fss = 0;
 		const u8 *q = lc;
@@ -770,8 +771,13 @@ static void do_macho(const char *path)
 		VirtualFree((void *)(uintptr_t)maps[k].p, 0, MEM_RELEASE);
 	VirtualFree(f, 0, MEM_RELEASE);
 }
-/* 単体 Mach-O (dyld 等) を direct map 形式 (<dir>\<UUID>.dmaot、kind=2) で事前変換する */
-static void do_bin_dmap(const char *path)
+/*
+ * 単体の Mach-O を direct map 形式 (<dir>\<UUID>.dmaot) で事前変換する。dyld は kind 2、ほか (プログラム、ライブラリ、bundle) は kind 3 (aot.c)。
+ * 0: 作り始めた (finish は main)、1: もうある (img の時だけ)
+ */
+static u8 img_uuid[16]; /* 作っている img の UUID と見出しのハッシュ (名前を替えられなかった時に、ほかの a64aot が同じ物を作ったかを見る) */
+static u64 img_hash;
+static int do_bin_dmap(const char *path, int img)
 {
 	u64 n = 0, off = 0;
 	u8 *f = read_file(path, 0, 0, &n);
@@ -824,11 +830,30 @@ static void do_bin_dmap(const char *path)
 		exit(1);
 	}
 	const u32 npages = (u32)((text_sz + 0xfff) >> 12);
-	int pn = snprintf(dsc_path, sizeof dsc_path, "%s\\", dsc_out);
+	u32 ftype, scmds;
+	memcpy(&ftype, mh + 12, 4);
+	memcpy(&scmds, mh + 20, 4);
+	const u32 hn = (32 + scmds) & ~7u;
+	if (img && (scmds > IMG_HDR_MAX - 32 || hn > n - off)) {
+		fprintf(stderr, "この形では作れない (種類 %u、見出し %u): %s\n", ftype, scmds, path);
+		exit(1);
+	}
+	if (img) {
+		char d[1100];
+		snprintf(d, sizeof d, "%s\\img", dsc_out);
+		CreateDirectoryA(d, NULL);
+	}
+	int pn = snprintf(dsc_path, sizeof dsc_path, "%s\\%s", dsc_out, img ? "img\\" : "");
 	for (int k = 0; k < 16; k++)
 		pn += snprintf(dsc_path + pn, sizeof dsc_path - (size_t)pn, "%02x", uuid[k]);
 	snprintf(dsc_path + pn, sizeof dsc_path - (size_t)pn, ".dmaot");
-	snprintf(dsc_tmp, sizeof dsc_tmp, "%s.tmp", dsc_path);
+	if (img) { /* UUID の同じ別の写しを、並んで走る別の a64aot が作っていることがある: 途中の名前は分ける */
+		snprintf(dsc_tmp, sizeof dsc_tmp, "%s.%lu.tmp", dsc_path, GetCurrentProcessId());
+		memcpy(img_uuid, uuid, 16);
+		img_hash = hash64(mh, hn);
+	} else {
+		snprintf(dsc_tmp, sizeof dsc_tmp, "%s.tmp", dsc_path);
+	}
 	u64 entry_off = 0, entry_sig = 0;
 	if (entry_pc != ~0ull && entry_pc >= text_va) {
 		const u8 *ep = at(entry_pc, 8);
@@ -837,7 +862,11 @@ static void do_bin_dmap(const char *path)
 			memcpy(&entry_sig, ep, 8);
 		}
 	}
-	if (!a64_dmap_create_bin(dsc_tmp, uuid, text_va, npages, entry_off, entry_sig)) {
+	if (img && a64_dmap_same(dsc_path, uuid, hash64(mh, hn))) {
+		printf("もうある: %s\n", dsc_path);
+		return 1;
+	}
+	if (!(img ? a64_dmap_create_img(dsc_tmp, uuid, text_va, npages, hn, hash64(mh, hn)) : a64_dmap_create_bin(dsc_tmp, uuid, text_va, npages, entry_off, entry_sig))) {
 		fprintf(stderr, "作れない: %s (%lu)\n", dsc_tmp, GetLastError());
 		exit(1);
 	}
@@ -877,6 +906,59 @@ static void do_bin_dmap(const char *path)
 	for (int k = 0; k < nmaps; k++)
 		VirtualFree((void *)(uintptr_t)maps[k].p, 0, MEM_RELEASE);
 	VirtualFree(f, 0, MEM_RELEASE);
+	return 0;
+}
+/* 置き場の kind 3 のファイルの見出しから、images.idx を作り直す (ydkproc は、これにある物だけを開く) */
+static int idx_cmp(const void *a, const void *b)
+{
+	return memcmp(a, b, 16);
+}
+static int do_index(void)
+{
+	char pat[1100], path[1400], tmp[1100], out[1100];
+	snprintf(pat, sizeof pat, "%s\\img\\*.dmaot", dsc_out);
+	WIN32_FIND_DATAA fd;
+	HANDLE h = FindFirstFileA(pat, &fd);
+	struct imgidx *v = NULL;
+	u32 n = 0, cap = 0;
+	u64 total = 0;
+	if (h != INVALID_HANDLE_VALUE)
+		do {
+			struct dmhead d;
+			snprintf(path, sizeof path, "%s\\img\\%s", dsc_out, fd.cFileName);
+			FILE *f = fopen(path, "rb");
+			const int ok = f && fread(&d, sizeof d, 1, f) == 1 && d.magic == DMAP_MAGIC && d.kind == 3 && d.stamp == jit_stamp() && d.feat == (u32)jit_feat;
+			if (f)
+				fclose(f);
+			if (!ok)
+				continue;
+			if (n == cap)
+				v = realloc(v, (cap = cap ? 2 * cap : 256) * sizeof *v);
+			memcpy(v[n].uuid, d.uuid, 16);
+			v[n].hash = d.entry_sig;
+			v[n].npages = d.npages;
+			v[n++].mb = (u32)((d.used + (1u << 20) - 1) >> 20);
+			total += d.used;
+		} while (FindNextFileA(h, &fd));
+	if (h != INVALID_HANDLE_VALUE)
+		FindClose(h);
+	if (n)
+		qsort(v, n, sizeof *v, idx_cmp);
+	snprintf(tmp, sizeof tmp, "%s\\img\\images.idx.tmp", dsc_out);
+	snprintf(out, sizeof out, "%s\\img\\images.idx", dsc_out);
+	FILE *f = fopen(tmp, "wb");
+	const struct {
+		u64 magic;
+		u32 n, pad;
+	} hd = {IMGIDX_MAGIC, n, 0};
+	int ok = f && fwrite(&hd, sizeof hd, 1, f) == 1 && fwrite(v, sizeof *v, n, f) == n;
+	ok = f && !fclose(f) && ok;
+	if (!ok || !MoveFileExA(tmp, out, MOVEFILE_REPLACE_EXISTING)) {
+		fprintf(stderr, "書けない: %s (%lu)\n", out, GetLastError());
+		return 1;
+	}
+	printf("%s: %u 個、%.1f MB\n", out, n, (double)total / (1 << 20));
+	return 0;
 }
 struct dsc_img {
 	u64 mh_va, text_va;
@@ -928,8 +1010,16 @@ static int img_code(const struct dsc_img *im)
 {
 	WIN32_FIND_DATAA fd;
 	char path[1024];
+	/* iOS シミュレーターのキャッシュは、いつも同じ番地に置かれる (maxSlide が 0): kind 4 で作る */
+	const char *mainn = "dyld_shared_cache_arm64e";
 	snprintf(path, sizeof path, "%s\\dyld_shared_cache_arm64e*", dir);
 	HANDLE h = FindFirstFileA(path, &fd);
+	if (h == INVALID_HANDLE_VALUE) {
+		mainn = "dyld_sim_shared_cache_arm64";
+		snprintf(path, sizeof path, "%s\\dyld_sim_shared_cache_arm64*", dir);
+		h = FindFirstFileA(path, &fd);
+	}
+	const int sim = !strncmp(mainn, "dyld_sim", 8);
 	if (h == INVALID_HANDLE_VALUE) {
 		fprintf(stderr, "共有キャッシュが無い: %s\n", path);
 		return;
@@ -946,7 +1036,7 @@ static int img_code(const struct dsc_img *im)
 		const u8 *p = m ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) : NULL;
 		if (!p || memcmp(p, "dyld_v1", 7))
 			continue;
-		if (!strcmp(fd.cFileName, "dyld_shared_cache_arm64e"))
+		if (!strcmp(fd.cFileName, mainn))
 			mainf = p;
 		u32 mo, mc;
 		memcpy(&mo, p + 16, 4);
@@ -975,7 +1065,7 @@ static int img_code(const struct dsc_img *im)
 		snprintf(dsc_path + n, sizeof dsc_path - (size_t)n, dmap_mode ? ".dmaot" : ".aot");
 		snprintf(dsc_tmp, sizeof dsc_tmp, "%s.tmp", dsc_path);
 		int ok = top > dsc_base && (top - dsc_base) >> 12 <= 0xffffffffull &&
-			 (dmap_mode ? a64_dmap_create(dsc_tmp, mainf + 0x58, dsc_base, dsc_npages) : a64_dsc_create(dsc_tmp, mainf + 0x58, dsc_base, dsc_npages));
+			 (sim && !dmap_mode ? 0 : sim ? a64_dmap_create_fixed(dsc_tmp, mainf + 0x58, dsc_base, dsc_npages) : dmap_mode ? a64_dmap_create(dsc_tmp, mainf + 0x58, dsc_base, dsc_npages) : a64_dsc_create(dsc_tmp, mainf + 0x58, dsc_base, dsc_npages));
 		if (!ok) {
 			fprintf(stderr, "作れない: %s (%lu)\n", dsc_tmp, GetLastError());
 			exit(1);
@@ -1194,16 +1284,18 @@ int main(int argc, char **argv)
 		argv--;
 	}
 	const int where = root && argc == 3 && !strcmp(argv[2], "where"); /* この変換器の分のフォルダの名前を出すだけ */
-	const int is_bin_dmap = argc >= 3 && !strcmp(argv[2], "build-bin-dmap");
+	const int is_img = argc >= 3 && !strcmp(argv[2], "build-img-dmap"), is_index = root && argc == 3 && !strcmp(argv[2], "index");
+	const int is_bin_dmap = is_img || (argc >= 3 && !strcmp(argv[2], "build-bin-dmap"));
 	const int is_build = argc >= 3 && (!strcmp(argv[2], "build-dsc") || !strcmp(argv[2], "build-dmap") || is_bin_dmap);
-	if (!where && (argc < 4 || (root && !is_build))) {
+	if (!where && !is_index && (argc < 4 || (root && !is_build))) {
 		fprintf(stderr, "使い方: a64aot [--bench] <AOT のファイル> macho <ファイル>... | dsc <ディレクトリ> <パスの一部>...\n"
 				"        a64aot <置き場のディレクトリ> build-dsc|build-dmap <共有キャッシュのディレクトリ> <パスの一部>...\n"
-				"        a64aot [--root <根>] build-bin-dmap <Mach-O>\n"
+				"        a64aot [--root <根>] build-bin-dmap|build-img-dmap <Mach-O>\n"
+				"        a64aot --root <根> index\n"
 				"        a64aot --root <根> build-dsc|build-dmap <共有キャッシュのディレクトリ> <パスの一部>... | where\n");
 		return 2;
 	}
-	if (is_build || where) {
+	if (is_build || where || is_index) {
 		dsc_out = argv[1];
 		dmap_mode = !strcmp(argv[2], "build-dmap") || is_bin_dmap;
 	}
@@ -1237,8 +1329,12 @@ int main(int argc, char **argv)
 		}
 		dsc_out = dsc_vdir;
 	}
-	if (is_bin_dmap)
-		do_bin_dmap(argv[3]);
+	if (is_index)
+		return do_index();
+	if (is_bin_dmap) {
+		if (do_bin_dmap(argv[3], is_img))
+			return 0;
+	}
 	else if (!strcmp(argv[2], "macho"))
 		for (int k = 3; k < argc; k++)
 			do_macho(argv[k]);
@@ -1251,8 +1347,13 @@ int main(int argc, char **argv)
 	}
 	/* 前のファイルを ydkproc が写していれば替えられない (その時は、作ったものを消す) */
 	if (dsc_out && !MoveFileExA(dsc_tmp, dsc_path, MOVEFILE_REPLACE_EXISTING)) {
-		fprintf(stderr, "名前を替えられない: %s → %s (%lu。使っている ydkproc があるかもしれない)\n", dsc_tmp, dsc_path, GetLastError());
+		const DWORD e = GetLastError();
 		DeleteFileA(dsc_tmp);
+		if (is_img && a64_dmap_same(dsc_path, img_uuid, img_hash)) {
+			printf("もうある: %s (並んで作られた)\n", dsc_path);
+			return 0;
+		}
+		fprintf(stderr, "名前を替えられない: %s → %s (%lu。使っている ydkproc があるかもしれない)\n", dsc_tmp, dsc_path, e);
 		return 1;
 	}
 	if (dsc_out)

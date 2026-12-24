@@ -258,6 +258,7 @@ u8 *a64_dmap_find(u64 pc);
 int a64_dmap_loc(const u8 *rip, struct jloc *out);
 int a64_dmap_inval(u64 lo, u64 hi);
 int a64_dmap_active(void);
+int a64_dmap_has(u64 pc); /* pc のページが、使っている direct map のファイルにある */
 
 void *jit_meta(size_t n); /* 帳簿の置き場。無ければ NULL。返さない */
 struct jpage *jit_page(u64 base, int make);
@@ -272,7 +273,7 @@ struct jblk *jit_translate(u64 pc, const u32 *page);
 int jit_has(u64 pc); /* pc が入口としてあるか */
 /* フラグの使い方: 1 読む、2 全部書く (jit.c) */
 int jit_fl_class(u32 i);
-/* 変換器を作り直すたびに変わる値 (AOT のファイルの鍵) */
+/* 変換したコードの約束の版 (AOT のファイルの鍵。jit.c の JIT_ABI) */
 u64 jit_stamp(void);
 /* つなぐ前の形のコードに戻して写す (AOT に書く時) */
 void jit_pristine(const struct jblk *b, u8 *out);

@@ -562,6 +562,21 @@ static uint64_t pool_size(void)
 	return mb > 65536 ? 0 : (mb & ~1ull) << 20; /* 2 MB の倍数 */
 }
 
+/*
+ * REIMS_VGPU_MEMORY_BUDGET_MB の既定 (MB)。IOSurface の GPU 側の写し (全部で 3 分の 2 まで) と、ページを後回しにした写し (4 分の 1
+ * まで) の元。越えると、使っていない写しを捨てて後で作り直し、後回しも断る。GPU のメモリでも Windows のコミットに数えられるので、
+ * 1024 はページファイルの無かった PC のための値。x86_64 だけの起動 (プールなし) はそのままにし、--a64 では、RAM と
+ * まだ取れるコミットの両方に余裕があれば上げる (GPU の持つ量は DLL が見て、少なければそちらに合わせる)
+ */
+static unsigned memory_budget_mb(void)
+{
+	MEMORYSTATUSEX m = {.dwLength = sizeof m};
+	if (!pool_size() || !GlobalMemoryStatusEx(&m))
+		return 1024;
+	uint64_t ram_gb = m.ullTotalPhys >> 30, commit_gb = m.ullAvailPageFile >> 30;
+	return ram_gb >= 60 && commit_gb >= 32 ? 4096 : ram_gb >= 30 && commit_gb >= 16 ? 2048 : 1024;
+}
+
 int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 {
 	/* ライブラリの既定の置き場は C: の利用者のフォルダ。DLL の隣にする (C: に置かない) */
@@ -574,10 +589,12 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 			_putenv_s("REIMS_VGPU_CACHE_DIR", dir);
 		}
 	}
-	/* ページファイルなし (コミットの上限 = 物理メモリ) なので、IOSurface のキャッシュの予算を抑える (パッチの変数) */
+	/* IOSurface のキャッシュの予算を抑える (パッチの変数) */
 	if (!getenv("REIMS_VGPU_MEMORY_BUDGET_MB")) {
-		SetEnvironmentVariableA("REIMS_VGPU_MEMORY_BUDGET_MB", "1024");
-		_putenv_s("REIMS_VGPU_MEMORY_BUDGET_MB", "1024");
+		char mb[16];
+		snprintf(mb, sizeof mb, "%u", memory_budget_mb());
+		SetEnvironmentVariableA("REIMS_VGPU_MEMORY_BUDGET_MB", mb);
+		_putenv_s("REIMS_VGPU_MEMORY_BUDGET_MB", mb);
 	}
 	/*
 	 * プールを出す時は、この exe の横の reims_vgpu_c.dll (パッチ 0002 入り。tools/install-arm.ps1 が置く) があればそちらを読む。
@@ -661,7 +678,8 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 	 * YDK_GPU_GUEST_ARCH=arm64: 装置に arm64 のゲストとして答えさせる (RVG_GUEST_ARCH_ARM64)。ARM の WindowServer (ydk_a64 と
 	 * arm64e の ReimsGraphics の起動) で使う。arm64 の CoreAnimation は framebuffer fetch を自分の shader に組み込み、装置が
 	 * isFramebufferReadSupported を NO と答えると、メニューバーや vibrancy の所を黒く描く (reims の device_info.rs の lane_flags)。
-	 * arm64 のゲストには、Windows のホストでは Shared pool を出さない (reims の graphics.rs)。既定は x86-64 のまま
+	 * arm64 のゲストには、環境変数 REIMS_VGPU_ARM64_POOL=1 の時だけ Shared pool を出す (パッチ 0004。DLL が読む)。出さないと
+	 * SURFACE_CACHE_EVERY も入らず、2 面の 4K の動画などを毎フレーム GPU に写し直す。既定は x86-64 のまま
 	 */
 	const char *ga = getenv("YDK_GPU_GUEST_ARCH");
 	c.guest_arch = (ga && strcmp(ga, "arm64") == 0) ? 1 : 0;
@@ -748,8 +766,9 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 		return -1;
 	}
 	if (pool)
-		eprintf("ydkd-xnu: GPU: Shared pool %llu MB、物理番地 %#llx、%p\n", (unsigned long long)(pool_len >> 20),
-			(unsigned long long)pool_pa, pool);
+		eprintf("ydkd-xnu: GPU: Shared pool %llu MB、物理番地 %#llx、%p (ゲストに出したかは「reims-vgpu: pool:」の行)\n",
+			(unsigned long long)(pool_len >> 20), (unsigned long long)pool_pa, pool);
+	eprintf("ydkd-xnu: GPU: キャッシュの予算 %s MB、置き場 %s\n", getenv("REIMS_VGPU_MEMORY_BUDGET_MB"), getenv("REIMS_VGPU_CACHE_DIR"));
 	if (hostfb_enabled())
 		CloseHandle(CreateThread(NULL, 0, display_main, NULL, 0, NULL));
 	return 0;
@@ -760,6 +779,21 @@ void hostgpu_write_counts(void)
 {
 	if (dev && p_write_counts)
 		p_write_counts();
+}
+
+/*
+ * プロセスを終える直前 (host_exit) に 1 回。Reims のスレッドと GPU の仕事を長くて ms まで待って止める。GPU のドライバーが作った
+ * パイプラインのキャッシュ (reims-cache の pipelines-*) は、動いている間は大きさが倍になった時しか書かれず、残りはここで書かれる。
+ * 呼ばずに ExitProcess すると、前に書いた後で作った分を起動のたびに作り直す。装置は放さない (ほかの CPU がまだ触りうる)
+ */
+void hostgpu_quiesce(unsigned ms)
+{
+	static volatile LONG once;
+	if (!dev || InterlockedExchange(&once, 1))
+		return;
+	ULONGLONG t0 = GetTickCount64();
+	p_quiesce_for_exit(ms); /* 装置が生きているので答えはいつも「いいえ」。待ちきれなかった時は DLL が warn を出す */
+	eprintf("ydkd-xnu: GPU: Reims を止めてキャッシュを書いた (%llu ms)\n", (unsigned long long)(GetTickCount64() - t0));
 }
 
 void hostgpu_shutdown(void)

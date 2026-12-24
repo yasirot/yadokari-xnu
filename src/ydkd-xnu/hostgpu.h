@@ -39,6 +39,8 @@ void hostgpu_cursor_report(void);
 /* Reims の数と pacing の行を書かせる (入力の項目 M の perf_mark) */
 void hostgpu_write_counts(void);
 
+/* プロセスを終える直前に 1 回: Reims を長くて ms まで待って止め、パイプラインのキャッシュをディスクに書かせる */
+void hostgpu_quiesce(unsigned ms);
 /* 終わり (プロセスを終える前に) */
 void hostgpu_shutdown(void);
 

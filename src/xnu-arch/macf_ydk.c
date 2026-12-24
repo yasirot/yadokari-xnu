@@ -451,7 +451,7 @@ ydk_sbx_issue(user_addr_t arg)
  * 問い合わせる側の道が変わる範囲が広いので、まだ印を付けない。プロセスは pid と uniqueid (pid の使い回しで取り違え
  * ないため) で覚え、終わる時に消す
  */
-#define YDK_SBX_MAX 1024 /* user_ydk.c の MAX_UPMAP と同じ (前は 256。あふれると印が付かず「not sandboxed」に戻る) */
+#define YDK_SBX_MAX 2040 /* user_ydk.c の MAX_UPMAP と同じ (前は 256。あふれると印が付かず「not sandboxed」に戻る) */
 static LCK_GRP_DECLARE(ydk_sbx_lck_grp, "ydk_sbx");
 static LCK_SPIN_DECLARE(ydk_sbx_lock, &ydk_sbx_lck_grp);
 static struct {
@@ -529,7 +529,7 @@ ydk_sbx_marked_bits(int pid, uint32_t bit)
  * (macOS 15.7.4) で call 4 を直に呼んで確かめた [測った]: コンテナの無い自分と、同じユーザーのほかのプロセスは
  * -1 / errno 45 (ENOTSUP)、無い pid は errno 3 (ESRCH)、buf はどれも書かない
  */
-#define YDK_SBX_CPATH_MAX 1024 /* 同じ。あふれるとコンテナのパスを返せない */
+#define YDK_SBX_CPATH_MAX 2040 /* 同じ。あふれるとコンテナのパスを返せない */
 static struct ydk_sbx_cpath {
 	int pid, pidversion; /* pid が 0 なら署名の ID で引く欄 (signing_id) */
 	char *signing_id;

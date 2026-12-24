@@ -23,6 +23,7 @@
 #include <vm/vm_fault.h>
 #include <kern/kalloc.h>
 #include <kern/clock.h>
+#include <kern/timer_call.h>
 #include <kern/task.h>
 #include <i386/pmap.h>
 #include <i386/pmap_internal.h>
@@ -112,9 +113,37 @@ a64_commtime(void)
 	}
 	return v;
 }
+/*
+ * タイマーの合流 (coalescing) を弱める (2026-12-25。起動の引数 ydk_a64_tcoal=0 で XNU のまま)。XNU は省電力のために、画面と操作のスレッドの待ちも
+ * 12.5% (1 ms まで)、ふつうのスレッドは 25% (5 ms まで)、その下は 50% (20 ms まで) 遅らせてよいことにしている。8.3 ms (120 Hz の 1 コマ) の待ちが 2.1 ms
+ * 遅れ、CoreAnimation と音の周期がずれていた。ここは電池の無い PC なので、上の 3 つを 1.6% (0.1 ms)、3% (0.5 ms)、6% (2 ms) までにする。
+ * 裏の仕事の 3 つ (400% と、まとめる分) は変えない: 暇な時の CPU が増えないように
+ */
+static void
+a64_tcoal(void)
+{
+	int v = 1;
+	(void)PE_parse_boot_argn("ydk_a64_tcoal", &v, sizeof(v));
+	if (v <= 0) {
+		return;
+	}
+	static const struct {
+		uint32_t scale;
+		uint64_t max_ns;
+	} t[3] = { { 6, 100 * NSEC_PER_USEC }, { 5, 500 * NSEC_PER_USEC }, { 4, 2 * NSEC_PER_MSEC } };
+	for (int i = 0; i < 3; i++) {
+		uint64_t a;
+		nanoseconds_to_absolutetime(t[i].max_ns, &a);
+		tcoal_prio_params.latency_qos_scale[i] = t[i].scale;
+		tcoal_prio_params.latency_qos_abstime_max[i] = a;
+	}
+	tcoal_prio_params.timer_coalesce_fp_shift = 6;
+	tcoal_prio_params.timer_coalesce_ts_shift = 5;
+}
 static void
 a64_comm_fill(uint8_t *p)
 {
+	a64_tcoal(); /* 初めの arm64 のプロセスの時に 1 回 */
 	const uint8_t *x = (const uint8_t *)commPagePtr64;
 	uint8_t ncpu = x[0x22];
 	memcpy(p, "commpage 64-bit\0", 16);

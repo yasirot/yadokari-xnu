@@ -847,6 +847,19 @@ static void dsc_removed(void)
 	a64_aot_region_gone();
 }
 
+/*
+ * exec の後: カーネルがスタックの頭に置いた、プログラムの Mach-O の番地 (dyld の受け取る KernelArgs の 1 つ目) から、先に変換した物を探す。
+ * pthread の作ったスレッドも start_state を通るが、そちらは x0 に pthread の番地が入っている
+ */
+static void exec_img(const struct a64_cpu *c)
+{
+	if (!jit_on || c->x[0] || c->x[1] || c->x[2] || (c->sp & 7))
+		return;
+	const uint64_t mh = *(const uint64_t *)(uintptr_t)c->sp; /* ゲストのメモリ */
+	if (mh >= 0x100000000ull && mh < DSC_REGION && !(mh & 0xfff))
+		a64_img_note(mh);
+}
+
 /* mmap の後: 共有キャッシュの外の Mach-O (tbfile.h) の __TEXT なら直す。x は頼んだ引数、c->x[0] が置いた所 */
 static void tb_mapped(int idx, struct a64_cpu *c, const uint64_t *x)
 {
@@ -859,6 +872,8 @@ static void tb_mapped(int idx, struct a64_cpu *c, const uint64_t *x)
 		memcpy(head, (const void *)(uintptr_t)at, sizeof head); /* ゲストのメモリ */
 		if (!memcmp(head, "dyld_v1   arm64", 16) && !memcmp(head + 0x58, tb_uuid_sim27, 16))
 			tb_apply(idx, c, tb_fixes_sim27, sizeof tb_fixes_sim27 / sizeof *tb_fixes_sim27, at - TB_SIM_VA);
+		if (jit_on && !memcmp(head, "dyld_v1   arm64", 16) && at == TB_SIM_VA) /* 先に変換した物があれば、初めて走らせる時に写す */
+			a64_sim_note(at, x[1], head + 0x58);
 		return;
 	}
 	while (k < sizeof tb_files / sizeof *tb_files && tb_files[k].text != x[1])
@@ -945,8 +960,18 @@ static void svc(int idx, struct a64_cpu *c)
 	 */
 	struct ydk_uregs q = {.gpr = {[RAX] = nr, [RDI] = c->x[0], [RSI] = c->x[1], [RDX] = c->x[2], [R10] = c->x[3], [R8] = c->x[4], [R9] = c->x[5], [RSP] = sp, [RBP] = c->x[29], [RCX] = next, [R11] = 0x202}, .rip = next};
 	if (n == 2 || n == 66) { /* fork、vfork */
-		uint64_t at = (c->sp - 128 - sizeof *c) & ~63ull;
+		struct {
+			uint32_t n, gone; /* gone: 1 共有領域を外した (iOS シミュレーター)、2 その共有キャッシュを置いた */
+			uint64_t sva, stext;
+			uint8_t suuid[16];
+			struct a64_imgref r[A64_IMGREF_MAX];
+		} im = {0};
+		im.n = jit_on > 0 ? a64_img_export(im.r, A64_IMGREF_MAX) : 0;
+		im.gone = (dsc_gone ? 1 : 0) | (jit_on > 0 && a64_sim_export(&im.sva, &im.stext, im.suuid) ? 2 : 0);
+		const size_t iml = offsetof(typeof(im), r) + im.n * sizeof im.r[0]; /* cpu の後ろに、先に変換した物の席の一覧 */
+		uint64_t at = (c->sp - 128 - sizeof *c - iml) & ~63ull;
 		memcpy((void *)(uintptr_t)at, c, sizeof *c);
+		memcpy((void *)(uintptr_t)(at + sizeof *c), &im, iml);
 		q.gpr[RBX] = at;
 		q.gpr[R12] = FORK_M1;
 		q.gpr[R13] = FORK_M2;
@@ -971,8 +996,11 @@ static void svc(int idx, struct a64_cpu *c)
 		sys_result(c, mach, r.gpr[RAX], r.gpr[RDX], r.rflags);
 		if (jit_on)
 			remapped(n, x, c);
-		if (n == 197 && !(c->nzcv & A64_C))
+		if (n == 197 && !(c->nzcv & A64_C)) {
 			tb_mapped(idx, c, x);
+			if (jit_on && (x[2] & 4) && !(x[3] & 0x1000) && x[1] >= 16384) /* 実行できるファイル: 先に変換した物があれば使う */
+				a64_img_note(c->x[0]);
+		}
 		/* shared_region_check_np: 共有キャッシュの頭の番地が返る (dyld は、ページインの時のつなぎ込みを終える合図に -1 も渡す) */
 		if (n == 294 && !(c->nzcv & A64_C) && x[0] && !(x[0] & 7) && x[0] < (1ull << 47)) {
 			dsc_base = *(const uint64_t *)(uintptr_t)x[0];
@@ -991,6 +1019,7 @@ static void svc(int idx, struct a64_cpu *c)
 		start_state(c, &r);
 		if (jit_on)
 			a64_dmap_bin_probe(c->pc);
+		exec_img(c);
 	} else { /* シグナル。syscall の答えは、XNU が積んだ「止められた所」のレジスタの中 */
 		const struct g_x86_mc *xm = (const struct g_x86_mc *)(uintptr_t)((const struct g_uctx *)(uintptr_t)r.gpr[R8])->mcontext;
 		if (xm->rip == next - 2)
@@ -1081,10 +1110,31 @@ static void __attribute__((noreturn, used)) a64_entry(int idx, int first)
 		c->icache_inval = NULL;
 		if (jit_on) {
 			a64_jit_thread(&t->j, &ydk_slot(idx)->a64_stop);
-			if (idx == 1 && !(r.gpr[R12] == FORK_M1 && r.gpr[R13] == FORK_M2))
+			const int child = r.gpr[R12] == FORK_M1 && r.gpr[R13] == FORK_M2;
+			if (idx == 1 && !child) {
 				a64_dmap_bin_probe(c->pc);
-			else if (idx == 1 && jc_keep_on())
-				a64_dmap_jc_restore(&t->j);
+				exec_img(c);
+			}
+			if (child) { /* 親の、先に変換した物の席 (svc の fork の所で cpu の後ろに書いた) */
+				struct {
+					uint32_t n, gone;
+					uint64_t sva, stext;
+					uint8_t suuid[16];
+					struct a64_imgref r[A64_IMGREF_MAX];
+				} im;
+				const uint64_t at = r.gpr[RBX] + sizeof(struct a64_cpu);
+				memcpy(&im, (const void *)(uintptr_t)at, offsetof(typeof(im), r));
+				if (im.gone & 1) /* 親が共有領域を外していれば、子にも無い: Mac の共有キャッシュがあるつもりで頭を読まない */
+					dsc_removed();
+				if (im.gone & 2)
+					a64_sim_note(im.sva, im.stext, im.suuid);
+				if (im.n && im.n <= A64_IMGREF_MAX) {
+					memcpy(im.r, (const void *)(uintptr_t)(at + offsetof(typeof(im), r)), im.n * sizeof im.r[0]);
+					a64_img_import(im.r, im.n);
+				}
+				if (idx == 1 && jc_keep_on() && !(im.gone & 1))
+					a64_dmap_jc_restore(&t->j);
+			}
 		}
 		prof_add(idx);
 	}

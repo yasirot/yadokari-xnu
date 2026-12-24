@@ -18,7 +18,7 @@
 
 #define YDK_SYSV __attribute__((sysv_abi))
 
-#define YDK_HOST_OPS_VERSION 48
+#define YDK_HOST_OPS_VERSION 49
 
 /* CPU の数の上限 (XNU の x86 の MAX_CPUS と同じ) */
 #define YDK_MAX_CPUS 64
@@ -86,6 +86,13 @@ struct ydk_uevent {
  */
 #define YDK_UEV_LAZY 1
 #define YDK_UREGS_ASIS (1ull << 63)
+/*
+ * 版 49: urun の regs->rflags のビット 60〜61 に、スレッドの優先度の組を入れる (2026-12-25)。0 ふつう、1 画面と操作 (XNU の優先度 37 以上。前に出ているアプリは 46、ほかのプロセスの USER_INTERACTIVE は 37)、
+ * 2 裏の仕事 (4 以下)、3 リアルタイム (音など)。ユーザーのコードは Windows が割り振るので、写さないとどのスレッドも同じに扱われる
+ */
+#define YDK_UREGS_CLS_SHIFT 60
+#define YDK_UREGS_CLS (3ull << YDK_UREGS_CLS_SHIFT)
+enum { YDK_CLS_NORMAL, YDK_CLS_UI, YDK_CLS_BG, YDK_CLS_RT };
 
 /*
  * 版 12: ホストのファイルを裏に持つ ramfs のファイル (ydkd-xnu の --hostdir。macOS の共有キャッシュなど、RAM ディスクに

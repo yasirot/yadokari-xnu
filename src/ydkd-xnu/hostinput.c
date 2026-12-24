@@ -446,6 +446,7 @@ int hostinput_message(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
  *   c / r    左 / 右のクリック (押して 80 ms 後に離す。人の手のクリックに近く。前は 2 ms で離していた。12-05 に
  *            システム設定の extension の中の文字の欄が focus を取れない件の疑いで延ばしたが、それは直らなかった)
  *   w N      縦のホイールを N 刻み (上が正)
+ *   G Hz,ms,N  別のスレッドで、縦のホイールを 1 秒に Hz 回、ms の間回す (N 回ごとに向きを変える。スクロールの滑らかさを測る)
  *   d SC / u SC  走査コード (16 進。e05b のように e0 で始まれば拡張) のキーを押す / 離す (Command は e05b)
  *   U / P    テスト用のアカウントの名前 / パスワードを打つ (環境変数 YDK_INPUT_USER / YDK_INPUT_PASS。値は書かない)
  *   S        ゲストにシステム終了を頼む (Control + Option + Command + 電源)
@@ -562,6 +563,33 @@ void hostinput_request_shutdown(void)
 	test_key(0x1d, 0);
 }
 
+/*
+ * 決めた速さでホイールを回す (2026-12-25)。input.txt に w を 1 行ずつ書く形は、ウィンドウのタイマー (実際は 31 ms おき) に
+ * 縛られて 1 秒に 30 回ほどしか届かず、スクロールの滑らかさを測れなかった
+ */
+struct wheel_run {
+	int hz, ms, turn;
+};
+static DWORD WINAPI wheel_thread(void *arg)
+{
+	struct wheel_run r = *(struct wheel_run *)arg;
+	free(arg);
+	LARGE_INTEGER f, t0, t;
+	QueryPerformanceFrequency(&f);
+	QueryPerformanceCounter(&t0);
+	long long n = 0;
+	for (;; n++) {
+		long long due = t0.QuadPart + n * f.QuadPart / r.hz;
+		while (QueryPerformanceCounter(&t), t.QuadPart < due)
+			Sleep(1);
+		if ((t.QuadPart - t0.QuadPart) * 1000 >= (long long)r.ms * f.QuadPart)
+			break;
+		pointer_event(n / r.turn % 2 ? 1 : -1, 0);
+	}
+	log_line("入力のファイル: ホイール %lld 回 (%d Hz、%d ms)", n, r.hz, r.ms);
+	return 0;
+}
+
 static void run_items(char *items)
 {
 	char *save = NULL;
@@ -605,6 +633,23 @@ static void run_items(char *items)
 		case 'w':
 			pointer_event(atoi(item + 1), 0);
 			break;
+		case 'G': { /* G<Hz>,<ms>,<向きを変えるまでの回数>: 別のスレッドでホイールを回す */
+			struct wheel_run *r = calloc(1, sizeof *r);
+			if (!r)
+				break;
+			r->hz = 60, r->ms = 10000, r->turn = 12;
+			sscanf(item + 1, "%d,%d,%d", &r->hz, &r->ms, &r->turn);
+			if (r->hz < 1 || r->hz > 1000 || r->ms < 1 || r->turn < 1) {
+				free(r);
+				break;
+			}
+			HANDLE t = CreateThread(NULL, 0, wheel_thread, r, 0, NULL);
+			if (t)
+				CloseHandle(t);
+			else
+				free(r);
+			break;
+		}
 		case 'W':
 			/* 影の触った量を数える (YDK_DSCWS=1。uproc.c の uproc_dscws_scan)。続く文字は記録の名前 */
 			uproc_dscws_scan(item[1] ? item + 1 : "W");

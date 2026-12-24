@@ -89,7 +89,11 @@ ydk_gpu_pending(void)
 void
 ydk_gpu_intr(void)
 {
-	intr_seen = *ydk_host->gpu_mailbox;
+	/* 2 つの CPU が同時に見つけることがある: 数を進めた方だけが配る */
+	const int32_t now = *ydk_host->gpu_mailbox;
+	if (__atomic_exchange_n(&intr_seen, now, __ATOMIC_ACQ_REL) == now) {
+		return;
+	}
 	void (*fn)(void *) = handler;
 	if (fn != NULL) {
 		fn(handler_arg);

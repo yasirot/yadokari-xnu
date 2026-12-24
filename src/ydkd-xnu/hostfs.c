@@ -2427,6 +2427,32 @@ struct pageidx {
 };
 static struct pageidx *pidx;
 static size_t npidx;
+
+/*
+ * 書き換えのあるファイルの大きさの印 (12-25)。表の項目はどれも「ファイルの大きさが同じ」時しか当たらない (page_patch_locked) ので、
+ * 印の無い大きさのファイルのページは、ハッシュも錠も要らずに「表に無い」と分かる (arm64 のゲストでは、コードのページのほとんどがこれ)。
+ * 印は下ろさない。違う大きさが同じ印に当たっても、前と同じく索引を引くだけ。立てるのは項目を pidx に足す前 (index_file、tab_read_mem)
+ */
+#define PP_SIZE_BITS 16
+static volatile LONG pp_sizes[(1u << PP_SIZE_BITS) / 32];
+
+static uint32_t pp_size_bit(uint64_t size)
+{
+	return (uint32_t)((size * 0x9e3779b97f4a7c15ull) >> (64 - PP_SIZE_BITS));
+}
+
+static void pp_size_note(uint64_t size)
+{
+	uint32_t b = pp_size_bit(size);
+	InterlockedOr(&pp_sizes[b / 32], (LONG)(1u << (b % 32)));
+}
+
+static int pp_size_has(uint64_t size)
+{
+	uint32_t b = pp_size_bit(size);
+	return ((uint32_t)pp_sizes[b / 32] >> (b % 32)) & 1;
+}
+
 static volatile LONG64 npatched_pages;
 
 int hostfs_add_patchdir(const char *windir, char *err, size_t errlen)
@@ -2449,6 +2475,7 @@ int hostfs_add_patchdir(const char *windir, char *err, size_t errlen)
 
 static void tab_load(const char *path);
 static int tab_valid(const char *path);
+static int tab_lazy_add(const char *path, const char *name, uint64_t len);
 
 /* win の下の Mach-O と共有キャッシュを、見せないファイルとして足す (シンボリックリンクなどの再解析点は飛ばす) */
 static int walk_patch(const char *win, char *err, size_t errlen)
@@ -2474,7 +2501,8 @@ static int walk_patch(const char *win, char *err, size_t errlen)
 		size_t nl = strlen(fd.cFileName);
 		/* 書き換えの表だけの形 (.ydktab): 読んで索引に足す。今の形でなければ読まない (同じ名前の元のファイルがあれば使う) */
 		if (nl > 7 && !strcmp(fd.cFileName + nl - 7, ".ydktab")) {
-			tab_load(w);
+			if (!tab_lazy_add(w, fd.cFileName, (uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow))
+				tab_load(w);
 			continue;
 		}
 		if ((nl > 9 && !strcmp(fd.cFileName + nl - 9, ".ydkpatch")) || (fd.nFileSizeHigh == 0 && fd.nFileSizeLow < 4096) ||
@@ -2525,6 +2553,8 @@ static int index_file(uint32_t i, struct pageidx **tab, size_t *n, size_t *cap, 
 	struct hfile *f = &files[i];
 	uint8_t pg[4096];
 	uint64_t last = UINT64_MAX;
+	if (f->npt)
+		pp_size_note(f->size);
 	for (size_t k = 0; k < f->npt; k++) {
 		uint64_t a = f->pt[k].off & ~4095ull, b = (f->pt[k].off + f->pt[k].len - 1) & ~4095ull;
 		for (uint64_t pgoff = a; pgoff <= b; pgoff += 4096) {
@@ -2798,6 +2828,8 @@ static int tab_read_mem(const char *path, const uint8_t *img, size_t len, struct
 		ok = tb != NULL;
 	}
 	if (ok) {
+		if (th.npages)
+			pp_size_note(th.size);
 		if (th.blen)
 			memcpy(tblob + tblen, blob, th.blen);
 		for (uint32_t k = 0; k < th.npages; k++) {
@@ -2852,6 +2884,50 @@ static int dsckey_match(const uint8_t *head, uint64_t size, const char *base)
 			return 1;
 	}
 	return 0;
+}
+
+/*
+ * ページ 0 枚の表 (書き換えの無いファイルの印。頭だけの 48 バイト) は、起動の時に開かず、そのファイルを初めて引いた時に開いて確かめる
+ * (既定。環境変数 YDK_TAB_LAZY=0 で前の形 = 起動の時に全部を読む)。12-25: rtpatch の 6,655 個のうち 6,504 個がこれで、Windows の
+ * キャッシュに無いと、開いて読むだけで 6.5 秒かかり、ゲストの起動をその分待たせていた。鍵 (頭 4KB のハッシュと大きさ) は名前にある。
+ * lazytabs は walk_patch (起動の 1 つのスレッド) で足して rt_keys_init で並べ、その後は done のほかは変えない
+ */
+static struct lazytab {
+	uint64_t h, size;
+	char *path;
+	volatile LONG done; /* 確かめた (使えたら鍵は rtkeys に足してある) */
+} *lazytabs;
+static size_t nlazytabs, lazycap;
+
+static int cmp_lazytab(const void *a, const void *b)
+{
+	const struct lazytab *x = a, *y = b;
+	if (x->h != y->h)
+		return x->h < y->h ? -1 : 1;
+	return x->size < y->size ? -1 : x->size > y->size;
+}
+
+/* 後で開く表として覚えたら 1。ページのある表、共有キャッシュの表 (dsckeys に要る)、名前から鍵の読めない表は 0 (今読む) */
+static int tab_lazy_add(const char *path, const char *name, uint64_t len)
+{
+	const char *e = getenv("YDK_TAB_LAZY");
+	if (len != sizeof(struct tab_head) || (e && *e == '0') || strstr(name, "shared_cache"))
+		return 0;
+	/* <16 進 16 桁>-<大きさ>-<名前>.ydktab (rt_begin) */
+	if (strspn(name, "0123456789abcdef") != 16 || name[16] != '-')
+		return 0;
+	size_t nd = strspn(name + 17, "0123456789");
+	if (nd == 0 || nd > 19 || name[17 + nd] != '-')
+		return 0;
+	struct lazytab *n = grow(lazytabs, &lazycap, nlazytabs + 1, sizeof *lazytabs);
+	if (!n)
+		return 0;
+	lazytabs = n;
+	char *p = _strdup(path);
+	if (!p)
+		return 0;
+	lazytabs[nlazytabs++] = (struct lazytab){strtoull(name, NULL, 16), strtoull(name + 17, NULL, 10), p, 0};
+	return 1;
 }
 
 static void tab_load(const char *path)
@@ -3316,7 +3392,10 @@ static long tab_ingest_img(const char *path, const uint8_t *img, size_t len)
 	return r;
 }
 
+#define PP_MISS (-1) /* page_patch_locked: 表に無い */
 static int32_t page_patch_locked(uint8_t *p, uint64_t fileoff, uint64_t filesize, uint64_t h);
+static int page_patch_has(uint64_t fileoff, uint64_t filesize, uint64_t h);
+static int32_t page_patch_scan(const uint8_t *p);
 static int rt_keys_init(char *err, size_t errlen);
 static void tab_compact_all(void);
 static void dsc_tab_start(void);
@@ -3324,6 +3403,36 @@ static void dsc_manifest_load_all(void);
 
 /* YDK_PERF: 呼ばれた数、書き換えた数、錠を待った時間と持った時間 (rdtsc) */
 static volatile LONG64 perf_pp_n, perf_pp_hit, perf_pp_wait, perf_pp_hold;
+static volatile LONG64 perf_pp_size; /* ファイルの大きさの印だけで「表に無い」と分かった数 */
+static volatile LONG64 perf_ing_arch; /* x86_64 の分が無いので取り込まなかった数 (rt_begin) */
+
+/*
+ * 表に無いページの近道 (既定。環境変数 YDK_PATCH_FAST=0 で前の形 = どのページもハッシュを取り、排他の錠の中で引いてなめる)。12-25:
+ * 前は 1 つの排他の錠の中で、二分探索と、syscall の形を探す 4KB のなめをしていた。arm64 のゲストの実行ページはほとんどが表に無い
+ * ページなのに、全部の CPU がここで並んでいた
+ */
+static int pp_fast_on(void)
+{
+	static volatile LONG v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_PATCH_FAST");
+		InterlockedExchange(&v, !(e && *e == '0'));
+	}
+	return v > 0;
+}
+
+/* 表に無いページのなめ。錠は持たずに。戻り値は page_patch_scan と同じ */
+static int32_t page_patch_miss(const uint8_t *p)
+{
+	int32_t r = page_patch_scan(p);
+	if (r == 0)
+		return 0;
+	/* 見つけた時だけ: ほかの CPU がこのページを書き換えている途中を見たのかもしれないので、書き終わるのを待って見直す */
+	AcquireSRWLockShared(&page_patch_lock);
+	r = page_patch_scan(p);
+	ReleaseSRWLockShared(&page_patch_lock);
+	return r;
+}
 
 int32_t hostfs_page_patch(uint64_t addr, uint64_t fileoff, uint64_t filesize)
 {
@@ -3334,11 +3443,37 @@ int32_t hostfs_page_patch(uint64_t addr, uint64_t fileoff, uint64_t filesize)
 	 * 書き換えている最中に読んでハッシュが外れても、錠の中では表のページは 2 つ目のハッシュ、ファイルのページは元の中身と比べて
 	 * 合わなければ当てないので、二重に書き換えない (前と同じく、書き換え済みのページは表に無いページとして 0 で戻る)
 	 */
-	uint64_t h = page_hash((const uint8_t *)(uintptr_t)addr);
-	uint64_t t0 = ydk_perf ? __rdtsc() : 0;
+	uint8_t *p = (uint8_t *)(uintptr_t)addr;
+	int fast = pp_fast_on();
+	if (fast && !pp_size_has(filesize)) {
+		if (ydk_perf) {
+			InterlockedIncrement64(&perf_pp_n);
+			InterlockedIncrement64(&perf_pp_size);
+		}
+		return page_patch_miss(p);
+	}
+	uint64_t h = page_hash(p);
+	uint64_t t0 = ydk_perf ? __rdtsc() : 0, t1 = t0;
+	if (fast) {
+		/* 引くだけなら共有の錠で。当たりそうな時だけ、下で排他の錠を取って引き直す (確かめと書き換えは page_patch_locked が全部する) */
+		AcquireSRWLockShared(&page_patch_lock);
+		t1 = ydk_perf ? __rdtsc() : 0;
+		int has = page_patch_has(fileoff, filesize, h);
+		ReleaseSRWLockShared(&page_patch_lock);
+		if (!has) {
+			if (ydk_perf) {
+				InterlockedIncrement64(&perf_pp_n);
+				InterlockedAdd64(&perf_pp_wait, (LONG64)(t1 - t0));
+				InterlockedAdd64(&perf_pp_hold, (LONG64)(__rdtsc() - t1));
+			}
+			return page_patch_miss(p);
+		}
+	}
 	AcquireSRWLockExclusive(&page_patch_lock);
-	uint64_t t1 = ydk_perf ? __rdtsc() : 0;
-	int32_t r = page_patch_locked((uint8_t *)(uintptr_t)addr, fileoff, filesize, h);
+	t1 = ydk_perf ? __rdtsc() : 0;
+	int32_t r = page_patch_locked(p, fileoff, filesize, h);
+	if (r == PP_MISS)
+		r = page_patch_scan(p);
 	ReleaseSRWLockExclusive(&page_patch_lock);
 	if (ydk_perf) {
 		InterlockedIncrement64(&perf_pp_n);
@@ -3356,11 +3491,11 @@ void hostfs_perf_dump(double tsc_per_us)
 	if (gsabs_on())
 		eprintf("ydkd-xnu: perf: 低い番地の置き場: サイトを覚えから引いたページ %lld、なめて見つけたページ %lld、足したサイト %u\n",
 			(long long)gsabs_by_note, (long long)gsabs_by_scan, gsabs_n);
-	eprintf("ydkd-xnu: perf: page_patch %lld 回 (書き換えた %lld)、錠待ち %.1f ms、錠の中 %.1f ms\n", (long long)perf_pp_n,
-		(long long)perf_pp_hit, (double)perf_pp_wait / tpm, (double)perf_pp_hold / tpm);
-	eprintf("ydkd-xnu: perf: 取り込み (code_ingest) の段: BEGIN %lld 回 %.1f ms、WRITE %lld 回 %.1f ms、END %lld 回 %.1f ms、ABORT %lld 回\n",
+	eprintf("ydkd-xnu: perf: page_patch %lld 回 (書き換えた %lld)、錠待ち %.1f ms、錠の中 %.1f ms、大きさだけで済んだ %lld 回\n", (long long)perf_pp_n,
+		(long long)perf_pp_hit, (double)perf_pp_wait / tpm, (double)perf_pp_hold / tpm, (long long)perf_pp_size);
+	eprintf("ydkd-xnu: perf: 取り込み (code_ingest) の段: BEGIN %lld 回 %.1f ms、WRITE %lld 回 %.1f ms、END %lld 回 %.1f ms、ABORT %lld 回、x86_64 の分が無く取り込まない %lld 回\n",
 		(long long)perf_ing_n[0], (double)perf_ing_t[0] / tpm, (long long)perf_ing_n[1], (double)perf_ing_t[1] / tpm,
-		(long long)perf_ing_n[2], (double)perf_ing_t[2] / tpm, (long long)perf_ing_n[3]);
+		(long long)perf_ing_n[2], (double)perf_ing_t[2] / tpm, (long long)perf_ing_n[3], (long long)perf_ing_arch);
 }
 
 /*
@@ -3662,7 +3797,8 @@ int32_t hostfs_page_orig(uint64_t pa, uint64_t buf, uint32_t lo, uint32_t hi)
 	return n;
 }
 
-static int32_t page_patch_locked(uint8_t *p, uint64_t fileoff, uint64_t filesize, uint64_t h)
+/* pidx (hash の順) の中で hash が h 以上になる最初の番号。page_patch_lock の中で (共有でよい) */
+static size_t pidx_lower(uint64_t h)
 {
 	size_t lo = 0, hi = npidx;
 	while (lo < hi) {
@@ -3672,6 +3808,25 @@ static int32_t page_patch_locked(uint8_t *p, uint64_t fileoff, uint64_t filesize
 		else
 			hi = mid;
 	}
+	return lo;
+}
+
+/* page_patch_locked が当てるかもしれない項目があるか (ハッシュ、位置、大きさだけを見る)。page_patch_lock の中で (共有でよい) */
+static int page_patch_has(uint64_t fileoff, uint64_t filesize, uint64_t h)
+{
+	for (size_t i = pidx_lower(h); i < npidx && pidx[i].hash == h; i++) {
+		if (pidx[i].off != fileoff)
+			continue; /* 表のページも tpages と同じ位置を持つ (tab_read_mem) */
+		if ((pidx[i].file & PIDX_TAB ? tpages[pidx[i].file & ~PIDX_TAB].fsize : files[pidx[i].file].size) == filesize)
+			return 1;
+	}
+	return 0;
+}
+
+/* 表を引いて書き換える (page_patch_lock を排他で持って)。書き換えた 1、書き換えずに受ける 0、表に無い PP_MISS */
+static int32_t page_patch_locked(uint8_t *p, uint64_t fileoff, uint64_t filesize, uint64_t h)
+{
+	size_t lo = pidx_lower(h);
 	if (dsctab_check_on())
 		dsctab_check(p, fileoff, filesize, lo, h);
 	uint8_t orig[4096];
@@ -3721,6 +3876,11 @@ static int32_t page_patch_locked(uint8_t *p, uint64_t fileoff, uint64_t filesize
 		InterlockedIncrement64(&npatched_pages);
 		return 1;
 	}
+	return PP_MISS;
+}
+
+static int32_t page_patch_scan(const uint8_t *p)
+{
 	/*
 	 * 表に無いページ: syscall の強い形 (mov %rcx,%r10; syscall) があれば -2 (書き換えの漏れ。--patchdir に無い
 	 * ファイルかもしれない。書き換えずに走らせると Windows の syscall になる)。arch 層がファイルの名前を出す
@@ -3754,6 +3914,8 @@ int hostfs_finish(char *err, size_t errlen)
 	if (r == 0 && (tab_files || tab_stale))
 		eprintf("ydkd-xnu: 書き換えの表だけの形: %lld 個 (%.1f KB、ページ %zu 枚)。形が違って読まなかった表 %lld 個\n",
 			(long long)tab_files, (double)tab_bytes / 1024.0, ntpages, (long long)tab_stale);
+	if (r == 0 && nlazytabs)
+		eprintf("ydkd-xnu: ページ 0 枚の表 %zu 個は、そのファイルを使う時に開く\n", nlazytabs);
 	if (r == 0)
 		tab_compact_all();
 	if (r == 0)
@@ -4324,6 +4486,7 @@ static int rt_keys_init(char *err, size_t errlen)
 			return -1;
 		}
 	}
+	qsort(lazytabs, nlazytabs, sizeof *lazytabs, cmp_lazytab);
 	/* 表だけの形 (.ydktab) のファイル */
 	for (size_t i = 0; i < ntabkeys; i++) {
 		if (rt_key_add((struct rtkey){tabkeys[i].h, tabkeys[i].size}) < 0) {
@@ -4337,15 +4500,71 @@ static int rt_keys_init(char *err, size_t errlen)
 static void rt_want_plan(struct rtslot *s, const uint8_t *hd);
 static int rt_is_failed(struct rtkey k);
 
+/*
+ * 頭 4KB (hd) から、x86_64 の分の無い Mach-O と分かるか (12-25。環境変数 YDK_INGEST_ARCH=0 で見ない = 前の形)。調べ (sites_macho_file) は
+ * x86_64 の分しか見ないので、arm64 だけのファイルは丸ごと送って調べても必ずパッチ 0 個だった (macOS 27 の arm64 の起動 1 回で 957 個、
+ * 958 MB。exec と dlopen をその間待たせ、空の表も 1 つずつ書いていた)。fat は、表が頭 4KB に収まっていて x86 の分が 1 つも無い時だけ
+ */
+static int rt_no_x86(const uint8_t *hd)
+{
+	static volatile LONG on = -1;
+	if (on < 0) {
+		const char *e = getenv("YDK_INGEST_ARCH");
+		InterlockedExchange(&on, !(e && *e == '0'));
+	}
+	if (!on)
+		return 0;
+	uint32_t magic = *(const uint32_t *)hd;
+	if (magic == MH_MAGIC_64)
+		return *(const uint32_t *)(hd + 4) != CPU_TYPE_X86_64;
+	if (magic != FAT_MAGIC_BE)
+		return 0;
+	uint32_t narch = _byteswap_ulong(*(const uint32_t *)(hd + 4));
+	if (narch == 0 || narch > (4096 - 8) / 20)
+		return 0;
+	for (uint32_t i = 0; i < narch; i++)
+		if ((_byteswap_ulong(*(const uint32_t *)(hd + 8 + i * 20)) | 0x01000000u) == CPU_TYPE_X86_64)
+			return 0; /* x86_64 か i386 */
+	return 1;
+}
+
+/* 起動の時に開かなかった表 (tab_lazy_add) に k があれば、今開いて確かめ、使えれば鍵に足す。rt_lock は持たずに呼ぶ (ファイルを開くので) */
+static void rt_lazy_check(struct rtkey k)
+{
+	struct lazytab want = {k.h, k.size, NULL, 0};
+	struct lazytab *l = nlazytabs ? bsearch(&want, lazytabs, nlazytabs, sizeof *lazytabs, cmp_lazytab) : NULL;
+	if (!l || l->done)
+		return;
+	struct tab_head th;
+	FILE *fp = fopen(l->path, "rb");
+	int ok = fp && fread(&th, sizeof th, 1, fp) == 1 && tab_head_ok(&th) && th.npages == 0 && th.blen == 0 && th.key == k.h &&
+		 th.size == k.size;
+	if (fp)
+		fclose(fp);
+	AcquireSRWLockExclusive(&rt_lock);
+	if (ok && !rt_known(k))
+		(void)rt_key_add(k); /* メモリが足りなければ、知らないファイルとして取り込み直すだけ */
+	l->done = 1;
+	ReleaseSRWLockExclusive(&rt_lock);
+	InterlockedIncrement64(ok ? &tab_files : &tab_stale);
+}
+
 static int64_t rt_begin(const uint8_t *hd, uint64_t size, const char *guest)
 {
 	if (!rt_dir)
 		return 0;
-	struct rtkey k = {page_hash(hd), size};
 	uint32_t magic = *(const uint32_t *)hd;
 	int dsc = dsc_x86(hd);
 	if (!dsc && magic != MH_MAGIC_64 && magic != FAT_MAGIC_BE)
 		return 0;
+	if (!dsc && rt_no_x86(hd)) {
+		if (ydk_perf)
+			InterlockedIncrement64(&perf_ing_arch);
+		return 0; /* 書き換える命令が無い (知っているファイルと同じ答え) */
+	}
+	struct rtkey k = {page_hash(hd), size};
+	if (!dsc)
+		rt_lazy_check(k);
 	if (!dsc && size > ((uint64_t)512 << 20)) {
 		eprintf("ydkd-xnu: 大きすぎて取り込まない (書き換えずに走る): %s\n", guest);
 		return 0;

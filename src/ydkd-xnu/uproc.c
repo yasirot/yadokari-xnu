@@ -33,9 +33,11 @@
 
 /*
  * ゲストのプロセスの数の上限 (Recovery の GUI では Aqua のセッションのエージェントで 64 を超えた。入れた macOS の設定
- * アシスタントのセッションでは 256 を超えた (g3smc3))。arch 層の MAX_UPMAP (src/xnu-arch/user_ydk.c) と同じ
+ * アシスタントのセッションでは 256 を超えた (g3smc3)。27.3 で iPhone のシミュレーターを動かすと 936 まで来る (2026-12-24))。使い切ると新しいプロセスを作れず、
+ * XNU が panic する。arch 層の MAX_UPMAP (src/xnu-arch/user_ydk.c)、SH_MAX_PM (shadow_ydk.c)、YDK_SBX_MAX と YDK_SBX_CPATH_MAX
+ * (macf_ydk.c) と同じ
  */
-#define MAX_UPROC 1024
+#define MAX_UPROC 2040
 
 /* struct uproc の used */
 enum { UP_FREE = 0, UP_READY = 1, UP_BUSY = 2 /* 作っている途中か、消している途中 (表の外の扱い) */,
@@ -222,6 +224,7 @@ struct uproc {
 	/* YDK_UMAP_F_ASYNC: 非同期 umap_batch 処理中のレーン番号 + 1 (0 は未使用) とその直列化ロック */
 	volatile LONG async_lane;
 	SRWLOCK async_lock;
+	uint8_t pcls[YDK_USLOTS]; /* 枠のホストのスレッドに今付けている優先度の組 (thr_class) */
 };
 
 static struct uproc up[MAX_UPROC + 1];
@@ -5229,12 +5232,13 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 #define REUSE_PH_LO 0x7ff800000000ull
 #define REUSE_PH_HI 0x7fffffe01000ull
 #define REUSE_PH_MAX64 384
-/* arm64 の ydkproc が後から置くビューの帯 (src/ydkproc/a64run.c の JIT_AT から数える。src/a64/aot.c): a64.aot のビューと hot (+4〜+8 GB)、shared cache の AOT (+16〜+80 GB) */
+/* arm64 の ydkproc が後から置くビューの帯 (src/ydkproc/a64run.c の JIT_AT から数える。src/a64/aot.c): a64.aot のビューと hot (+4〜+8 GB)、shared cache と dyld の AOT (+16〜+80 GB)、
+ * ふつうのプログラムの AOT (+126〜+512 GB。kind 3) */
 #define REUSE_A64_JIT 0x7e0000000000ull
 #define REUSE_A64_AOT_LO (REUSE_A64_JIT + (4ull << 30))
 #define REUSE_A64_AOT_HI (REUSE_A64_JIT + (8ull << 30))
 #define REUSE_A64_DSC_LO (REUSE_A64_JIT + (16ull << 30))
-#define REUSE_A64_DSC_HI (REUSE_A64_JIT + (80ull << 30))
+#define REUSE_A64_DSC_HI (REUSE_A64_JIT + (512ull << 30))
 /* その帯の、写したビューか、まだ写していない区画の placeholder (aot.c の a64_view_fault) */
 #define REUSE_A64_KEPT(m, b, e) \
 	(((m).Type == MEM_MAPPED && (b) >= REUSE_A64_AOT_LO && (e) <= REUSE_A64_AOT_HI) || \
@@ -6499,6 +6503,7 @@ static void spare_prethread(struct uproc *u)
 		u->ev[t] = NULL;
 		return;
 	}
+	u->pcls[t] = 0;
 	u->tctx_valid[t] = 0;
 	u->idle[t] = 1; /* 枠は US_FREE のまま: スレッドは host_wait で眠って待つ */
 	ResumeThread(u->th[t]);
@@ -6627,6 +6632,7 @@ static int32_t run_new_thread(struct uproc *u, int32_t *utid, const struct ydk_u
 		eprintf("ydkd-xnu: ydkproc にスレッドを作れない (err=%lu)\n", GetLastError());
 		return -1;
 	}
+	u->pcls[t] = 0;
 	uint64_t tp2 = ydk_perf ? __rdtsc() : 0;
 	*utid = t;
 	if (u->use_debug && !nopark)
@@ -6697,7 +6703,50 @@ static void veh_check_stack(struct uproc *u, int32_t upid, int t, uint64_t rsp, 
 	}
 }
 
+/*
+ * XNU の優先度の組 (host.h の YDK_UREGS_CLS) を、枠のホストのスレッドに写す。変わった時だけ (2026-12-25)。
+ * 環境変数 YDK_UTHREAD_QOS のビット: 1 画面と操作 → HIGHEST (BELOW_NORMAL の中で +2。vCPU と同じ高さ)、2 リアルタイム → TIME_CRITICAL、
+ * 4 裏の仕事 → 省電力の絞り (E コアへ。優先度は下げない: 錠を持ったまま止まると、画面の側が待たされる)。--a64 の時の既定は 7、0 で前の形。
+ * ビルドなどで CPU が一杯の時に、WindowServer とアプリの主のスレッドが、コンパイラーや裏のデーモンと同じ列に並んでいた
+ */
+static void thr_class(struct uproc *u, int32_t t, int cls)
+{
+	static int mode = -1;
+	if (mode < 0) {
+		const char *e = getenv("YDK_UTHREAD_QOS");
+		mode = e && *e ? atoi(e) & 7 : 0;
+	}
+	if (cls == YDK_CLS_UI ? !(mode & 1) : cls == YDK_CLS_RT ? !(mode & 2) : cls == YDK_CLS_BG ? !(mode & 4) : 0)
+		cls = YDK_CLS_NORMAL;
+	const int was = u->pcls[t];
+	if (was == cls || !u->th[t])
+		return;
+	u->pcls[t] = (uint8_t)cls;
+	SetThreadPriority(u->th[t], cls == YDK_CLS_UI ? THREAD_PRIORITY_HIGHEST : cls == YDK_CLS_RT ? THREAD_PRIORITY_TIME_CRITICAL : THREAD_PRIORITY_NORMAL);
+	if (was == YDK_CLS_BG || cls == YDK_CLS_BG) {
+		THREAD_POWER_THROTTLING_STATE st = {.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION, .ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+						    .StateMask = cls == YDK_CLS_BG ? THREAD_POWER_THROTTLING_EXECUTION_SPEED : 0};
+		typedef BOOL(WINAPI * sti_t)(HANDLE, THREAD_INFORMATION_CLASS, LPVOID, DWORD);
+		static sti_t sti;
+		if (!sti)
+			sti = (sti_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetThreadInformation");
+		if (sti)
+			sti(u->th[t], (THREAD_INFORMATION_CLASS)3 /* ThreadPowerThrottling */, &st, sizeof st);
+	}
+}
+
+static int32_t uproc_run_in(int32_t upid, int32_t *utid, const struct ydk_uregs *regs);
 int32_t uproc_run(int32_t upid, int32_t *utid, const struct ydk_uregs *regs)
+{
+	struct ydk_uregs r = *regs;
+	const int cls = (int)(r.rflags >> YDK_UREGS_CLS_SHIFT & 3);
+	r.rflags &= ~YDK_UREGS_CLS;
+	struct uproc *u = *utid > 0 && *utid < YDK_USLOTS ? get(upid) : NULL;
+	if (u && u->pcls[*utid] != cls)
+		thr_class(u, *utid, cls);
+	return uproc_run_in(upid, utid, &r);
+}
+static int32_t uproc_run_in(int32_t upid, int32_t *utid, const struct ydk_uregs *regs)
 {
 	struct uproc *u = get(upid);
 	if (u)

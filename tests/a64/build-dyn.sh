@@ -1,4 +1,5 @@
 #!/bin/bash
+# 本物の SDK の見出しを使うなら A64_DYN_CFLAGS='-isysroot <MacOSX.sdk>'。
 # libSystem (と、使うなら CoreFoundation) に動的に結ぶ arm64 の試験のプログラムを作る (MSYS2 の bash で)。SDK の代わりに、使う名前だけの .tbd を
 # その場で書く (_CF と _kCF で始まる名前は CoreFoundation、ほかは libSystem)。署名は ld64.lld の付ける ad-hoc。出力は build/a64/sys/bin (dyn.ps1 が /apple として見せる)
 #   A64_DYN='ttime tfsenum' bash tests/a64/build-dyn.sh で、作るものを選べる。A64_DYN_ARCH=x86_64 なら x86_64 のものを build/a64/x86_64 に作る
@@ -19,7 +20,7 @@ exports:
 EOF
 }
 for p in ${A64_DYN:-tstate cpuid recyc ttime tfsenum taudio}; do
-clang -target $ARCH-apple-macos13 -O1 -fno-stack-protector -fno-builtin -Wall -c tests/a64/$p.c -o $O/$p.o
+clang -target $ARCH-apple-macos13 -O1 -fno-stack-protector -fno-builtin -Wall ${A64_DYN_CFLAGS:-} -c tests/a64/$p.c -o $O/$p.o
 all=$(llvm-nm -u $O/$p.o | sed 's/^ *U *//; s/ *$//' | tr -d '\r')
 cf=$(echo "$all" | grep -E '^_k?CF' | tr '\n' ',' | sed 's/,$//; s/,/, /g' || true)
 mfb=$(echo "$all" | grep -E '^_k?IOMobileFramebuffer' | tr '\n' ',' | sed 's/,$//; s/,/, /g' || true)

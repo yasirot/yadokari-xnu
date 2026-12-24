@@ -138,8 +138,25 @@ void a64_dmap_bin_probe(uint64_t pc);
 int a64_dmap_bin_active(void);
 int a64_dmap_create(const char *path, const uint8_t *uuid, uint64_t base, uint32_t npages);
 int a64_dmap_create_bin(const char *path, const uint8_t *uuid, uint64_t base, uint32_t npages, uint64_t entry_off, uint64_t entry_sig);
+/* path が、今の変換器で作った、同じ UUID と見出しの kind 3 のファイルなら 1 */
+int a64_dmap_same(const char *path, const uint8_t *uuid, uint64_t hash);
+int a64_dmap_create_fixed(const char *path, const uint8_t *uuid, uint64_t base, uint32_t npages);
+int a64_dmap_create_img(const char *path, const uint8_t *uuid, uint64_t base, uint32_t npages, uint64_t hdr_len, uint64_t hash);
 int a64_dmap_save(void);
 int a64_dmap_finish(void);
+/* ふつうのプログラムの direct map (aot.c の kind 3): __TEXT が置かれた時、fork で子に渡す時、次のプロセスへ移る時 */
+struct a64_imgref {
+	uint64_t va;
+	uint8_t uuid[16];
+};
+#define A64_IMGREF_MAX 48
+int a64_img_note(uint64_t va);
+uint32_t a64_img_export(struct a64_imgref *out, uint32_t n);
+void a64_img_import(const struct a64_imgref *in, uint32_t n);
+void a64_img_reset(void);
+/* iOS シミュレーターの共有キャッシュ (aot.c の kind 4) */
+int a64_sim_note(uint64_t va, uint64_t text, const uint8_t *uuid);
+int a64_sim_export(uint64_t *va, uint64_t *text, uint8_t *uuid);
 void a64_dmap_jc_save(const struct a64_jthr *j);
 void a64_dmap_jc_restore(struct a64_jthr *j);
 void a64_hot_check(void);

@@ -46,6 +46,7 @@ static volatile ULONGLONG dq_last_io;
 static DWORD WINAPI dq_thread(LPVOID arg);
 static void dq_before_write(uint32_t idx, uint64_t off, uint64_t len);
 static void dq_drain(void);
+static int punch_mode(void);
 static uint8_t *rd_bits[MAXDISKS];  /* この起動で読んだ印 */
 static uint8_t *rd_old[MAXDISKS];   /* 前の記録 (先読みに使う。書く時に混ぜることがある) */
 /*
@@ -523,7 +524,7 @@ static void slow_log(int kind, uint64_t off, uint64_t len, double ms, int others
 		hits ? " 秒前)" : "");
 }
 
-/* 1 つの I/O を出して終わるまで待つ。読む / 書く / FSCTL (ioctl != 0) */
+/* 1 つの I/O を出して終わるまで待つ。読む / 書く / FSCTL (ioctl != 0。p と len は答えの置き場、無ければ NULL と 0) */
 static __thread HANDLE tls_io_ev;
 static BOOL disk_op(HANDLE h, int write, DWORD ioctl, void *in, DWORD inlen, uint8_t *p, DWORD len, uint64_t off, DWORD *got)
 {
@@ -531,7 +532,7 @@ static BOOL disk_op(HANDLE h, int write, DWORD ioctl, void *in, DWORD inlen, uin
 	ov.Offset = (DWORD)off;
 	ov.OffsetHigh = (DWORD)(off >> 32);
 	if (disk_sync)
-		return ioctl ? DeviceIoControl(h, ioctl, in, inlen, NULL, 0, got, NULL)
+		return ioctl ? DeviceIoControl(h, ioctl, in, inlen, p, len, got, NULL)
 			     : write ? WriteFile(h, p, len, got, &ov) : ReadFile(h, p, len, got, &ov);
 	if (!tls_io_ev) {
 		tls_io_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -541,7 +542,7 @@ static BOOL disk_op(HANDLE h, int write, DWORD ioctl, void *in, DWORD inlen, uin
 		ResetEvent(tls_io_ev);
 	}
 	ov.hEvent = tls_io_ev;
-	BOOL ok = ioctl ? DeviceIoControl(h, ioctl, in, inlen, NULL, 0, NULL, &ov)
+	BOOL ok = ioctl ? DeviceIoControl(h, ioctl, in, inlen, p, len, NULL, &ov)
 			: write ? WriteFile(h, p, len, NULL, &ov) : ReadFile(h, p, len, NULL, &ov);
 	if (ok || GetLastError() == ERROR_IO_PENDING)
 		ok = GetOverlappedResult(h, &ov, got, TRUE); /* 終わるまで待つ (同期で終わった時も数をここで取る) */
@@ -645,6 +646,10 @@ int32_t hostdisk_io(uint32_t idx, uint32_t write, uint64_t off, uint64_t buf, ui
 
 void hostdisk_flush(void)
 {
+	/* 穴開けを終わりにまとめてする形: 時間がかかるので、ゲストの書いた中身を先に書き出しておく */
+	for (uint32_t i = 0; i < ndisks && punch_mode() == 2; i++)
+		if (!disks[i].readonly)
+			FlushFileBuffers(handles[i]);
 	dq_drain(); /* 後に回した穴開けの残り */
 	for (uint32_t i = 0; i < ndisks; i++)
 		if (!disks[i].readonly)
@@ -699,6 +704,26 @@ static int32_t punch_now(uint32_t idx, uint64_t off, uint64_t len)
  * 約束: 覚えた範囲に後から書き込みが来たら、その分を外す (書いた中身を消さない)。開けている途中の範囲への書き込みは、
  * 開け終わるまで待つ。読みは変えない (ydkdisk の TRIM は「返した所を読むと 0」を約束しないので、古い中身が見えてよい)
  */
+/*
+ * 穴を開ける時 (環境変数 YDK_DISK_PUNCH。12-25)。1 (既定): 上のとおり、ゲストの I/O が止んだ時に裏で。2: 裏では開けず、電源を切る時だけ
+ * (上限は同じ DQ_DRAIN_MS)。0: 開けない (ディスクのファイルは縮まない)。1 では、ゲストが 3 秒静かになるたびに 1 回数百 ms の穴開けが始まり、
+ * 次に使い始めた時の読みがその後ろで待っていた。
+ * 2 の約束: 覚えた範囲が DQ_MAX を超えたら、その場で開けずに忘れる (中身が残るだけで、次の mount の TRIM がまた返す)。離れた範囲を間ごと
+ * つなぐことはしない (間はゲストが使っている)。電源を切る時は、もう穴の所 (mount のたびに返ってくる空きの多く) を飛ばし、時間の上限を中身の
+ * 残っている所に使う。ゲストが panic などで止まった時は開けない。
+ * YDK_DISK_UNMAP_DEFER=0 (その場で開ける) を明示した時は、1 と 2 のどちらでもその場で開ける (0 なら開けない)。
+ * main.c は引数を順に読み、--a64= の既定の値は --disk= より後に入ることがあるので、hostdisk_add では読まずに初めて使う時に読む
+ */
+static int punch_mode(void)
+{
+	static volatile LONG v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_DISK_PUNCH");
+		InterlockedExchange(&v, e && *e >= '0' && *e <= '2' && !e[1] ? *e - '0' : 1);
+	}
+	return (int)v;
+}
+
 #define DQ_MAX 262144
 #define DQ_IDLE_MS 3000
 #define DQ_PIECE (64ull << 20)
@@ -714,7 +739,7 @@ static struct dq {
 static SRWLOCK dq_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE dq_cv = CONDITION_VARIABLE_INIT;
 static int dq_on = -1;
-static volatile LONG64 dq_deferred, dq_deferred_bytes, dq_bg_n, dq_bg_bytes, dq_cut_n, dq_drop_bytes, dq_wait_n;
+static volatile LONG64 dq_deferred, dq_deferred_bytes, dq_bg_n, dq_bg_bytes, dq_cut_n, dq_drop_bytes, dq_wait_n, dq_hole_bytes;
 
 /* v[i].hi > x になる最初の i (並びは lo の順で重ならない) */
 static size_t dq_first(const struct dq *q, uint64_t x)
@@ -730,6 +755,22 @@ static size_t dq_first(const struct dq *q, uint64_t x)
 	return l;
 }
 
+/* もう 1 つ置ける所を作る。上限かメモリ不足なら -1。dq_lock を排他で持って */
+static int dq_room(struct dq *q)
+{
+	if (q->n < q->cap)
+		return 0;
+	size_t c = q->cap ? q->cap * 2 : 1024;
+	if (c > DQ_MAX)
+		return -1;
+	struct dq_range *nv = realloc(q->v, c * sizeof *nv);
+	if (!nv)
+		return -1;
+	q->v = nv;
+	q->cap = c;
+	return 0;
+}
+
 /* [lo, hi) を足す (隣と重なれば合わせる)。表が一杯なら -1。dq_lock を排他で持って */
 static int dq_add(struct dq *q, uint64_t lo, uint64_t hi)
 {
@@ -742,16 +783,8 @@ static int dq_add(struct dq *q, uint64_t lo, uint64_t hi)
 		j++;
 	}
 	if (j == i) {
-		if (q->n == q->cap) {
-			size_t c = q->cap ? q->cap * 2 : 1024;
-			if (c > DQ_MAX)
-				return -1;
-			struct dq_range *nv = realloc(q->v, c * sizeof *nv);
-			if (!nv)
-				return -1;
-			q->v = nv;
-			q->cap = c;
-		}
+		if (dq_room(q) < 0)
+			return -1;
 		memmove(&q->v[i + 1], &q->v[i], (q->n - i) * sizeof *q->v);
 		q->n++;
 	} else if (j > i + 1) {
@@ -773,7 +806,7 @@ static void dq_cut(struct dq *q, uint64_t lo, uint64_t hi)
 		if (r.lo < lo && r.hi > hi) {
 			/* 真ん中に書いた: 2 つに分ける */
 			q->v[i].hi = lo;
-			if (q->n == q->cap) {
+			if (dq_room(q) < 0) {
 				/* 分けられない (表が一杯): 右の残りは開けないことにする */
 				return;
 			}
@@ -796,8 +829,20 @@ static void dq_cut(struct dq *q, uint64_t lo, uint64_t hi)
 	}
 }
 
-/* 1 つ取り出して開ける (DQ_PIECE まで)。取り出せたら 1 */
-static int dq_punch_one(uint32_t idx)
+/* [a, b) に、まだ割り当ての残っている所があるか (聞けなければ、あるとみなす) */
+static int punch_has_data(uint32_t idx, uint64_t a, uint64_t b)
+{
+	FILE_ALLOCATED_RANGE_BUFFER in, out;
+	in.FileOffset.QuadPart = (LONGLONG)a;
+	in.Length.QuadPart = (LONGLONG)(b - a);
+	DWORD got = 0;
+	/* 答えは 1 つ分だけ受ける: 2 つ以上あれば ERROR_MORE_DATA で失敗するが、それも「ある」 */
+	BOOL ok = disk_op(handles[idx], 0, FSCTL_QUERY_ALLOCATED_RANGES, &in, sizeof in, (uint8_t *)&out, sizeof out, 0, &got);
+	return !ok || got != 0;
+}
+
+/* 1 つ取り出して開ける (DQ_PIECE まで)。取り出せたら 1。skip_holes: もう全部が穴なら FSCTL_SET_ZERO_DATA をしない */
+static int dq_punch_one(uint32_t idx, int skip_holes)
 {
 	struct dq *q = &dq[idx];
 	AcquireSRWLockExclusive(&dq_lock);
@@ -818,6 +863,10 @@ static int dq_punch_one(uint32_t idx)
 	ReleaseSRWLockExclusive(&dq_lock);
 	/* 書き込みで端が削られて単位の境でなくなった所は、単位を丸ごと含む所だけ開ける */
 	uint64_t a = (lo + UNMAP_UNIT - 1) & ~(UNMAP_UNIT - 1), b = hi & ~(UNMAP_UNIT - 1);
+	if (b > a && skip_holes && !punch_has_data(idx, a, b)) {
+		InterlockedAdd64(&dq_hole_bytes, (LONG64)(b - a));
+		b = a;
+	}
 	if (b > a)
 		(void)punch_now(idx, a, b - a);
 	AcquireSRWLockExclusive(&dq_lock);
@@ -834,9 +883,12 @@ static DWORD WINAPI dq_thread(LPVOID arg)
 	(void)arg;
 	for (;;) {
 		Sleep(500);
+		/* 覚えた範囲が無いうちは何もしない (起動の引数を読み終える前に punch_mode を決めないためにも) */
+		if (!dq_deferred || punch_mode() != 1)
+			continue;
 		for (uint32_t i = 0; i < ndisks; i++) {
 			/* ゲストのディスクの I/O が止んでいる間だけ、1 つずつ */
-			while (GetTickCount64() - dq_last_io >= DQ_IDLE_MS && dq_punch_one(i)) {
+			while (GetTickCount64() - dq_last_io >= DQ_IDLE_MS && dq_punch_one(i, 0)) {
 			}
 		}
 	}
@@ -867,7 +919,7 @@ static void dq_drain(void)
 	ULONGLONG t0 = GetTickCount64();
 	uint64_t before = (uint64_t)dq_bg_bytes;
 	for (uint32_t i = 0; i < ndisks; i++)
-		while (GetTickCount64() - t0 < DQ_DRAIN_MS && dq_punch_one(i)) {
+		while (GetTickCount64() - t0 < DQ_DRAIN_MS && dq_punch_one(i, punch_mode() == 2)) {
 		}
 	uint64_t left = 0;
 	AcquireSRWLockExclusive(&dq_lock);
@@ -878,11 +930,11 @@ static void dq_drain(void)
 	}
 	ReleaseSRWLockExclusive(&dq_lock);
 	InterlockedAdd64(&dq_drop_bytes, (LONG64)left);
-	eprintf("ydkd-xnu: 後に回した穴開け: 覚えた %lld 回 (%.1f MB)、裏で開けた %lld 回 (%.1f MB)、終わりに開けた %.1f MB (%.1f 秒)、"
-		"開けずに残した %.1f MB、書き込みで外した %lld 回、書き込みが開け終わりを待った %lld 回\n", (long long)dq_deferred,
+	eprintf("ydkd-xnu: 後に回した穴開け (YDK_DISK_PUNCH=%d): 覚えた %lld 回 (%.1f MB)、裏で開けた %lld 回 (%.1f MB)、終わりに開けた %.1f MB (%.1f 秒)、"
+		"もう穴だった %.1f MB、開けずに残した %.1f MB、書き込みで外した %lld 回、書き込みが開け終わりを待った %lld 回\n", punch_mode(), (long long)dq_deferred,
 		(double)dq_deferred_bytes / 1048576.0, (long long)dq_bg_n, (double)dq_bg_bytes / 1048576.0,
-		(double)((uint64_t)dq_bg_bytes - before) / 1048576.0, (double)(GetTickCount64() - t0) / 1000.0, (double)left / 1048576.0,
-		(long long)dq_cut_n, (long long)dq_wait_n);
+		(double)((uint64_t)dq_bg_bytes - before) / 1048576.0, (double)(GetTickCount64() - t0) / 1000.0, (double)dq_hole_bytes / 1048576.0,
+		(double)dq_drop_bytes / 1048576.0, (long long)dq_cut_n, (long long)dq_wait_n);
 }
 
 int32_t hostdisk_unmap(uint32_t idx, uint64_t off, uint64_t len)
@@ -896,6 +948,11 @@ int32_t hostdisk_unmap(uint32_t idx, uint64_t off, uint64_t len)
 		return 0;
 	}
 	InterlockedAdd64(&unmap_skip_bytes, (LONG64)(len - (b - a)));
+	int mode = punch_mode();
+	if (mode == 0) {
+		InterlockedAdd64(&dq_drop_bytes, (LONG64)(b - a));
+		return 0; /* 開けない (ゲストには返したと答える。返した所を読んで 0 とは約束していない) */
+	}
 	if (dq_on > 0) {
 		AcquireSRWLockExclusive(&dq_lock);
 		int r = dq_add(&dq[idx], a, b);
@@ -904,6 +961,10 @@ int32_t hostdisk_unmap(uint32_t idx, uint64_t off, uint64_t len)
 			InterlockedIncrement64(&dq_deferred);
 			InterlockedAdd64(&dq_deferred_bytes, (LONG64)(b - a));
 			return 0;
+		}
+		if (mode == 2) {
+			InterlockedAdd64(&dq_drop_bytes, (LONG64)(b - a));
+			return 0; /* 表が一杯: 忘れる (使っている間は開けない) */
 		}
 		/* 表が一杯: その場で開ける */
 	}

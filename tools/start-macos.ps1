@@ -55,7 +55,9 @@ function Get-IpswPlan([string]$where) {
 		if ($NoShadow) { $plan.Env += 'YDK_A64_SHADOW=0', 'YDK_A64_TBFIX_K=0' }
 		# 変換した共有キャッシュ (direct map。tools\aea\ipsw-aot.ps1 が作る) があれば、全部のプロセスで 1 つ使う。無いか -NoShareAot なら切る
 		# (プロセスごとに写しを持つので、1 プロセス 50 MB ほど多く使う)。play-a64 の ydkproc の版と、キャッシュの UUID が合うものだけ
-		$root = Join-Path (Get-Location) "build\aot\ipsw-$ver"
+		# 置き場は、ディスクの隣の aot-<版> (H: の SSD。2026-12-25) を先に、無ければ前からの build\aot\ipsw-<版>
+		$root = Join-Path (Split-Path -Parent $dir) "aot-$ver"
+		if (-not (Test-Path $root)) { $root = Join-Path (Get-Location) "build\aot\ipsw-$ver" }
 		$b = [byte[]]::new(16); $fs = [IO.File]::OpenRead((Join-Path $dir 'arm64\dyld_shared_cache_arm64e'))
 		try { $null = $fs.Seek(0x58, 'Begin'); $null = $fs.Read($b, 0, 16) } finally { $fs.Dispose() }
 		$vdir = if (Test-Path 'build\play-a64\a64aot.exe') { & 'build\play-a64\a64aot.exe' --root $root where | Select-Object -Last 1 } else { '' }
@@ -121,7 +123,13 @@ if ($Ipsw) {
 	$Arm64Full = $true
 	$env:YDK_A64_DIR = Join-Path $ipswPlan.Dir 'arm64'
 	$BootArgs = "$($ipswPlan.BootArgs) $BootArgs".Trim()
-	if ($Cpus -eq 0 -and $ipswPlan.Kernel) { $Cpus = 6 } # 27 をデスクトップまで動かして確かめた数 (-Cpus で変えられる)
+	# 8 個: カーネルの中を並んで走れる数と、ゲストが並べる仕事の数 (hw.ncpu。Xcode の既定の並列の数) になる。前は 6 (2026-12-22 に確かめた数)
+	if ($Cpus -eq 0 -and $ipswPlan.Kernel) { $Cpus = [Math]::Max(6, [Math]::Min(8, [Environment]::ProcessorCount - 8)) }
+	# メモリ: 使えるコミットが 70 GB 以上あれば 24 GB (Xcode とシミュレーターとビルドで、16 GB では足りなくなりうる。足りなくなった時の圧縮は危ない)
+	if ($Mem -eq 0 -and $ipswPlan.Kernel) {
+		$os = Get-CimInstance Win32_OperatingSystem
+		if ($os.FreeVirtualMemory / 1MB -ge 70 -and $os.FreePhysicalMemory / 1MB -ge 50) { $Mem = 24576 }
+	}
 	Write-Host "macOS $($ipswPlan.Version) (IPSW): $($ipswPlan.Dir)、変換したコードの共有 $(if ($ipswPlan.Env -match 'AOTROOT') { 'あり' } else { 'なし' })"
 }
 $cli = (Join-Path (Get-Location) 'build\ydkmac-cli.exe')

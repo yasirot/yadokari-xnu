@@ -4,7 +4,10 @@
 #   pwsh -File tests\a64\kextgpu.ps1 [-Cmds 'a;;b'] [-Watchdog 秒]
 # x86_64 の kext は起動時の kext で: IOPCIFamily、IOGraphicsFamily (IOAccelerator)、IOSurface (build\play-a64\gfx-kexts)、YdkPCI
 # (download\reims\kexts-gpu。reims の装置を IOPCIDevice にする)、IOHIDFamily (download\work\hid26)。x86_64 の ReimsGraphics は入れない
-param([string]$BuildDir = 'build\ub-dev', [string]$Tag = 'gpu', [string]$Cmds = '', [int]$Watchdog = 240, [string]$BootArgs = '')
+# DLL と Shared pool の試し: -Pool <MB> (YDK_GPU_POOL_MB。この時は $BuildDir の横の reims_vgpu_c.dll を読む)、-Set 'NAME=値','NAME=値' (その間だけの
+#   環境変数)、-Bundle <reims-graphics.bundle のあるフォルダ> (/Library/GPUBundles に見せる。Metal を使う tests/a64/tmtl.c に要る)
+#   例: -Pool 4096 -Set 'REIMS_VGPU_ARM64_POOL=1','YDK_GPU_WINDOW=1' -Bundle <フォルダ> -Cmds '(既定の kextload 3 つ);;/apple/tmtl surf 100'
+param([string]$BuildDir = 'build\ub-dev', [string]$Tag = 'gpu', [string]$Cmds = '', [int]$Watchdog = 240, [string]$BootArgs = '', [int]$Pool = 0, [string[]]$Set = @(), [string]$Bundle = '')
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path; Set-Location $repo
 $Cache = "download\arm64\$((Get-ChildItem 'download\arm64' -Directory -Filter 'dyld-*' | Sort-Object Name -Descending | Select-Object -First 1).Name)"
@@ -23,10 +26,13 @@ $o = "build\a64\run-$Tag"; New-Item -ItemType Directory -Force $o, "$o\patchcach
 Get-ChildItem $o -Filter 'shot-*.png' -ErrorAction SilentlyContinue | Remove-Item
 [IO.File]::WriteAllText("$repo\$o\in.txt", (($Cmds -split ';;') -join "`n") + "`nexit 3`n")
 $env:YDK_TRAP = 'debug'; $env:YDK_PATCH_CACHE = "$repo\$o\patchcache"; $env:YDK_GPU_GUEST_ARCH = 'arm64'
-$a = @('--boot', "--watchdog=$Watchdog", '--cpus=4', '--mem=4096', "`"--boot-args=rd=md0 ydk_band=0 ydk_gpu=1 ydk_a64=1 ydk_a64_ok=kextload,tmfb $BootArgs`"",
+if ($Pool) { $Set += "YDK_GPU_POOL_MB=$Pool" }
+foreach ($e in $Set) { $n, $v = $e -split '=', 2; Set-Item "env:$n" $v }
+$a = @('--boot', "--watchdog=$Watchdog", '--cpus=4', '--mem=4096', "`"--boot-args=rd=md0 ydk_band=0 ydk_gpu=1 ydk_a64=1 ydk_a64_ok=kextload,tmfb,tmtl $BootArgs`"",
 	'--ramdisk=build\xnu-boot\dyld.cpio', "--gpu=$dll", "--kextdir=$BuildDir\xnu-kexts", "--kextdir=$kd", '--kextdir=download\work\hid26',
 	'--hostdir=/usr/lib=build\a64\sys\lib', '--hostdir=/apple=build\a64\sys\bin', '--hostdir=/Library/Extensions=build\a64\kexts',
 	"--hostdir=/System/Library/dyld=$Cache", "$BuildDir\xnu.dylib")
+if ($Bundle) { $a = $a[0..($a.Count - 2)] + "--hostdir=/Library/GPUBundles=$Bundle" + $a[-1] }
 $p = Start-Process -FilePath "$BuildDir\ydkd-xnu.exe" -ArgumentList $a -NoNewWindow -PassThru -RedirectStandardInput "$o\in.txt" -RedirectStandardOutput "$o\out.txt" -RedirectStandardError "$o\err.txt"
 $null = $p.Handle
 Add-Type -AssemblyName System.Drawing
@@ -58,9 +64,10 @@ while (-not $p.HasExited) {
 	$titles[$script:title] = 1; $n++; $b.Save("$repo\$o\shot-$('{0:d2}' -f $n).png"); $b.Dispose()
 }
 Remove-Item env:YDK_TRAP, env:YDK_PATCH_CACHE, env:YDK_GPU_GUEST_ARCH -ErrorAction SilentlyContinue
+foreach ($e in $Set) { Remove-Item "env:$(($e -split '=', 2)[0])" -ErrorAction SilentlyContinue }
 "窓: $($titles.Keys -join ' / ')、写し $n 枚"
 foreach ($f in "$o\out.txt", "$o\err.txt") {
 	$t = [IO.File]::ReadAllText("$repo\$f")
-	[regex]::Matches($t, '(?m)^.*(ydk_a64k[^_]|ReimsGraphics:|tmfb:|kextload:|rc-|panic\(|止まった|解けなかった).*$') | Select-Object -First 80 | ForEach-Object { $_.Value.TrimEnd() }
+	[regex]::Matches($t, '(?m)^.*(ydk_a64k[^_]|ReimsGraphics:|RgfxAccelerator:|reims-vgpu: (display|pool|the window|a display|no window)|GPU: |tmfb:|tmtl:|kextload:|rc-|panic\(|止まった|解けなかった).*$') | Select-Object -First 80 | ForEach-Object { $_.Value.TrimEnd() }
 }
 "終了コード $($p.ExitCode)"

@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * arm64 のインタプリタ: 整数、分岐、メモリ、システムの命令 (a64.h)。動作の基準で、速さは狙わない。
+ * arm64 のインタプリタ: 整数、分岐、メモリ、システムの命令 (a64.h)。動作の基準で、速さは狙わない (LD2 〜 LD4 と CRC32 だけは、下の「速い道」)。
  * 命令の形は Arm Architecture Reference Manual (A-profile) の A64 の符号化の表の順。PAC は署名も検証もせずに値を通す
  * (arm64.md の「PAC」)。どの命令も、メモリを触り終えてからレジスタを書く (フォルトでやり直せるように)。
  */
@@ -236,6 +236,7 @@ static u64 extend_reg(u64 v, unsigned opt, unsigned shift)
 }
 static u32 crc32(u32 crc, u64 v, unsigned bytes, u32 poly)
 {
+
 	for (unsigned k = 0; k < bytes; k++) {
 		crc ^= (u8)(v >> (8 * k));
 		for (int b = 0; b < 8; b++)
@@ -1126,6 +1127,7 @@ static enum a64_stop ldst(struct a64_cpu *c, u32 i)
 	case 1:
 		if (!BIT(i, 26))
 			return BIT(i, 24) ? A64_UNDEF : ldst_excl(c, i);
+
 		return BIT(i, 31) ? A64_UNDEF : ldst_struct(c, i);
 	case 3: {
 		unsigned opc = BITS(i, 31, 30), rt = BITS(i, 4, 0);
@@ -1159,7 +1161,288 @@ static enum a64_stop ldst(struct a64_cpu *c, u32 i)
 	return A64_UNDEF;
 }
 
+/* --- 速い道 --- */
+#if !defined(A64_KERNEL) && !defined(A64_SLOW)
+/*
+ * 速い道 (simd.c の同じ名前の節と同じ約束)。カーネルに取り込む時 (A64_KERNEL) は XMM を使えないので、無い。
+ * FI_VEC: LD2 〜 LD4、ST2 〜 ST4 と、レーンの形。FI_CLMUL: CRC32
+ */
+#define A64_FAST 1
+#include <cpuid.h>
+#include <immintrin.h>
+enum { FI_READY = 1, FI_CLMUL = 2, FI_VEC = 4 };
+static unsigned i_feat;
+#ifdef A64_FAST_TEST
+extern unsigned a64_fast_mask_i;
+unsigned a64_fast_mask_i = ~0u;
+extern unsigned long long a64_fast_hits; /* simd.c */
+#define FAST_HIT() ((void)a64_fast_hits++)
+#else
+#define a64_fast_mask_i ~0u
+#define FAST_HIT() ((void)0)
+#endif
+/*
+ * 並べ替えの表 (pshufb)。[0] は組の形をほどく (LD)、[1] は編む (ST)。
+ * tz2、tz4: [sz] 16 バイトの中だけで、2 つか 4 つの組の同じ番のものを寄せる
+ * tz3: [q][sz][出す 16 バイト][もとの 16 バイト] 3 つの OR で 1 つを作る
+ */
+static _Alignas(16) u8 tz2[2][4][16], tz4[2][4][16], tz3[2][2][4][3][3][16];
+static __attribute__((noinline, cold)) unsigned i_init(void)
+{
+	unsigned a, b, cx, d, f = FI_READY, lo, hi;
+	__cpuid(1, a, b, cx, d);
+	if ((cx & (bit_PCLMUL | bit_SSE4_1)) == (bit_PCLMUL | bit_SSE4_1))
+		f |= FI_CLMUL;
+	if ((cx & (bit_OSXSAVE | bit_AVX)) == (bit_OSXSAVE | bit_AVX) && __get_cpuid_max(0, NULL) >= 7) {
+		__asm__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+		__cpuid_count(7, 0, a, b, cx, d);
+		f |= (lo & 6) == 6 && b & bit_AVX2 ? FI_VEC : 0;
+	}
+	for (unsigned sz = 0; sz < 4; sz++) {
+		const unsigned n = 16u >> sz;
+		for (unsigned e = 0; e < n; e++)
+			for (unsigned y = 0; y < 1u << sz; y++) {
+				unsigned from = (e << sz) + y, to = ((e / 2 + (e & 1) * (n / 2)) << sz) + y;
+				tz2[0][sz][to] = (u8)from;
+				tz2[1][sz][from] = (u8)to;
+				to = sz == 3 ? from : ((e / 4 + (e & 3) * (n / 4)) << sz) + y;
+				tz4[0][sz][to] = (u8)from;
+				tz4[1][sz][from] = (u8)to;
+			}
+	}
+	u8 t3[2][2][4][3][3][16]; /* 作ってから写す: 先に作り終えたスレッドが、もう使っているかもしれない (同じ値を書くのは構わない) */
+	memset(t3, 0x80, sizeof t3);
+	for (unsigned q = 0; q < 2; q++)
+		for (unsigned sz = 0; sz < 4; sz++)
+			for (unsigned m = 0; m < (q ? 48u : 24u); m++) { /* m: メモリの中の位置。r 番のレジスタの o バイト目に当たる */
+				const unsigned e = m >> sz, r = e % 3, o = ((e / 3) << sz) + (m & ((1u << sz) - 1));
+				t3[0][q][sz][r][m >> 4][o & 15] = (u8)(m & 15);
+				t3[1][q][sz][m >> 4][r][m & 15] = (u8)(o & 15);
+			}
+	memcpy(tz3, t3, sizeof tz3);
+	__atomic_store_n(&i_feat, f, __ATOMIC_RELEASE);
+	return f;
+}
+static inline unsigned i_have(void)
+{
+	unsigned f = __atomic_load_n(&i_feat, __ATOMIC_ACQUIRE);
+	return (__builtin_expect(!f, 0) ? i_init() : f) & a64_fast_mask_i;
+}
+/*
+ * CRC32 (ビットを逆に並べた形)。64 ビットの n を多項式で割った余りを、繰り上がりの無い掛け算 2 回で: inv は、多項式 (33 ビット) の 2^64 での逆数。
+ * 短い形は、n を上に寄せて 64 ビットの 1 回にする (上に付く 0 は答えを変えない)
+ */
+static __attribute__((target("pclmul,sse4.1"), noinline)) u32 crc32_clmul(u32 crc, u64 v, unsigned bytes, int castagnoli)
+{
+	static const _Alignas(16) u64 k[2][2] = {{0xb4e5b025f7011641ull, 0x1db710641ull}, {0x4869ec38dea713f1ull, 0x105ec76f1ull}};
+	const unsigned sh = 64 - 8 * bytes;
+	const __m128i kk = _mm_load_si128((const __m128i *)k[castagnoli]);
+	__m128i n = _mm_cvtsi64_si128((i64)((crc ^ v) << sh));
+	n = _mm_clmulepi64_si128(_mm_clmulepi64_si128(n, kk, 0x00), kk, 0x10);
+	const u32 r = (u32)_mm_extract_epi32(n, 2);
+	return bytes < 4 ? r ^ crc >> (8 * bytes) : r;
+}
+
+/*
+ * LD2 〜 LD4、ST2 〜 ST4 と、レーンの形、LD1R 〜 LD4R。できたら 1 (できなければ何も変えずに 0)。
+ * メモリは番地の順に、手引きの範囲だけを触る (volatile なので並べ替わらない): 落ちる時は、最初に触れない所の番地で落ちる。読み終えてから
+ * レジスタを書くのは、上の ldst_struct と同じ。書く時に途中で落ちると、書けた所までの数は ldst_struct と違うことがある (やり直せば同じ)
+ */
+#pragma GCC push_options
+#pragma GCC target("avx2")
+typedef const volatile __m128i_u *vin;
+typedef volatile __m128i_u *vout;
+#define TZ(t) _mm_load_si128((const __m128i *)(t))
+#define SHUF(v, t) _mm_shuffle_epi8((v), TZ(t))
+#define SAVED() __asm__ volatile("" : : : "memory") /* ここより前の読みが済んでから、レジスタを書く */
+static inline __attribute__((always_inline)) void vput(struct a64_cpu *c, unsigned n, __m128i v)
+{
+	_mm_store_si128((__m128i *)&c->v[n & 31], v);
+}
+static inline __attribute__((always_inline)) __m128i vget(const struct a64_cpu *c, unsigned n)
+{
+	return _mm_load_si128((const __m128i *)&c->v[n & 31]);
+}
+static inline __attribute__((always_inline)) __m128i vin8(u64 p)
+{
+	return _mm_cvtsi64_si128((i64)*(const volatile u64 *)p);
+}
+static inline __attribute__((always_inline)) void vout8(u64 p, __m128i v)
+{
+	*(volatile u64 *)p = (u64)_mm_cvtsi128_si64(v);
+}
+static __attribute__((noinline)) void ld2_fast(struct a64_cpu *c, u64 p, unsigned rt, unsigned sz, unsigned q)
+{
+	__m128i a = SHUF(*(vin)p, tz2[0][sz]);
+	if (!q) {
+		SAVED();
+		vput(c, rt, _mm_move_epi64(a));
+		vput(c, rt + 1, _mm_unpackhi_epi64(a, _mm_setzero_si128()));
+		return;
+	}
+	__m128i b = SHUF(*(vin)(p + 16), tz2[0][sz]);
+	SAVED();
+	vput(c, rt, _mm_unpacklo_epi64(a, b));
+	vput(c, rt + 1, _mm_unpackhi_epi64(a, b));
+}
+static __attribute__((noinline)) void st2_fast(const struct a64_cpu *c, u64 p, unsigned rt, unsigned sz, unsigned q)
+{
+	__m128i a = vget(c, rt), b = vget(c, rt + 1);
+	*(vout)p = SHUF(_mm_unpacklo_epi64(a, b), tz2[1][sz]);
+	if (q)
+		*(vout)(p + 16) = SHUF(_mm_unpackhi_epi64(a, b), tz2[1][sz]);
+}
+static __attribute__((noinline)) void ld3_fast(struct a64_cpu *c, u64 p, unsigned rt, unsigned sz, unsigned q)
+{
+	const u8(*t)[3][16] = (const u8(*)[3][16])tz3[0][q][sz];
+	__m128i a = *(vin)p, b = q ? *(vin)(p + 16) : vin8(p + 16), d = q ? *(vin)(p + 32) : b;
+	__m128i r0 = _mm_or_si128(_mm_or_si128(SHUF(a, t[0][0]), SHUF(b, t[0][1])), SHUF(d, t[0][2]));
+	__m128i r1 = _mm_or_si128(_mm_or_si128(SHUF(a, t[1][0]), SHUF(b, t[1][1])), SHUF(d, t[1][2]));
+	__m128i r2 = _mm_or_si128(_mm_or_si128(SHUF(a, t[2][0]), SHUF(b, t[2][1])), SHUF(d, t[2][2]));
+	SAVED();
+	vput(c, rt, r0);
+	vput(c, rt + 1, r1);
+	vput(c, rt + 2, r2);
+}
+static __attribute__((noinline)) void st3_fast(const struct a64_cpu *c, u64 p, unsigned rt, unsigned sz, unsigned q)
+{
+	const u8(*t)[3][16] = (const u8(*)[3][16])tz3[1][q][sz];
+	__m128i a = vget(c, rt), b = vget(c, rt + 1), d = vget(c, rt + 2);
+	*(vout)p = _mm_or_si128(_mm_or_si128(SHUF(a, t[0][0]), SHUF(b, t[0][1])), SHUF(d, t[0][2]));
+	__m128i m = _mm_or_si128(_mm_or_si128(SHUF(a, t[1][0]), SHUF(b, t[1][1])), SHUF(d, t[1][2]));
+	if (!q) {
+		vout8(p + 16, m);
+		return;
+	}
+	*(vout)(p + 16) = m;
+	*(vout)(p + 32) = _mm_or_si128(_mm_or_si128(SHUF(a, t[2][0]), SHUF(b, t[2][1])), SHUF(d, t[2][2]));
+}
+static __attribute__((noinline)) void ld4_fast(struct a64_cpu *c, u64 p, unsigned rt, unsigned sz, unsigned q)
+{
+	__m128i a = SHUF(*(vin)p, tz4[0][sz]), b = SHUF(*(vin)(p + 16), tz4[0][sz]), r[4];
+	if (!q) { /* a と b は、4 バイトずつ 4 つのレジスタの分 */
+		__m128i l = _mm_unpacklo_epi32(a, b), h = _mm_unpackhi_epi32(a, b), z = _mm_setzero_si128();
+		r[0] = _mm_move_epi64(l);
+		r[1] = _mm_unpackhi_epi64(l, z);
+		r[2] = _mm_move_epi64(h);
+		r[3] = _mm_unpackhi_epi64(h, z);
+	} else {
+		__m128i d = SHUF(*(vin)(p + 32), tz4[0][sz]), e = SHUF(*(vin)(p + 48), tz4[0][sz]);
+		if (sz == 3) {
+			r[0] = _mm_unpacklo_epi64(a, d);
+			r[1] = _mm_unpackhi_epi64(a, d);
+			r[2] = _mm_unpacklo_epi64(b, e);
+			r[3] = _mm_unpackhi_epi64(b, e);
+		} else {
+			__m128i t0 = _mm_unpacklo_epi32(a, b), t1 = _mm_unpackhi_epi32(a, b), t2 = _mm_unpacklo_epi32(d, e), t3 = _mm_unpackhi_epi32(d, e);
+			r[0] = _mm_unpacklo_epi64(t0, t2);
+			r[1] = _mm_unpackhi_epi64(t0, t2);
+			r[2] = _mm_unpacklo_epi64(t1, t3);
+			r[3] = _mm_unpackhi_epi64(t1, t3);
+		}
+	}
+	SAVED();
+	for (unsigned k = 0; k < 4; k++)
+		vput(c, rt + k, r[k]);
+}
+static __attribute__((noinline)) void st4_fast(const struct a64_cpu *c, u64 p, unsigned rt, unsigned sz, unsigned q)
+{
+	__m128i a = vget(c, rt), b = vget(c, rt + 1), d = vget(c, rt + 2), e = vget(c, rt + 3);
+	if (sz == 3) {
+		*(vout)p = _mm_unpacklo_epi64(a, b);
+		*(vout)(p + 16) = _mm_unpacklo_epi64(d, e);
+		*(vout)(p + 32) = _mm_unpackhi_epi64(a, b);
+		*(vout)(p + 48) = _mm_unpackhi_epi64(d, e);
+		return;
+	}
+	__m128i t0 = _mm_unpacklo_epi32(a, b), t1 = _mm_unpacklo_epi32(d, e);
+	*(vout)p = SHUF(_mm_unpacklo_epi64(t0, t1), tz4[1][sz]);
+	*(vout)(p + 16) = SHUF(_mm_unpackhi_epi64(t0, t1), tz4[1][sz]);
+	if (!q)
+		return;
+	t0 = _mm_unpackhi_epi32(a, b);
+	t1 = _mm_unpackhi_epi32(d, e);
+	*(vout)(p + 32) = SHUF(_mm_unpacklo_epi64(t0, t1), tz4[1][sz]);
+	*(vout)(p + 48) = SHUF(_mm_unpackhi_epi64(t0, t1), tz4[1][sz]);
+}
+/* 要素を全部のレーンに */
+static inline __attribute__((always_inline)) __m128i vdup(u64 v, unsigned sz)
+{
+	__m128i x = _mm_cvtsi64_si128((i64)v);
+	return sz == 0 ? _mm_broadcastb_epi8(x) : sz == 1 ? _mm_broadcastw_epi16(x) : sz == 2 ? _mm_broadcastd_epi32(x) : _mm_broadcastq_epi64(x);
+}
+static inline __attribute__((always_inline)) void st_wback(struct a64_cpu *c, u32 i, unsigned total)
+{
+	const unsigned rn = BITS(i, 9, 5), rm = BITS(i, 20, 16);
+	if (BIT(i, 23))
+		wsp_(c, rn, rsp_(c, rn) + (rm == 31 ? total : c->x[rm]));
+}
+/* まとめての形 (LD1 と ST1 は JIT が変換する) */
+static __attribute__((noinline)) int ldn_fast(struct a64_cpu *c, u32 i)
+{
+	const unsigned q = BIT(i, 30), rt = BITS(i, 4, 0), sz = BITS(i, 11, 10), op = BITS(i, 15, 12);
+	const u64 p = UA(rsp_(c, BITS(i, 9, 5)));
+	if (op > 8 || op & 3 || BIT(i, 21) || (!BIT(i, 23) && BITS(i, 20, 16)) || (sz == 3 && !q))
+		return 0;
+	if (BIT(i, 22))
+		(op == 8 ? ld2_fast : op == 4 ? ld3_fast : ld4_fast)(c, p, rt, sz, q);
+	else
+		(op == 8 ? st2_fast : op == 4 ? st3_fast : st4_fast)(c, p, rt, sz, q);
+	st_wback(c, i, (4 - op / 4) * (q ? 16 : 8));
+	return 1;
+}
+/* レーンの形と LDnR */
+static __attribute__((noinline)) int ldlane_fast(struct a64_cpu *c, u32 i)
+{
+	/* 入れる所だけ 1 の印。16 バイトで書く (1 要素だけを書くと、JIT がすぐ 16 バイトで読む所で待つ) */
+	static const u8 win[4][32] = {{[16] = 255}, {[16] = 255, 255}, {[16] = 255, 255, 255, 255}, {[16] = 255, 255, 255, 255, 255, 255, 255, 255}};
+	const unsigned q = BIT(i, 30), load = BIT(i, 22), rt = BITS(i, 4, 0), sz = BITS(i, 11, 10), op = BITS(i, 15, 13), s = BIT(i, 12);
+	const unsigned sel = ((op & 1) << 1 | BIT(i, 21)) + 1;
+	const u64 p = UA(rsp_(c, BITS(i, 9, 5)));
+	unsigned scale = op >> 1, idx = q << 3 | s << 2 | sz;
+	u64 v[4];
+	if (!BIT(i, 23) && BITS(i, 20, 16))
+		return 0;
+	if (scale == 3) {
+		if (!load || s)
+			return 0;
+		for (unsigned k = 0; k < sel; k++)
+			v[k] = ld(p + (k << sz), sz);
+		SAVED();
+		for (unsigned k = 0; k < sel; k++) {
+			__m128i x = vdup(v[k], sz);
+			vput(c, rt + k, q ? x : _mm_move_epi64(x));
+		}
+		st_wback(c, i, sel << sz);
+		return 1;
+	}
+	if (scale == 1 ? sz & 1 : scale == 2 && (sz & 2 || (sz & 1 && s)))
+		return 0;
+	scale += scale == 2 && sz;
+	idx >>= scale;
+	if (load) {
+		__m128i m = _mm_loadu_si128((const __m128i *)(win[scale] + 16 - (idx << scale)));
+		for (unsigned k = 0; k < sel; k++)
+			v[k] = ld(p + (k << scale), scale);
+		SAVED();
+		for (unsigned k = 0; k < sel; k++)
+			vput(c, rt + k, _mm_blendv_epi8(vget(c, rt + k), vdup(v[k], scale), m));
+	} else {
+		for (unsigned k = 0; k < sel; k++) {
+			const union a64_v *r = &c->v[(rt + k) & 31];
+			st(p + (k << scale), scale, scale == 0 ? r->b[idx] : scale == 1 ? r->h[idx] : scale == 2 ? r->s[idx] : r->d[idx]);
+		}
+	}
+	st_wback(c, i, sel << scale);
+	return 1;
+}
+#pragma GCC pop_options
+
+/* 速い道に当たらない命令 (下の a64_step から) */
+static __attribute__((noinline)) enum a64_stop step_rest(struct a64_cpu *c)
+#else
 enum a64_stop a64_step(struct a64_cpu *c)
+#endif
 {
 	if (c->pc & 3)
 		return A64_ALIGN;
@@ -1191,6 +1474,38 @@ enum a64_stop a64_step(struct a64_cpu *c)
 	return r;
 }
 
+#ifdef A64_FAST
+/* JIT が渡してくる命令の多く (NEON、LD2 〜 LD4、CRC32) を先に見分ける */
+enum a64_stop a64_step(struct a64_cpu *c)
+{
+	const u64 pc = c->pc;
+	if (pc & 3)
+		return A64_ALIGN;
+	const u32 i = *(const volatile u32 *)(uintptr_t)pc;
+	if ((i & 0x0e000000) == 0x0e000000) {
+		c->insn = i;
+		enum a64_stop r = a64_simd(c, i);
+		if (r == A64_OK)
+			c->pc = pc + 4;
+		return r;
+	}
+	if ((i & 0xbe000000) == 0x0c000000 && i_have() & FI_VEC) {
+		c->insn = i;
+		if (BIT(i, 24) ? ldlane_fast(c, i) : ldn_fast(c, i)) {
+			FAST_HIT();
+			c->pc = pc + 4;
+			return A64_OK;
+		}
+	} else if ((i & 0x7fe0e000) == 0x1ac04000 && BIT(i, 31) == (BITS(i, 11, 10) == 3) && i_have() & FI_CLMUL) {
+		FAST_HIT();
+		c->insn = i;
+		wx(c, BITS(i, 4, 0), crc32_clmul((u32)rx(c, BITS(i, 9, 5)), rx(c, BITS(i, 20, 16)), 1u << BITS(i, 11, 10), BIT(i, 12)));
+		c->pc = pc + 4;
+		return A64_OK;
+	}
+	return step_rest(c);
+}
+#endif
 enum a64_stop a64_run(struct a64_cpu *c, u64 max)
 {
 	for (u64 n = 0; !max || n < max; n++) {

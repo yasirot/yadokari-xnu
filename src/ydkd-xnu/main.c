@@ -137,6 +137,8 @@ static void __attribute__((noreturn)) host_exit(UINT code)
 	dscfill_finish(); /* YDK_DSCFILL=sim: 終わりの様子と頼んだ順 */
 	shadow_finish(); /* 疎な影 (YDK_DSCFILL=sparse) の埋めた粒の印 */
 	hostfs_tab_flush(10000); /* 取り込みの表のうち裏で書き残したもの (todo の firstfast)。書き終わらなければ次の起動で取り込み直す */
+	if (code == 11 || code == 12) /* 電源断と再起動: パイプラインのキャッシュを書かせる (次の起動で作り直さない) */
+		hostgpu_quiesce(3000);
 	hostgpu_cursor_report(); /* 入力からゲストのカーソルが動くまで */
 	hostinput_report();      /* 入力がカーネルに届くまで */
 	prof_dump();
@@ -1724,8 +1726,35 @@ static void host_dispatch_body(struct host_call *h)
 			break;
 		}
 		uint64_t it1 = ydk_perf ? __rdtsc() : 0;
-		HANDLE ws[2] = {hc->wake, wake_event};
-		DWORD wr = WaitForMultipleObjects(2, ws, FALSE, ms);
+		/*
+		 * 環境変数 YDK_IDLE_HIRES=1 (--a64 の時の既定。2026-12-25): 上より長く 50 ms までの待ちは、CPU ごとの高い分解能のタイマーで起きる。ms に切り上げて
+		 * WaitForMultipleObjects の時間切れで待つと、1.2 ms の頼みが平均 0.9 ms、悪いと 1.6 ms 遅れた。このタイマーは平均 0.3 ms 遅れるので、その分だけ
+		 * 早く頼む。早く起きすぎたら、XNU の idle がもう一度来て、残りは上の短い待ちで合わせる
+		 */
+		static int hires = -1;
+		if (hires < 0) {
+			const char *e = getenv("YDK_IDLE_HIRES");
+			hires = e && *e == '1';
+		}
+		HANDLE ws[3] = {hc->wake, wake_event, NULL};
+		DWORD nws = 2;
+		if (hires && h->a > (uint64_t)(idle_short_ns > 0 ? idle_short_ns : 0) && h->a <= 50000000) {
+			static __thread HANDLE ht;
+			static __thread int ht_bad;
+			if (!ht && !ht_bad) {
+				ht = CreateWaitableTimerExW(NULL, NULL, 2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+				ht_bad = !ht;
+			}
+			LARGE_INTEGER due = {.QuadPart = -(LONGLONG)((h->a > 400000 ? h->a - 300000 : 100000) / 100)};
+			if (ht && SetWaitableTimer(ht, &due, 0, NULL, NULL, FALSE)) {
+				ws[2] = ht;
+				nws = 3;
+				ms = INFINITE;
+			}
+		}
+		DWORD wr = WaitForMultipleObjects(nws, ws, FALSE, ms);
+		if (wr == WAIT_OBJECT_0 + 2)
+			wr = WAIT_TIMEOUT;
 		InterlockedExchange(&hc->idle, 0);
 		InterlockedExchange(&hc->kick, 0);
 		if (wr == WAIT_OBJECT_0 + 1)
@@ -1981,8 +2010,20 @@ static void YDK_SYSV host_cpu_wake(uint32_t cpu)
 static void input_wake(void)
 {
 	InterlockedExchange(&hcpu[0].kick, 1);
-	if (hcpu[0].idle)
+	if (hcpu[0].idle) {
 		SetEvent(hcpu[0].wake);
+		return;
+	}
+	/*
+	 * CPU 0 がカーネルの長い仕事の途中 (2026-12-25): 受け取りはどの CPU でもできる (idle_ydk.c の ydk_timer_check) ので、空いている CPU を 1 つ起こす。
+	 * 前は CPU 0 が割り込みを許すまで、入力も画面の割り込みも待っていた (たいていは 0.5 ms 以内、長いと 15〜35 ms)
+	 */
+	for (uint32_t c = 1; c < ncpus; c++)
+		if (hcpu[c].idle) {
+			InterlockedExchange(&hcpu[c].kick, 1);
+			SetEvent(hcpu[c].wake);
+			return;
+		}
 }
 
 /* --- ネットワーク (版 21。hostnet.c)。ゲストへのフレームが溜まった時も input_wake で CPU 0 を起こす --- */
@@ -2763,6 +2804,58 @@ static void watchdog_fire(HANDLE t, unsigned sec, int stalled)
 	host_exit(stalled == 2 ? 10 : stalled ? 9 : 8);
 }
 
+/*
+ * 先に変換した共有キャッシュのファイル (<YDK_A64_AOTROOT>\v*\dsc\*.dmaot。Mac が 8 GB、iOS シミュレーターが 5 GB) を、起動と並んで裏で読み、Windows の
+ * キャッシュに入れておく (2026-12-25)。ydkproc はこれを直に写して走らせるので、キャッシュに無いページは、初めて走る時に 1 枚ずつディスクから来る。HDD に
+ * 置いていた時は、それだけで 1 つのプログラムの起動に 5 秒かかることがあった。I/O の優先度はいちばん下 (THREAD_MODE_BACKGROUND_BEGIN) なので、起動の読みを
+ * 待たせない。空きメモリが、読む大きさ + 16 GB より少なければ、そのファイルは読まない。環境変数 YDK_A64_WARM=0 で切る
+ */
+static DWORD WINAPI a64_warm_thread(void *arg)
+{
+	(void)arg;
+	const char *root = getenv("YDK_A64_AOTROOT");
+	char pat[MAX_PATH * 2], dir[MAX_PATH * 2], path[MAX_PATH * 3];
+	WIN32_FIND_DATAA v, f;
+	uint8_t *buf = root ? VirtualAlloc(NULL, 4u << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) : NULL;
+	if (!buf)
+		return 0;
+	SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+	snprintf(pat, sizeof pat, "%s\\v*", root);
+	HANDLE hv = FindFirstFileA(pat, &v);
+	if (hv != INVALID_HANDLE_VALUE)
+		do {
+			snprintf(dir, sizeof dir, "%s\\%s\\dsc", root, v.cFileName);
+			for (int pass = 0; pass < 2; pass++) { /* 大きい方 (Mac の共有キャッシュ) から */
+				snprintf(pat, sizeof pat, "%s\\*.dmaot", dir);
+				HANDLE hf = FindFirstFileA(pat, &f);
+				if (hf == INVALID_HANDLE_VALUE)
+					break;
+				do {
+					const uint64_t size = (uint64_t)f.nFileSizeHigh << 32 | f.nFileSizeLow;
+					MEMORYSTATUSEX ms = {.dwLength = sizeof ms};
+					if ((size > (6ull << 30)) != (pass == 0) || !GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys < size + (16ull << 30))
+						continue;
+					snprintf(path, sizeof path, "%s\\%s", dir, f.cFileName);
+					HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+					if (h == INVALID_HANDLE_VALUE)
+						continue;
+					const ULONGLONG t0 = GetTickCount64();
+					uint64_t n = 0;
+					DWORD got = 0;
+					while (ReadFile(h, buf, 4u << 20, &got, NULL) && got)
+						n += got;
+					CloseHandle(h);
+					eprintf("ydkd-xnu: 変換した共有キャッシュを先に読んだ: %s (%.1f GB、%.0f 秒)\n", f.cFileName, (double)n / 1073741824.0, (double)(GetTickCount64() - t0) / 1000.0);
+				} while (FindNextFileA(hf, &f));
+				FindClose(hf);
+			}
+		} while (FindNextFileA(hv, &v));
+	if (hv != INVALID_HANDLE_VALUE)
+		FindClose(hv);
+	VirtualFree(buf, 0, MEM_RELEASE);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int bad_ops = 0;
@@ -2974,6 +3067,17 @@ int main(int argc, char **argv)
 			/* Reims の Shared pool (hostgpu.c)。x86_64 だけの起動は前の形のままにするので、ここで入れる */
 			if (!getenv("YDK_GPU_POOL_MB"))
 				_putenv("YDK_GPU_POOL_MB=4096");
+			/* arm64 のゲストにも Shared pool を出す (reims のパッチ 0004)。出さないと、動画の壁紙などを毎フレーム 25 MB ずつ写し直す */
+			if (!getenv("REIMS_VGPU_ARM64_POOL"))
+				_putenv("REIMS_VGPU_ARM64_POOL=1");
+			/* ゲストの TRIM の穴開けは電源を切る時だけ (hostdisk.c の punch_mode) */
+			if (!getenv("YDK_DISK_PUNCH"))
+				_putenv("YDK_DISK_PUNCH=2");
+			/* 0.25〜50 ms の待ちを 1 ms に丸めない (下の HC_IDLE_WAIT)。XNU の優先度を Windows のスレッドに写す (uproc.c の thr_class) */
+			if (!getenv("YDK_IDLE_HIRES"))
+				_putenv("YDK_IDLE_HIRES=1");
+			if (!getenv("YDK_UTHREAD_QOS"))
+				_putenv("YDK_UTHREAD_QOS=7");
 		}
 		else if (!strncmp(argv[i], "--share-name=", 13)) {
 			share_nm = argv[i] + 13;
@@ -3079,6 +3183,11 @@ int main(int argc, char **argv)
 	if (physmem_init(mem_mb << 20, image_hi - YDK_KERNEL_MIN, err, sizeof err) < 0) {
 		log_line("%s", err);
 		return 2;
+	}
+	if (a64_dir && !(getenv("YDK_A64_WARM") && getenv("YDK_A64_WARM")[0] == '0')) {
+		HANDLE wt = CreateThread(NULL, 0, a64_warm_thread, NULL, 0, NULL);
+		if (wt)
+			CloseHandle(wt);
 	}
 	a64_aot_tidy_start(); /* 変換したもののファイルの詰め直し (arm64 を使う時だけ。YDK_A64_AOT) */
 	/* GPU (--gpu): region と BAR 0 を RAM の後ろの物理番地に置き、ライブラリで装置を作る */

@@ -58,8 +58,8 @@ $(NET_DLLS): build/%: $(SLIRP_PREFIX)/bin/%
 
 # ユーザーのプロセス (ydkd-xnu が起動する)。Windows のヒープとスタックを 4GB より下 (Mach-O の __PAGEZERO の中) に
 # 置かせるため high-entropy-va を外し、image も高い所に固定する
-# 変換器だけは別に作る: 変換したものの取り置き (a64.aot、共有キャッシュの分のファイル) は、jit.o をコンパイルした時刻を印にして見分ける (jit.c の jit_stamp)。
-# ほかのソースを直しただけで作り直すと、取り置きが全部使えなくなる
+# 変換したものの取り置き (a64.aot、共有キャッシュの分のファイル) は、jit.c の JIT_ABI と共通の部分の位置で見分ける (jit_stamp)。jit.o を作り直しただけでは、取り置きは消えない。
+# コードの約束を変えた時は、手で JIT_ABI を上げる
 build/a64-jit.o: src/a64/jit.c src/a64/jit.h src/a64/jit_int.h src/a64/jit_asm.h src/a64/jit_simd.h src/a64/a64.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c src/a64/jit.c -o $@

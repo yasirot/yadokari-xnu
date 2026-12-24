@@ -367,6 +367,13 @@ static const struct tb_fix tb_fixes_sim27[] __attribute__((unused)) = {
 /* 共有キャッシュの UUID (本体のファイルの 0x58) から表を選ぶ */
 __attribute__((unused)) static const struct tb_fix *tb_table(const uint8_t *uuid, unsigned *n)
 {
+	int k0 = 0;
+	while (k0 < 16 && uuid[k0] == tb_uuid_sim27[k0])
+		k0++;
+	if (k0 == 16) {
+		*n = sizeof(tb_fixes_sim27) / sizeof(tb_fixes_sim27[0]);
+		return tb_fixes_sim27;
+	}
 	for (int k = 0; k < 16; k++)
 		if (uuid[k] != tb_uuid_26C62[k]) {
 			*n = sizeof(tb_fixes) / sizeof(tb_fixes[0]);

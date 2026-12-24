@@ -1,0 +1,951 @@
+diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+index 5256eaee6..9ee82fd23 100644
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -883,6 +883,13 @@ pub trait Host: Send + Sync + 'static {
+         let _ = display;
+     }
+ 
++    /// (yadokari-xnu's patch) Display `display`'s refresh thread woke for a tick of its grid
++    /// `late_ns` nanoseconds after it, on that thread before the refresh: the guest's `VBLANK`
++    /// names the tick's time however late it is, so nothing else tells. The default does nothing.
++    fn refresh_woke(&self, display: u32, late_ns: u64) {
++        let _ = (display, late_ns);
++    }
++
+     /// Shows the IOSurface of global ID `iosurface_id` on display `display` (one the guest sees,
+     /// below the device's count) in place of its scanout
+     /// (`PRESENT_SURFACE`; 0 shows the scanout again), on the presents' lane, in ring order, once
+@@ -5383,6 +5390,8 @@ impl Shared {
+             if self.ending() {
+                 break;
+             }
++            self.host
++                .refresh_woke(display, now_ns().saturating_sub(tick));
+             self.refresh(display, tick);
+         }
+     }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+index 77616c87d..0c724e28c 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+@@ -324,6 +324,17 @@ impl RtSwapchain {
+             unsafe { surface_api.get_physical_device_surface_present_modes(physical, surface) }
+                 .map_err(|e| destroy(refused("vkGetPhysicalDeviceSurfacePresentModesKHR", e)))?;
+         let mode = present_mode(&modes);
++        #[cfg(not(any(test, feature = "testkit")))]
++        {
++            // (yadokari-xnu's patch) On stderr whatever the log takes, as a slow display's reader
++            // needs it.
++            let line: &[u8] = if mode == vk::PresentModeKHR::MAILBOX {
++                b"reims-vgpu: the window presents by MAILBOX\n"
++            } else {
++                b"reims-vgpu: the window presents by FIFO\n"
++            };
++            let _ = std::io::Write::write_all(&mut std::io::stderr(), line);
++        }
+         // SAFETY: a valid create info, on rt's live device.
+         let fence = unsafe { vk.create_fence(&vk::FenceCreateInfo::default(), None) }
+             .map_err(|e| destroy(refused("vkCreateFence", e)))?;
+diff --git a/crates/reims-vgpu-window/src/env.rs b/crates/reims-vgpu-window/src/env.rs
+index e73d36fb7..18dba9f5b 100644
+--- a/crates/reims-vgpu-window/src/env.rs
++++ b/crates/reims-vgpu-window/src/env.rs
+@@ -14,7 +14,17 @@
+ //!   no window ever captures the keyboard or the pointer ([`crate::capture`]). `1`, `true`,
+ //!   `yes` or `on` turns it on. Default: [`CAPTURE_DEFAULT`]. reims-ctl sets it from a VM's
+ //!   settings.
++//! - `REIMS_VGPU_WINDOW_REFRESH`: the rate, in Hz ([`REFRESH_HZ`]), at which each display's
++//!   vblanks come, whatever its host screen runs at. Default: the host screen's own, floored and
++//!   divided (`screens::guest_refresh`).
++//! - `REIMS_VGPU_WINDOW_REFRESH_DIV`: what the host screen's rate is divided by: `auto`, or a
++//!   number from 1 to 4; 1 is the screen's own rate. Default: `auto` ([`RefreshDiv::Auto`]).
++//! - `REIMS_VGPU_WINDOW_REFRESH_FOLLOW`: `1`, `true`, `yes` or `on`, in any case, has the rate
++//!   follow the host screen the window is on while the guest runs, each change a new mode the
++//!   guest is told of as a display unplugged and plugged in again. Default: the rate of the
++//!   screen as the device was made.
+ 
++use std::ops::RangeInclusive;
+ use std::sync::OnceLock;
+ 
+ /// The borderless switch's variable.
+@@ -25,6 +35,15 @@ pub const SCREENS_VAR: &str = "REIMS_VGPU_WINDOW_SCREENS";
+ pub const IMPL_VAR: &str = "REIMS_VGPU_WINDOW_IMPL";
+ /// The capture switch's variable.
+ pub const CAPTURE_VAR: &str = "REIMS_VGPU_WINDOW_CAPTURE";
++/// The displays' rate's variable.
++pub const REFRESH_VAR: &str = "REIMS_VGPU_WINDOW_REFRESH";
++/// The host screen's rate's divisor's variable.
++pub const REFRESH_DIV_VAR: &str = "REIMS_VGPU_WINDOW_REFRESH_DIV";
++/// The variable that has the rate follow the screen.
++pub const REFRESH_FOLLOW_VAR: &str = "REIMS_VGPU_WINDOW_REFRESH_FOLLOW";
++
++/// The rates, in Hz, [`REFRESH_VAR`] may name: any other is as if unset.
++pub const REFRESH_HZ: RangeInclusive<f64> = 10.0..=500.0;
+ 
+ /// Whether a click into the image captures input where the capture switch is unset.
+ pub const CAPTURE_DEFAULT: bool = true;
+@@ -40,6 +59,22 @@ pub struct Settings {
+     pub window_impl: WindowImpl,
+     /// Whether a click into the image captures input; off, nothing ever does.
+     pub capture: bool,
++    /// The rate of the displays' vblanks, in Hz, where the variable names one.
++    pub refresh: Option<f64>,
++    /// What the host screen's rate is divided by where it names none.
++    pub refresh_div: RefreshDiv,
++    /// Whether the rate follows the host screen while the guest runs.
++    pub refresh_follow: bool,
++}
++
++/// What a host screen's rate is divided by for the guest's (`screens::guest_refresh`).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum RefreshDiv {
++    /// By the least number that brings a fast screen's rate to 100 Hz or less.
++    #[default]
++    Auto,
++    /// By this many, from 1 to 4.
++    By(u8),
+ }
+ 
+ impl Default for Settings {
+@@ -49,10 +84,27 @@ impl Default for Settings {
+             screens: Vec::new(),
+             window_impl: WindowImpl::AppKit,
+             capture: CAPTURE_DEFAULT,
++            refresh: None,
++            refresh_div: RefreshDiv::Auto,
++            refresh_follow: false,
+         }
+     }
+ }
+ 
++/// The rate a value names: a number of Hz within [`REFRESH_HZ`], spaces aside, else `None`.
++pub fn parse_refresh(value: Option<&str>) -> Option<f64> {
++    let hz = value?.trim().parse::<f64>().ok()?;
++    REFRESH_HZ.contains(&hz).then_some(hz)
++}
++
++/// The divisor a value names: 1 to 4, spaces aside, else [`RefreshDiv::Auto`].
++pub fn parse_refresh_div(value: Option<&str>) -> RefreshDiv {
++    match value.and_then(|value| value.trim().parse::<u8>().ok()) {
++        Some(by @ 1..=4) => RefreshDiv::By(by),
++        _ => RefreshDiv::Auto,
++    }
++}
++
+ /// Which window a display opens on macOS (`REIMS_VGPU_WINDOW_IMPL`). Linux has SDL3's alone.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub enum WindowImpl {
+@@ -126,6 +178,9 @@ pub fn settings() -> &'static Settings {
+         Settings {
+             window_impl: parse_impl(var(IMPL_VAR).as_deref()),
+             capture: parse_capture(var(CAPTURE_VAR).as_deref()),
++            refresh: parse_refresh(var(REFRESH_VAR).as_deref()),
++            refresh_div: parse_refresh_div(var(REFRESH_DIV_VAR).as_deref()),
++            refresh_follow: var(REFRESH_FOLLOW_VAR).as_deref().is_some_and(parse_switch),
+             ..parse(borderless.as_deref(), screens.as_deref())
+         }
+     })
+@@ -198,6 +253,31 @@ mod tests {
+         }
+     }
+ 
++    /// A rate is a number of Hz a display can run at, a fraction included; anything else is as
++    /// if unset
++    #[test]
++    fn a_rate_is_a_number_a_display_can_run_at() {
++        assert_eq!(parse_refresh(None), None);
++        for (value, hz) in [("60", 60.0), (" 59.94 ", 59.94), ("10", 10.0), ("500", 500.0)] {
++            assert_eq!(parse_refresh(Some(value)), Some(hz), "{value:?}");
++        }
++        for bad in ["", "0", "9", "501", "-60", "NaN", "inf", "60Hz", "auto"] {
++            assert_eq!(parse_refresh(Some(bad)), None, "{bad:?}");
++        }
++    }
++
++    /// The divisor is 1 to 4, or auto for anything else
++    #[test]
++    fn a_divisor_is_1_to_4_or_auto() {
++        for (value, by) in [("1", 1), (" 2 ", 2), ("4", 4)] {
++            assert_eq!(parse_refresh_div(Some(value)), RefreshDiv::By(by), "{value:?}");
++        }
++        for other in ["auto", "AUTO", "", "0", "5", "1.5", "-1"] {
++            assert_eq!(parse_refresh_div(Some(other)), RefreshDiv::Auto, "{other:?}");
++        }
++        assert_eq!(parse_refresh_div(None), RefreshDiv::Auto);
++    }
++
+     /// The settings are read once and kept
+     #[test]
+     fn the_settings_are_read_once() {
+diff --git a/crates/reims-vgpu-window/src/handle.rs b/crates/reims-vgpu-window/src/handle.rs
+index 696abdecd..6bb0a2ff1 100644
+--- a/crates/reims-vgpu-window/src/handle.rs
++++ b/crates/reims-vgpu-window/src/handle.rs
+@@ -43,7 +43,7 @@
+ //! report comes within that time.
+ 
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+ use std::time::Duration;
+ 
+ use reims_vgpu_vulkan::core::platform::os::MonoTime;
+@@ -256,6 +256,8 @@ pub struct Window {
+     frames_asked: AtomicU64,
+     /// Set at the window's first frame presented ([`Window::shown`]).
+     shown: AtomicBool,
++    /// The display ID of the host screen the window is on ([`Window::screen`]); 0 until told.
++    screen: AtomicU32,
+     /// What the render thread draws with.
+     surface: Surface,
+     /// What it posts to the UI thread.
+@@ -301,6 +303,7 @@ impl Window {
+             cursor_posted: AtomicBool::new(false),
+             frames_asked: AtomicU64::new(0),
+             shown: AtomicBool::new(false),
++            screen: AtomicU32::new(0),
+             surface: Surface::new(),
+             posts,
+         })
+@@ -366,6 +369,17 @@ impl Window {
+         self.shown.store(true, Ordering::Release);
+     }
+ 
++    /// The display ID of the host screen the window is on as last laid out
++    /// (`screens::HostScreen::id`), as SDL's window says; `None` before that, and in AppKit's.
++    pub fn screen(&self) -> Option<u32> {
++        Some(self.screen.load(Ordering::Relaxed)).filter(|&id| id != 0)
++    }
++
++    /// The window is on the host screen of display ID `id`, 0 for none known.
++    pub(crate) fn set_screen(&self, id: u32) {
++        self.screen.store(id, Ordering::Relaxed);
++    }
++
+     /// The display offers the guest `width` by `height` first: the window opens sized for it
+     /// until the guest sets a mode. It sizes a window that has opened already for nothing.
+     pub fn offered_mode(&self, width: u16, height: u16) {
+diff --git a/crates/reims-vgpu-window/src/screens.rs b/crates/reims-vgpu-window/src/screens.rs
+index 676c9f531..485087228 100644
+--- a/crates/reims-vgpu-window/src/screens.rs
++++ b/crates/reims-vgpu-window/src/screens.rs
+@@ -8,13 +8,29 @@
+ //! A screen's refresh rate is the one it runs at ([`screen_refresh`]): its current mode's, so a
+ //! screen the person set below its highest rate gives the guest the rate it was set to, as the
+ //! guest's modes run at the host screen's rate, never raised or lowered for frames.
++//!
++//! (yadokari-xnu's patch) What the guest's display runs at is the screen's rate as
++//! [`guest_refresh`] gives it to the guest: never under [`FLOOR_HZ`], and a fast screen's divided.
+ 
+-use crate::env;
++use crate::env::{self, RefreshDiv, Settings};
+ use crate::native;
+ 
+ /// The rate a screen runs at where the OS gives none, in Hz ([`screen_refresh`]).
+ const DEFAULT_REFRESH_HZ: f64 = 60.0;
+ 
++/// The least rate a guest's display runs at, in Hz, where no variable names one: a Remote Desktop
++/// session's screen says 32 Hz, which would hold the guest to 32 frames a second for as long as
++/// it runs, whatever screen shows it later.
++pub const FLOOR_HZ: f64 = 60.0;
++/// A rate from here up is 60 Hz as its timing gives it (59.94, or 59 cut to a whole number), which
++/// the floor leaves as it is.
++const FLOOR_FROM_HZ: f64 = 59.0;
++/// From this rate up [`RefreshDiv::Auto`] divides, 120 Hz as 119.88 included: half of it is 60 Hz
++/// still.
++const DIVIDED_FROM_HZ: f64 = 119.0;
++/// The most [`RefreshDiv::Auto`] leaves of a rate it divides, in Hz.
++const DIVIDED_TO_HZ: f64 = 100.0;
++
+ /// A host screen.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct HostScreen {
+@@ -74,6 +90,37 @@ pub(crate) fn screen_refresh(
+     }
+ }
+ 
++/// The rate, in Hz, a guest's display runs at on a host screen of `screen_hz`, as `settings` say:
++/// the rate they name, as it is; else the screen's, divided, and [`FLOOR_HZ`] where that is less.
++///
++/// [`RefreshDiv::Auto`] divides a rate of 120 Hz or more by the least whole number that leaves at
++/// most 100 Hz, so each guest frame is on a 160 Hz screen for two of its refreshes (80 Hz), on a
++/// 144 Hz one for two (72 Hz) and on a 240 Hz one for three (80 Hz). A guest that cannot make a
++/// frame in one refresh of such a screen shows some frames for one of them and some for two or
++/// three, which reads as judder; with a period it can hold, every frame shows for as long.
++pub fn guest_refresh(screen_hz: f64, settings: &Settings) -> f64 {
++    if let Some(hz) = settings.refresh {
++        return hz;
++    }
++    let screen_hz = if screen_hz.is_finite() && screen_hz > 0.0 {
++        screen_hz
++    } else {
++        DEFAULT_REFRESH_HZ
++    };
++    let by = match settings.refresh_div {
++        RefreshDiv::By(by) => f64::from(by.max(1)),
++        RefreshDiv::Auto if screen_hz >= DIVIDED_FROM_HZ => (screen_hz / DIVIDED_TO_HZ).ceil(),
++        RefreshDiv::Auto => 1.0,
++    };
++    let hz = screen_hz / by;
++    if hz < FLOOR_FROM_HZ { FLOOR_HZ } else { hz }
++}
++
++/// The host screen of display ID `id` ([`HostScreen::id`]), where the OS lists it now.
++pub fn screen_of_id(id: u32) -> Option<HostScreen> {
++    host_screens().into_iter().find(|screen| screen.id == id)
++}
++
+ /// The screen the window of the display on `port` opens on: the one `REIMS_VGPU_WINDOW_SCREENS`
+ /// names for it, else screen `port`, else the main screen. `None` where there is no screen.
+ pub fn screen_for_port(port: u64) -> Option<HostScreen> {
+@@ -86,6 +133,61 @@ pub fn screen_for_port(port: u64) -> Option<HostScreen> {
+ mod tests {
+     use super::*;
+ 
++    /// A Remote Desktop screen's 32 Hz is 60 for the guest, 59.94 stays, and a screen under
++    /// 120 Hz runs the guest at its own rate
++    #[test]
++    fn a_slow_screen_s_guest_runs_at_60() {
++        let auto = Settings::default();
++        for (screen, guest) in [
++            (32.0, 60.0),
++            (30.0, 60.0),
++            (50.0, 60.0),
++            (59.0, 59.0),
++            (59.94, 59.94),
++            (60.0, 60.0),
++            (75.0, 75.0),
++            (100.0, 100.0),
++            (0.0, 60.0),
++            (f64::NAN, 60.0),
++        ] {
++            assert_eq!(guest_refresh(screen, &auto), guest, "{screen}");
++        }
++    }
++
++    /// A fast screen's guest runs at a whole part of its rate, from 60 to 100 Hz, or at its own
++    /// where the divisor says 1; the floor holds past a divisor too, and a rate the variable
++    /// names is taken as it is
++    #[test]
++    fn a_fast_screen_s_rate_is_divided() {
++        let auto = Settings::default();
++        for (screen, by) in [
++            (119.88, 2.0),
++            (120.0, 2.0),
++            (144.0, 2.0),
++            (160.0, 2.0),
++            (165.0, 2.0),
++            (240.0, 3.0),
++            (360.0, 4.0),
++        ] {
++            let guest = guest_refresh(screen, &auto);
++            assert_eq!(guest, screen / by, "{screen}");
++            assert!((FLOOR_FROM_HZ..=DIVIDED_TO_HZ).contains(&guest), "{screen}");
++        }
++        let by = |by| Settings {
++            refresh_div: RefreshDiv::By(by),
++            ..Settings::default()
++        };
++        assert_eq!(guest_refresh(160.0, &by(1)), 160.0);
++        assert_eq!(guest_refresh(160.0, &by(2)), 80.0);
++        assert_eq!(guest_refresh(32.0, &by(1)), 60.0);
++        assert_eq!(guest_refresh(60.0, &by(2)), 60.0);
++        let named = Settings {
++            refresh: Some(30.0),
++            ..by(2)
++        };
++        assert_eq!(guest_refresh(160.0, &named), 30.0);
++    }
++
+     /// Display i opens on screen i when there is one
+     #[test]
+     fn display_i_opens_on_screen_i() {
+diff --git a/crates/reims-vgpu-window/src/sdl/shell.rs b/crates/reims-vgpu-window/src/sdl/shell.rs
+index 9b5e3d7d1..d47466b76 100644
+--- a/crates/reims-vgpu-window/src/sdl/shell.rs
++++ b/crates/reims-vgpu-window/src/sdl/shell.rs
+@@ -515,6 +515,9 @@ impl Shell {
+             }
+         }
+         self.window.surface().set_layout(layout);
++        // SAFETY: the window is SDL's, on this thread.
++        self.window
++            .set_screen(unsafe { SDL_GetDisplayForWindow(self.sdl) }.0);
+         os::laid_out(self);
+     }
+ 
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index a21b2f260..c8ba0cda5 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -199,6 +199,7 @@ mod sink;
+ mod slow_answers;
+ mod summary;
+ mod trip;
++mod vsync;
+ #[cfg(any(target_os = "linux", windows))]
+ mod vaapi;
+ mod video_choice;
+@@ -629,16 +630,31 @@ fn pool_source<P: ApiPlatform>(
+ /// machine where no whole GiB of addresses lies from the end of the PCI host's 64-bit window to
+ /// the top quarter of the guest's physical addresses (under KVM and WHPX, to the host's at most)
+ /// (`reims_graphics_pool_room` and `reims_graphics_pool_room_machine` in
+-/// `hw/display/reims-graphics-pci.c`); a Windows host offers the pool to an x86-64 guest alone.
++/// `hw/display/reims-graphics-pci.c`); a Windows host offers the pool to an x86-64 guest, and to an
++/// arm64 one only where it is told to ([`offers_pool`]).
+ fn no_pool(given: bool, ranged: bool, offered: bool) -> Option<&'static str> {
+     match (given, ranged, offered) {
+         (_, _, true) => None,
+         (false, _, false) => Some("the host gave the device no guest addresses for one"),
+         (true, false, false) => Some("the GPU answers no memory heap"),
+-        (true, true, false) => Some("a Windows host offers one to an x86-64 guest alone"),
++        (true, true, false) => Some(
++            "a Windows host offers one to an arm64 guest only where REIMS_VGPU_ARM64_POOL is 1",
++        ),
+     }
+ }
+ 
++/// The variable that has a Windows host offer an arm64 guest the Shared pool: `1`.
++const ARM64_POOL_VAR: &str = "REIMS_VGPU_ARM64_POOL";
++
++/// Whether a device with a pool offers it to a guest of `arch`: always but on a `windows` host with
++/// an arm64 guest, which gets it where `told` ([`ARM64_POOL_VAR`]). Upstream such a guest runs under
++/// TCG and was not measured. (yadokari-xnu's patch) There an arm64 process is a Windows process
++/// whose code is translated in it, and the pool is one section of the host's memory
++/// ([`GraphicsConfig::pool_memory`]) mapped into each process as the region is, write-back.
++fn offers_pool(windows: bool, arch: GuestArch, told: bool) -> bool {
++    !windows || arch == GuestArch::X86_64 || told
++}
++
+ /// The reims-graphics device.
+ pub struct GraphicsDevice<P: ApiPlatform = DefaultPlatform> {
+     /// The displays' windows, display `i`'s at index `i`, none without them, which close when
+@@ -745,9 +761,16 @@ fn start_counts_rewrite() {
+         let made = std::thread::Builder::new()
+             .name("reims-vgpu.counts".into())
+             .spawn(|| {
++                let asked = std::env::var(COUNTS_EVERY_VAR).ok().and_then(counts_every);
++                let every = asked.unwrap_or(reims_vgpu_vulkan::answer::COUNTS_REWRITE);
+                 loop {
+-                    std::thread::sleep(reims_vgpu_vulkan::answer::COUNTS_REWRITE);
+-                    entry::run(|_| reims_vgpu_vulkan::answer::write_changed_counts());
++                    std::thread::sleep(every);
++                    entry::run(|_| {
++                        reims_vgpu_vulkan::answer::write_changed_counts();
++                        if asked.is_some() {
++                            reims_vgpu_vulkan::pacing::write_at_ask();
++                        }
++                    });
+                 }
+             });
+         if let Err(e) = made {
+@@ -759,11 +782,31 @@ fn start_counts_rewrite() {
+     });
+ }
+ 
++/// (yadokari-xnu's patch) The variable that names how often, in seconds, [`start_counts_rewrite`]'s
++/// thread writes the counts line, with the pacing line of the span since the write before
++/// (`reims_vgpu_vulkan::pacing`): a diagnostic. Unset, the thread writes the counts each
++/// [`reims_vgpu_vulkan::answer::COUNTS_REWRITE`], with no pacing line, and the C API's devices start
++/// no such thread.
++const COUNTS_EVERY_VAR: &str = "REIMS_VGPU_COUNTS_EVERY_S";
++
++/// The time a value of [`COUNTS_EVERY_VAR`] names: a whole number of seconds from 2 to 60, the spans
++/// a pacing line covers, else `None`.
++fn counts_every(value: String) -> Option<std::time::Duration> {
++    let s = value.trim().parse::<u64>().ok()?;
++    (2..=60)
++        .contains(&s)
++        .then(|| std::time::Duration::from_secs(s))
++}
++
+ impl<P: ApiPlatform> GraphicsDevice<P> {
+     /// A device whose window draws on `platform`. [`Error::HostResources`] where the host
+     /// refuses the region's memory, a pipe or a thread, or has no GPU device the platform can use
+     /// (none, or one its driver refused).
+     pub fn with_platform(platform: Arc<P>, config: GraphicsConfig) -> Result<Self, Error> {
++        // (yadokari-xnu's patch) The C API makes its devices here, past [`GraphicsDevice::new`].
++        if !cfg!(any(test, feature = "testkit")) && std::env::var_os(COUNTS_EVERY_VAR).is_some() {
++            start_counts_rewrite();
++        }
+         entry::run(|_| {
+             let count = display_count(&config)?;
+             let pool_host = pool_host(&config)?;
+@@ -861,10 +904,25 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+             // boots under TCG and HVF ran on them with no fault (docs/graphics-kext/design.md,
+             // "The Shared pool"). A Windows host offers it to an x86-64 guest alone, whose cost
+             // under WHP was measured beside the region's (docs/qemu.md, "Windows hosts: the
+-            // Shared pool"): an arm64 guest runs under TCG there, where it was not measured.
+-            let pool_ledger = (shared_pool.as_ref())
+-                .filter(|_| !cfg!(windows) || config.guest_arch == GuestArch::X86_64)
+-                .map(Pool::ledger);
++            // Shared pool"): an arm64 guest runs under TCG there, where it was not measured, and
++            // takes it only where the host is told to offer it ([`offers_pool`]).
++            let told = std::env::var(ARM64_POOL_VAR).is_ok_and(|v| v.trim() == "1");
++            let offered = offers_pool(cfg!(windows), config.guest_arch, told);
++            let pool_ledger = shared_pool.as_ref().filter(|_| offered).map(Pool::ledger);
++            // On stderr whatever the log takes: which form the guest's buffers and surfaces take
++            // follows it.
++            vsync::write(&match (&shared_pool, &pool_ledger) {
++                (Some(pool), Some(_)) => format!(
++                    "reims-vgpu: pool: {} MiB offered to an {:?} guest, with SURFACE_CACHE_EVERY {}\n",
++                    pool.range().physical_length >> 20,
++                    config.guest_arch,
++                    if P::SURFACE_SHAPES { "on" } else { "off" },
++                ),
++                _ => format!(
++                    "reims-vgpu: pool: not offered: {}\n",
++                    no_pool(config.pool.is_some(), shared_pool.is_some(), false).unwrap_or("?")
++                ),
++            });
+             // The one line of a device with no pool, whatever kept it from one.
+             if let Some(why) = no_pool(
+                 config.pool.is_some(),
+@@ -4902,6 +4960,10 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
+         }
+     }
+ 
++    fn refresh_woke(&self, _display: u32, late_ns: u64) {
++        vsync::woke(late_ns);
++    }
++
+     fn context_closed(&self, context: u32, answer: CompleteAnswer) {
+         stepped(|| self.control.close_context(context, answer));
+     }
+@@ -5456,8 +5518,8 @@ pub(crate) struct WindowScreen {
+     shown: Arc<Shown>,
+     /// Whether it shows a presented surface in place of the scanout ([`Presented`]).
+     shows_surface: Box<dyn Fn() -> bool + Send + Sync>,
+-    /// The refresh rate of the host screen it opened on, in thousandths of a hertz.
+-    refresh_mhz: u32,
++    /// The rate its host screen gives the guest.
++    rate: vsync::DisplayRate,
+     /// The guest's cursor, as last told.
+     cursor: Mutex<CursorState>,
+ }
+@@ -5769,18 +5831,19 @@ impl WindowScreen {
+         }
+         // In the crate's tests the display runs at 60 Hz, asking the host for no screen: on Linux
+         // the ask starts the windows' UI thread where no attach did.
+-        let refresh_mhz = if cfg!(test) {
+-            FALLBACK_MODE.refresh_mhz
+-        } else {
+-            reims_vgpu_window::screens::screen_for_port(port)
+-                .map_or(FALLBACK_MODE.refresh_mhz, |s| hz_to_mhz(s.refresh_hz))
++        #[cfg(test)]
++        let rate = vsync::DisplayRate::fixed(FALLBACK_MODE.refresh_mhz);
++        #[cfg(not(test))]
++        let rate = {
++            let clock = Arc::clone(platform);
++            vsync::DisplayRate::of_port(port, move || clock.clock().now_mono())
+         };
+         let presented = Arc::clone(presented);
+         let screen = WindowScreen {
+             window: Arc::clone(&window),
+             shown,
+             shows_surface: Box::new(move || presented.shows_surface()),
+-            refresh_mhz,
++            rate,
+             cursor: Mutex::new(CursorState {
+                 image: false,
+                 visible: true,
+@@ -5883,7 +5946,7 @@ impl Screen for WindowScreen {
+         Mode {
+             width: clamp(width),
+             height: clamp(height),
+-            refresh_mhz: self.refresh_mhz,
++            refresh_mhz: self.rate.mhz(self.window.screen()),
+             scale_120ths: drawn.map_or(0, |d| scale_in_120ths(d.scale)),
+         }
+     }
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index 3b9d16b4d..3469ced69 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -1567,6 +1567,9 @@ fn after_landings(mut landings: Vec<Arc<Landing>>, answers: CopyAnswers) {
+ /// pages that the platform refused a command or the encoder of, counted at each refusal (the
+ /// module doc, "Refused copies"; docs/conventions.md).
+ pub(crate) const COPY_REFUSED: &str = "surface-copy-refused";
++/// (yadokari-xnu's patch) The count's code of the fresh blocks refused their deferral, past the
++/// deferred blocks' budget or not made: the kext names their pages instead.
++pub(crate) const DEFERRALS_REFUSED: &str = "surface-deferrals-refused";
+ 
+ /// The platform refused `what`, a copy of the host's own, a command of it or its encoder:
+ /// counted under [`COPY_REFUSED`], and the process's first logged (the module doc, "Refused
+@@ -3513,6 +3516,7 @@ impl<P: Platform> SurfaceCaches<P> {
+             && self.cache_bytes.saturating_add(made_bytes) > budget
+         {
+             self.counts.shapes.past_budget += 1;
++            reims_vgpu_vulkan::answer::count_kind(shapes::PAST_BUDGET);
+         }
+         let Some(pages) = pages else {
+             return Ok(false);
+@@ -3791,6 +3795,7 @@ impl<P: Platform> SurfaceCaches<P> {
+         };
+         let (Some((cache, life, repitched)), Some(filled_at)) = (made, zeroed) else {
+             self.counts.deferred_refused += 1;
++            reims_vgpu_vulkan::answer::count_kind(DEFERRALS_REFUSED);
+             return Ok(false);
+         };
+         let carries = carried.is_some();
+@@ -5209,6 +5214,11 @@ impl<P: Platform> SurfaceCaches<P> {
+                 break;
+             };
+             self.cache_bytes = self.cache_bytes.saturating_sub(shape.bytes);
++            reims_vgpu_vulkan::answer::count_kind(shapes::TRIMMED);
++            reims_vgpu_vulkan::answer::count_kind_by(
++                shapes::TRIMMED_KIB,
++                shape.bytes.div_ceil(1024),
++            );
+             gone.push(shape);
+         }
+         for shape in &gone {
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
+index 77f455f1a..ce11d4b18 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
+@@ -286,6 +286,13 @@ pub(crate) const ORDER_COPY_BYTES: &str = "rt-shape-order-copy-bytes";
+ pub(crate) const UNPLACED_BUSY: &str = "rt-shape-unplaced-busy";
+ pub(crate) const UNPLACED_UNFILLED: &str = "rt-shape-unplaced-unfilled";
+ 
++/// (yadokari-xnu's patch) The counts' codes of the caches' budget ("The bound"): the shapes it
++/// trimmed, their KiB, and the caches made past it. A trimmed shape a texture takes again is made
++/// and filled again, so these say whether `REIMS_VGPU_MEMORY_BUDGET_MB` is too low for a guest.
++pub(crate) const TRIMMED: &str = "surface-shapes-trimmed";
++pub(crate) const TRIMMED_KIB: &str = "surface-shapes-trimmed-kib";
++pub(crate) const PAST_BUDGET: &str = "surface-caches-past-budget";
++
+ /// The counts' codes of the zeros (the module doc, "Zeros"): a shape whose fill was taken as made,
+ /// its cache's buffer holding no memory yet and its image the platform's cleared one
+ /// ([`ShapeCounts::zero_taken`]); and a shape made with the platform's own image where it places
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index cc963ed76..79177834c 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -14995,10 +14995,31 @@ fn the_no_pool_line_names_why_the_device_offers_no_pool() {
+     );
+     assert_eq!(
+         no_pool(true, true, false),
+-        Some("a Windows host offers one to an x86-64 guest alone")
++        Some("a Windows host offers one to an arm64 guest only where REIMS_VGPU_ARM64_POOL is 1")
+     );
+ }
+ 
++/// A Windows host offers its pool to an x86-64 guest, and to an arm64 one only where it is told to;
++/// any other host offers it to both
++#[test]
++fn a_windows_host_offers_an_arm64_guest_its_pool_where_told() {
++    for told in [false, true] {
++        for arch in [GuestArch::X86_64, GuestArch::Arm64] {
++            assert!(offers_pool(false, arch, told), "{arch:?} {told}");
++        }
++        assert!(offers_pool(true, GuestArch::X86_64, told));
++        assert_eq!(offers_pool(true, GuestArch::Arm64, told), told);
++    }
++}
++
++/// The counts are written as often as the variable says, within the spans a pacing line covers
++#[test]
++fn the_counts_are_written_as_often_as_named() {
++    let every = |value: &str| counts_every(value.to_owned()).map(|d| d.as_secs());
++    assert_eq!((every("10"), every(" 2 "), every("60")), (Some(10), Some(2), Some(60)));
++    assert_eq!((every("1"), every("61"), every(""), every("10s")), (None, None, None, None));
++}
++
+ /// A `POOL_TAKE` by context `context` of `length` bytes, as the kext posts it.
+ fn pool_take(context: u32, length: u64) -> Vec<u8> {
+     RgfxPoolTake {
+diff --git a/crates/reims-vgpu/src/graphics/vsync.rs b/crates/reims-vgpu/src/graphics/vsync.rs
+new file mode 100644
+index 000000000..44cafd791
+--- /dev/null
++++ b/crates/reims-vgpu/src/graphics/vsync.rs
+@@ -0,0 +1,235 @@
++//! (yadokari-xnu's patch) The rate a window's display runs its guest at ([`DisplayRate`]), and how
++//! late its refresh thread woke for it ([`woke`]).
++//!
++//! The rate is the host screen's as `reims_vgpu_window::screens::guest_refresh` gives it to a guest:
++//! read once, as the device is made, for the screen the window opens on. Where
++//! `REIMS_VGPU_WINDOW_REFRESH_FOLLOW` says so it is read again at every ask, for the screen the
++//! window is on then, and taken once it stood for [`SETTLED_FOR`]: a Remote Desktop session that
++//! connects takes the host's screens away and gives others one after another, and the guest hears of
++//! each new rate as a display unplugged and plugged in again, whose modes it reads anew.
++
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::time::Duration;
++
++use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
++use reims_vgpu_vulkan::core::sync::Mutex;
++use reims_vgpu_window::screens::HostScreen;
++use reims_vgpu_window::{env, screens};
++
++use super::hz_to_mhz;
++
++/// How long a new rate stands before the guest is told of it.
++const SETTLED_FOR: Duration = Duration::from_secs(3);
++
++/// The rate of a window's display, in thousandths of a hertz.
++pub(super) struct DisplayRate {
++    /// The rate now.
++    mhz: AtomicU32,
++    /// What it follows the host's screens by; `None` where it stays as it was made.
++    follow: Option<Follow>,
++}
++
++/// What a rate follows the host's screens by.
++struct Follow {
++    /// The platform's monotonic clock.
++    now: Box<dyn Fn() -> MonoTime + Send + Sync>,
++    /// The rate seen in place of the one now, and since when.
++    seen: Mutex<Option<(u32, MonoTime)>>,
++}
++
++impl DisplayRate {
++    /// The rate `mhz` for good.
++    #[cfg(test)]
++    pub(super) fn fixed(mhz: u32) -> DisplayRate {
++        DisplayRate {
++            mhz: AtomicU32::new(mhz),
++            follow: None,
++        }
++    }
++
++    /// The rate of display `port`'s window on the host screen it opens on, its line written
++    /// ([`line`]); following the screens on `now` where the environment says so.
++    #[cfg_attr(
++        test,
++        allow(dead_code, reason = "a test's display runs at 60 Hz, asking for no screen")
++    )]
++    pub(super) fn of_port(
++        port: u64,
++        now: impl Fn() -> MonoTime + Send + Sync + 'static,
++    ) -> DisplayRate {
++        let settings = env::settings();
++        let screen = screens::screen_for_port(port);
++        let mhz = rate_on(screen);
++        write(&line(port, screen, mhz, settings));
++        let follows = settings.refresh_follow && settings.refresh.is_none();
++        DisplayRate {
++            mhz: AtomicU32::new(mhz),
++            follow: follows.then(|| Follow {
++                now: Box::new(now),
++                seen: Mutex::new(None),
++            }),
++        }
++    }
++
++    /// The rate now, of a window on the host screen of display ID `screen` (`Window::screen`).
++    pub(super) fn mhz(&self, screen: Option<u32>) -> u32 {
++        let mhz = self.mhz.load(Ordering::Relaxed);
++        let Some(follow) = &self.follow else {
++            return mhz;
++        };
++        // With no screen, as while a session is between two, the rate stays.
++        let Some(screen) = screen.and_then(screens::screen_of_id) else {
++            return mhz;
++        };
++        let wanted = rate_on(Some(screen));
++        let settled = settle(&mut follow.seen.lock(), mhz, wanted, (follow.now)());
++        if settled != mhz {
++            self.mhz.store(settled, Ordering::Relaxed);
++            write(&format!(
++                "reims-vgpu: a display follows its screen's rate: {} Hz, from {} Hz\n",
++                hz(settled),
++                hz(mhz)
++            ));
++        }
++        settled
++    }
++}
++
++/// The guest's rate on the host screen `screen`, or on one that says none.
++fn rate_on(screen: Option<HostScreen>) -> u32 {
++    let screen_hz = screen.map_or(0.0, |s| s.refresh_hz);
++    hz_to_mhz(screens::guest_refresh(screen_hz, env::settings()))
++}
++
++/// The rate at `now` of a display at `mhz` whose screen gives `wanted`: `wanted` once it stood for
++/// [`SETTLED_FOR`] in `seen`, which holds the rate that stands to be taken.
++fn settle(seen: &mut Option<(u32, MonoTime)>, mhz: u32, wanted: u32, now: MonoTime) -> u32 {
++    if wanted == mhz {
++        *seen = None;
++        return mhz;
++    }
++    match *seen {
++        Some((rate, since)) if rate == wanted => {
++            if now.saturating_duration_since(since) < SETTLED_FOR {
++                return mhz;
++            }
++            *seen = None;
++            wanted
++        }
++        _ => {
++            *seen = Some((wanted, now));
++            mhz
++        }
++    }
++}
++
++/// The start's line of display `port`'s rate, `mhz`, on `screen`, as `settings` gave it.
++fn line(port: u64, screen: Option<HostScreen>, mhz: u32, settings: &env::Settings) -> String {
++    let host = screen.map_or_else(
++        || "no host screen".to_owned(),
++        |s| format!("the host screen's {:.3} Hz", s.refresh_hz),
++    );
++    let by = match (settings.refresh, settings.refresh_div) {
++        (Some(_), _) => format!("named by {}", env::REFRESH_VAR),
++        (None, env::RefreshDiv::Auto) => "divided as needed".to_owned(),
++        (None, env::RefreshDiv::By(by)) => format!("divided by {by}"),
++    };
++    let follows = if settings.refresh_follow && settings.refresh.is_none() {
++        ", following it"
++    } else {
++        ""
++    };
++    format!(
++        "reims-vgpu: display {port}: the guest's vsync {} Hz ({host}, {by}{follows})\n",
++        hz(mhz)
++    )
++}
++
++/// `mhz` in hertz, for a line.
++fn hz(mhz: u32) -> String {
++    format!("{}.{:03}", mhz / 1000, mhz % 1000)
++}
++
++/// Writes `line` on stderr in one write, whatever `REIMS_VGPU_LOG` says; nowhere in a test build.
++pub(super) fn write(line: &str) {
++    if cfg!(any(test, feature = "testkit")) {
++        return;
++    }
++    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
++}
++
++/// The counts' codes of a refresh thread's wakes: those later than 2, 4 and 16 ms after their tick,
++/// and the time they were late by together, in microseconds. A thread on time counts nothing.
++const LATE: [(u64, &str); 3] = [
++    (2_000_000, "vblank-wakes-late-over-2ms"),
++    (4_000_000, "vblank-wakes-late-over-4ms"),
++    (16_000_000, "vblank-wakes-late-over-16ms"),
++];
++const LATE_US: &str = "vblank-wakes-late-us";
++
++/// A refresh thread woke `late_ns` after its tick.
++pub(super) fn woke(late_ns: u64) {
++    if late_ns < LATE[0].0 {
++        return;
++    }
++    for (_, code) in LATE.iter().filter(|&&(over, _)| late_ns >= over) {
++        reims_vgpu_vulkan::answer::count_kind(code);
++    }
++    reims_vgpu_vulkan::answer::count_kind_by(LATE_US, late_ns / 1000);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn at(ms: u64) -> MonoTime {
++        MonoTime::from_nanos(ms * 1_000_000)
++    }
++
++    /// A new rate is taken once it stood for [`SETTLED_FOR`]; one that goes back, or on to
++    /// another, before that starts again
++    #[test]
++    fn a_rate_is_taken_once_it_stood() {
++        let mut seen = None;
++        assert_eq!(settle(&mut seen, 80_000, 80_000, at(0)), 80_000);
++        assert_eq!(settle(&mut seen, 80_000, 60_000, at(1000)), 80_000);
++        assert_eq!(settle(&mut seen, 80_000, 60_000, at(3999)), 80_000);
++        assert_eq!(settle(&mut seen, 80_000, 60_000, at(4000)), 60_000);
++        assert_eq!(seen, None);
++        // Back before it stood: nothing is told.
++        assert_eq!(settle(&mut seen, 60_000, 80_000, at(5000)), 60_000);
++        assert_eq!(settle(&mut seen, 60_000, 60_000, at(6000)), 60_000);
++        assert_eq!(settle(&mut seen, 60_000, 80_000, at(8500)), 60_000);
++        // On to another: its own time counts.
++        assert_eq!(settle(&mut seen, 60_000, 72_000, at(11_000)), 60_000);
++        assert_eq!(settle(&mut seen, 60_000, 72_000, at(11_600)), 60_000);
++        assert_eq!(settle(&mut seen, 60_000, 72_000, at(14_000)), 72_000);
++    }
++
++    /// The start's line says the guest's rate, the screen's and what stands between them
++    #[test]
++    fn the_line_says_both_rates() {
++        let screen = Some(HostScreen {
++            id: 1,
++            pixels: (3840, 2160),
++            scale: 1.5,
++            refresh_hz: 160.0,
++        });
++        let auto = env::Settings::default();
++        assert_eq!(
++            line(0, screen, 80_000, &auto),
++            "reims-vgpu: display 0: the guest's vsync 80.000 Hz (the host screen's 160.000 Hz, \
++             divided as needed)\n"
++        );
++        let named = env::Settings {
++            refresh: Some(59.94),
++            refresh_follow: true,
++            ..auto
++        };
++        assert_eq!(
++            line(1, None, 59_940, &named),
++            "reims-vgpu: display 1: the guest's vsync 59.940 Hz (no host screen, named by \
++             REIMS_VGPU_WINDOW_REFRESH)\n"
++        );
++    }
++}
+diff --git a/docs/api.md b/docs/api.md
+index ba7abec0d..43d8a19ec 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -339,7 +339,8 @@ budget moves with what other processes hold, and RAM is bounded at each block's
+ heaps hold more than the addresses given, the range stops at their end and the device logs a warning
+ once; where the GPU answers no heap, the guest has no pool. The device logs the range it took, the
+ addresses it was given and the heaps' total once, at its creation; a device with no pool, whether
+-it was given no addresses, its GPU answers no heap or a Windows host has an arm64 guest, logs one
++it was given no addresses, its GPU answers no heap or a Windows host has an arm64 guest and
++`REIMS_VGPU_ARM64_POOL` is not `1`, logs one
+ warning there instead, which says why (`pool: the guest has no Shared pool: ...`).
+ `rvg_graphics_device_pool_range` answers the range it took, 0 and 0 for none, and the host reserves
+ that before the guest's firmware runs. `pool_host_memory` is a fact of the host's, which the host
+@@ -439,7 +440,12 @@ Everything a host can set that shapes what the library does, beside the guest's
+   | variable | what it does |
+   |---|---|
+   | `REIMS_VGPU_LOG` | the library's log lines to stderr, filtered by a level and `target=level` pairs (core's `logging`); unset, nowhere |
+-  | `REIMS_VGPU_WINDOW_SCREENS`, `_BORDERLESS`, `_REFRESH` | a window's screen, its style and the offered mode's refresh rate (`reims-vgpu-window`) |
++  | `REIMS_VGPU_WINDOW_SCREENS`, `_BORDERLESS` | a window's screen and its style (`reims-vgpu-window`) |
++  | `REIMS_VGPU_WINDOW_REFRESH` | the offered modes' refresh rate, in Hz from 10 to 500, whatever the host screen runs at (`reims-vgpu-window`) |
++  | `REIMS_VGPU_WINDOW_REFRESH_DIV` | what the host screen's rate is divided by for the offered modes where `_REFRESH` names none: `1` to `4`, or `auto`, the default, which divides a rate of 120 Hz or more by the least number that leaves 100 Hz or less (160 to 80, 144 to 72, 240 to 80). The rate is never under 60 Hz but where `_REFRESH` names it: a Remote Desktop session's screen says 32 |
++  | `REIMS_VGPU_WINDOW_REFRESH_FOLLOW` | `1` has the rate follow the host screen the window is on while the guest runs, each change, once it stood for 3 s, told the guest as a new mode; by default the rate is the screen's as the device was made |
++  | `REIMS_VGPU_ARM64_POOL` | a Windows host: `1` offers an arm64 guest the Shared pool, and with it `SURFACE_CACHE_EVERY`; by default an x86-64 guest alone |
++  | `REIMS_VGPU_COUNTS_EVERY_S` | a diagnostic: the degradation counts' line, where they changed, and a pacing line every so many seconds, from 2 to 60; unset, neither while the C API's device runs |
+   | `REIMS_VGPU_WINDOW_IMPL` | macOS: `sdl` opens SDL3's window in place of AppKit's, in a build with `macos-sdl` |
+   | `REIMS_VGPU_WINDOW_CAPTURE` | `0` turns capture off: no window captures the keyboard or the pointer (reims-ctl sets it from a VM's settings) |
+   | `REIMS_VGPU_STRICT` | the Vulkan platform: `1` ends the process where the host runs out of memory, mappings, files or commit charge, where by default the platform answers as Metal's call answers when memory runs out (the Vulkan crate's `answer`) |
+@@ -448,7 +454,8 @@ Everything a host can set that shapes what the library does, beside the guest's
+   | `REIMS_VGPU_REFUSED_AIR_DIR` | the Vulkan platform, a diagnostic: for each pipeline state the translator refused, and each the runtime refused as reading what a draw or a dispatch does not supply yet, the metallib of each of its stages' functions, once per library, a line naming the creator, the functions and the refusal, and a record of the state's function-constant values and descriptor fields, written into `air-<pid>` in the directory it names (`rt_platform::diag`). It holds the guest's data: it stays on the host that made it, and is never written to the log |
+ 
+   Of these, only `REIMS_VGPU_STRICT` changes what the guest or host observes, beside
+-  `REIMS_VGPU_WINDOW_SCREENS` and `_REFRESH`, which change the mode the window's display offers its guest.
++  `REIMS_VGPU_WINDOW_SCREENS` and the three `_REFRESH` ones, which change the mode the window's display
++  offers its guest, and `REIMS_VGPU_ARM64_POOL`.
+ 
+ ### cbindgen
+ 
+diff --git a/docs/graphics-kext/design.md b/docs/graphics-kext/design.md
+index 9d51004db..9501d6d60 100644
+--- a/docs/graphics-kext/design.md
++++ b/docs/graphics-kext/design.md
+@@ -5665,7 +5665,8 @@ feature bit 57) to an x86-64 or arm64 guest on a Linux or macOS host where it
+ has a pool, and to an x86-64 guest on a Windows host too, and both kexts take
+ it; what a pool block costs under WHP beside a region block is in docs/qemu.md,
+ "Windows hosts: the Shared pool". A Windows host offers none to an arm64 guest,
+-which runs under TCG there and was not measured: such a guest keeps the
++which runs under TCG there and was not measured, but where the host is told to
++(`REIMS_VGPU_ARM64_POOL=1`, docs/api.md): without it such a guest keeps the
+ region's slabs and the process's own pages (`kIOReturnUnsupported` for selector
+ 16). An arm64 guest's processes use their blocks write-back, as an x86-64
+ guest's do: the kext maps each into its process with

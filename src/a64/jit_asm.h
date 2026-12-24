@@ -42,9 +42,11 @@ struct as {
 	u32 nrel;
 	int over;
 	u64 bb; /* 0 でなければ: 基点 (jit.h の a64_jit_bbase)。ここから 8 GB の内のゲストの番地は、基点に足して作る (jit.c の movpc) */
-	int dmap; /* 1: direct map 用のコード生成 (REL_PC 無し) */
+	int dmap; /* 1: direct map 用のコード生成 (REL_PC 無し)。2: 単体の dyld (基点はスレッドの状態)、3: ふつうのプログラム (基点は rip からの差。bbin)、4: いつも同じ番地に置く物 (番地をそのまま書く) */
 };
 #define REL_PC 0x80000000u
+/* dmap 3: 基点を置く所 (プロセスごと、イメージごとの 8 バイト) を指す B_POOL の位置。本当の番地は aot.c の a64_dmap_save が決める */
+#define JIT_IMG_CELL 0x70000000
 
 static inline void e8(struct as *a, unsigned v)
 {

@@ -66,11 +66,20 @@ struct dmhead {
 	u64 base;           /* 共有キャッシュの頭の番地 (slide の前) */
 	u64 used;           /* ファイル全体の使用サイズ */
 	u64 rev_off;        /* drev[] のファイル内位置 */
-	u32 nrev, kind;     /* drev[] の要素数、種類 (0: DSC、2: dyld 等の単体バイナリ) */
+	u32 nrev, kind;     /* drev[] の要素数、種類 (0: DSC、2: dyld、3: ふつうのプログラムとライブラリ、4: iOS シミュレーターの共有キャッシュ) */
 	u64 code_lo, code_hi; /* 実行コード領域のファイル内範囲 [code_lo, code_hi) */
-	u64 entry_off, entry_sig; /* kind==2: エントリポイントの base からの差と先頭 8 バイト (page 0 未マップ時の照合用) */
+	u64 entry_off, entry_sig; /* kind==2: エントリポイントの base からの差と先頭 8 バイト (page 0 未マップ時の照合用)。kind==3: 見出しの長さとハッシュ */
 };
 _Static_assert(sizeof(struct dmhead) == 104, "dmhead");
+/* kind 3 のファイルと一覧は <dir>\img の下 (数千個になるので、dyld を探す所と分ける)。一覧 (images.idx) は、頭の 16 バイト (magic、数) の後ろに、UUID の順 */
+#define IMGIDX_MAGIC 0x31584449494d4159ull /* "YAMIIDX1" */
+#define IMG_HDR_MAX 65536u /* 見出し (load command の終わりまで) の長さの上限 */
+struct imgidx {
+	u8 uuid[16];
+	u64 hash;
+	u32 npages, mb; /* mb: ファイルの大きさ (MB、切り上げ)。席の種類を選ぶ */
+};
+_Static_assert(sizeof(struct imgidx) == 32, "imgidx");
 struct dmchunk {
 	u32 pg_idx;         /* 共有キャッシュの頭からのページ番号 */
 	u16 nblk, pad;

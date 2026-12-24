@@ -43,6 +43,7 @@ int jit_dmap;
 static u8 *jit_commit;
 struct jpage *jit_pages;
 int jit_feat;
+static int jit_f16c; /* F16C (半精度の変換)。鍵 (jit_feat) には入れない: AVX2 のある CPU にはいつもある。無ければインタプリタに渡すだけ */
 struct a64_jstat a64_jstat;
 int a64_jit_count;
 u32 a64_jit_lo = 0, a64_jit_hi = 65536;
@@ -814,26 +815,35 @@ static void clob(struct tr *t)
  * (d が rax〜rdi なら 9 バイト、r8〜r15 なら 10 バイト。直す所が要らない)。基点の 2 つは、スレッドの状態の頭 (rbp - 112、rbp - 104) にある。
  * add は EFLAGS を壊すので、ゲストのフラグが EFLAGS にあって後で使う時は、movabs (x_movpc) のまま
  */
+/* 単体のイメージの基点 (実行時の __TEXT の頭) を読む所 */
+static struct opd bbin(const struct as *a)
+{
+	return a->dmap == 3 ? Mem(B_POOL, JIT_IMG_CELL) : Mem(RBP, JO(bbase_bin));
+}
 static void x_movpc_bb(struct as *a, int d, u64 v, int keep_fl)
 {
 	const u64 off = v - a->bb;
-	if (a->dmap == 2) {
+	if (a->dmap == 4) {
+		x_movi(a, d, v);
+		return;
+	}
+	if (a->dmap >= 2) {
 		if (!keep_fl && !(off >> 32)) {
 			if (d >= 8)
 				e8(a, 0x41);
 			e8(a, 0xb8 | (d & 7));
 			e32(a, (u32)off);
-			x_op(a, W1, 0x03, d, Mem(RBP, JO(bbase_bin)), 0);
+			x_op(a, W1, 0x03, d, bbin(a), 0);
 			return;
 		}
 		if ((i64)off >= -0x80000000ll && (i64)off <= 0x7fffffffll) {
-			x_mov(a, W1, d, Mem(RBP, JO(bbase_bin)));
+			x_mov(a, W1, d, bbin(a));
 			if (off)
 				x_lea(a, W1, d, Mem(d, (i32)off));
 			return;
 		}
 		x_movi(a, d, off);
-		x_alu(a, W1, A_ADD, d, Mem(RBP, JO(bbase_bin)));
+		x_alu(a, W1, A_ADD, d, bbin(a));
 		return;
 	}
 	if (!keep_fl && !(off >> 33)) {
@@ -859,12 +869,16 @@ static void movpc(struct tr *t, int d, u64 v)
 {
 	struct as *a = &t->a;
 	const u64 off = v - a->bb;
-	if ((!a->bb && a->dmap != 2) || (!a->dmap && (off >> 33 || (t->fl && t->live[t->k])))) {
+	if (a->dmap == 4) { /* フラグも変えない */
+		x_movi(a, d, v);
+		return;
+	}
+	if ((!a->bb && a->dmap < 2) || (!a->dmap && (off >> 33 || (t->fl && t->live[t->k])))) {
 		x_movpc(a, d, v);
 		return;
 	}
 	if (t->fl && t->live[t->k]) {
-		const int ok_lea = a->dmap == 2 ? ((i64)off >= -0x80000000ll && (i64)off <= 0x7fffffffll) : (off < (10ull << 30));
+		const int ok_lea = a->dmap >= 2 ? ((i64)off >= -0x80000000ll && (i64)off <= 0x7fffffffll) : (off < (10ull << 30));
 		if (ok_lea) {
 			x_movpc_bb(a, d, v, 1); /* EFLAGS を壊さずに作る (REL_PC 無し) */
 			return;
@@ -1332,11 +1346,16 @@ static int dp_imm(struct tr *t, u32 i)
 			 * ADRP + 同じレジスタへの LDR (番地の表から読む形: adrp x8, …; ldr x8, [x8, #…]): 番地はレジスタに作らず、基点から直に読む
 			 * (mov rax, [基点]; mov r, [rax + 差]。フラグも壊さない)。差が 32 ビットに収まるように、基点から 2 GB までは 1 つ目、6 GB までは 2 つ目 (+ 4 GB) から
 			 */
-			if ((a->bb || a->dmap == 2) && ((j & 0xffc00000) == 0xf9400000 || (j & 0xffc00000) == 0xb9400000) && BITS(j, 4, 0) == rd && BITS(j, 9, 5) == rd) {
+			if ((a->bb || a->dmap >= 2) && ((j & 0xffc00000) == 0xf9400000 || (j & 0xffc00000) == 0xb9400000) && BITS(j, 4, 0) == rd && BITS(j, 9, 5) == rd) {
 				const u64 off = v + ((u64)BITS(j, 21, 10) << BITS(j, 31, 30)) - a->bb;
-				if (a->dmap == 2) {
+				if (a->dmap == 4) {
+					x_movi(a, RAX, off + a->bb);
+					one(t, j, Mem(RAX, 0));
+					return 2;
+				}
+				if (a->dmap >= 2) {
 					if ((i64)off >= -0x80000000ll && (i64)off <= 0x7fffffffll) {
-						x_mov(a, W1, RAX, Mem(RBP, JO(bbase_bin)));
+						x_mov(a, W1, RAX, bbin(a));
 						one(t, j, Mem(RAX, (i32)off));
 						return 2;
 					}
@@ -1781,6 +1800,42 @@ static int dp_2src(struct tr *t, u32 i)
 		x_op(a, w, 0xd3, 1, R(RAX), 0);
 		dput(t, rd, W1, RAX);
 		return 1;
+	case 16: case 17: case 18: case 19: { /* CRC32 (zlib): interp.c の crc32_clmul と同じ計算を、フラグを壊さずに */
+		const unsigned sz = op & 3, bits = 8u << sz;
+		if ((sz == 3) != w || !(jit_feat & FEAT_CLMUL))
+			return 0;
+		if (rd == 31)
+			return 1;
+		v_op(a, 0, 0, 0x66016e, 13, 0, gopd(t, rn, RAX), 0); /* vmovd: 前の CRC */
+		v_op(a, 1, 0, 0x66016e, 12, 0, gopd(t, rm, RAX), 0);
+		v_op(a, 0, 0, 0x6601ef, 12, 12, R(13), 0);
+		if (bits < 64) { /* 上に寄せる */
+			v_op(a, 0, 0, 0x660173, 6, 12, R(12), 1);
+			e8(a, 64 - bits);
+		}
+		x_movi(a, RAX, 0xb4e5b025f7011641ull);
+		v_op(a, 1, 0, 0x66016e, 14, 0, R(RAX), 0);
+		v_op(a, 0, 0, 0x660344, 12, 12, R(14), 1); /* vpclmulqdq */
+		e8(a, 0);
+		x_movi(a, RAX, 0x1db710641ull);
+		v_op(a, 1, 0, 0x66016e, 14, 0, R(RAX), 0);
+		v_op(a, 0, 0, 0x660344, 12, 12, R(14), 1);
+		e8(a, 0);
+		const int d = dreg(rd, RAX);
+		if (bits < 32) { /* 使わなかった上の CRC を足す */
+			v_op(a, 0, 0, 0x660173, 3, 12, R(12), 1);
+			e8(a, 8);
+			v_op(a, 0, 0, 0x660173, 2, 13, R(13), 1);
+			e8(a, bits);
+			v_op(a, 0, 0, 0x6601ef, 12, 12, R(13), 0);
+			v_op(a, 0, 0, 0x66017e, 12, 0, R(d), 0);
+		} else {
+			v_op(a, 0, 0, 0x660316, 12, 0, R(d), 1); /* vpextrd */
+			e8(a, 2);
+		}
+		dput(t, rd, W1, d);
+		return 1;
+	}
 	case 20: case 21: case 22: case 23: { /* CRC32C */
 		unsigned sz = op & 3;
 		if ((sz == 3) != w)
@@ -2533,8 +2588,15 @@ static int ldst(struct tr *t, u32 i)
 		unsigned opc = BITS(i, 31, 30), rt = BITS(i, 4, 0);
 		if (BIT(i, 24)) { /* LDAPUR、STLUR */
 			unsigned o = BITS(i, 23, 22);
-			if (BIT(i, 26) || BIT(i, 21) || BITS(i, 11, 10) || (o >= 2 && opc == 3) || (o == 3 && opc == 2) || !o)
+			if (BIT(i, 26) || BIT(i, 21) || BITS(i, 11, 10) || (o >= 2 && opc == 3) || (o == 3 && opc == 2))
 				return 0;
+			if (!o) { /* STLUR: STLR と同じく xchg で */
+				int b = base_reg(t, BITS(i, 9, 5), RDX);
+				x_mov(a, W1, RAX, gopd(t, rt, RAX));
+				mark(t);
+				x_op(a, (opc == 3 ? W1 : 0) | (opc == 0 ? B8R : 0), (opc == 1 ? 0x660000 : 0) | (opc == 0 ? 0x86 : 0x87), RAX, Mem(b, (i32)(BITS(i, 20, 12) << 23) >> 23), 0);
+				return 1;
+			}
 			one(t, i, Mem(base_reg(t, BITS(i, 9, 5), RAX), (i32)(BITS(i, 20, 12) << 23) >> 23));
 			return 1;
 		}
@@ -3376,7 +3438,7 @@ retry:
 	while (n < max && first + n < 1024) {
 		u32 i = t->code[n];
 		const int cut = pm ? a64_jit_cut(pc + 4ull * n) : 0;
-		t->ek[n] = (u8)((n && cut ? EK_ENT : 0) | (cut & 2 || (!pm && !n && pc - jit_bbase < jit_bspan) ? EK_CALL : 0) | (cut & 4 ? EK_EXT : 0));
+		t->ek[n] = (u8)((n && cut ? EK_ENT : 0) | (cut & 2 || (!pm && !n && (pc - jit_bbase < jit_bspan || a64_dmap_has(pc))) ? EK_CALL : 0) | (cut & 4 ? EK_EXT : 0));
 		t->cls[n++] = (u8)jit_fl_class(i);
 		if (!ends_block(i))
 			continue;
@@ -3799,7 +3861,11 @@ static __attribute__((used)) u32 jit_step(struct a64_jthr *j)
 		a64_jit_note(i);
 	}
 	enum a64_stop r = a64_step(c);
-	_mm_setcsr(mx);
+	/*
+	 * 使う印 (IE、ZE) と設定が同じなら戻さない: 値の変わる ldmxcsr は、この CPU で 40 ns かかる。計算の誤差の印 (PE など) はだれも見ない (mx_sticky)
+	 */
+	if ((_mm_getcsr() ^ mx) & ~(u32)(_MM_EXCEPT_DENORM | _MM_EXCEPT_OVERFLOW | _MM_EXCEPT_UNDERFLOW | _MM_EXCEPT_INEXACT))
+		_mm_setcsr(mx);
 	return r;
 }
 static __attribute__((used)) u32 jit_stepf(struct a64_jthr *j)
@@ -4142,12 +4208,22 @@ int a64_jit_tbi(struct a64_jthr *j, void *context)
 	return 1;
 }
 
+/*
+ * 変換したものの取り置き (a64.aot、direct map のファイル) の鍵。前は jit.o をコンパイルした時刻で、作り直すたびに 8 GB のキャッシュを捨てていた。
+ * 2026-12-25 から手で上げる番号にした (JIT_ABI を 1 足すと、前の取り置きは全部使われない)。初めの値は、それまでの取り置きがそのまま使えるもの。
+ *
+ * 上げる時: 変換したコードどうし、コードと共通の部分 (make_stubs)、コードと帳簿の約束が変わった時。例: 常駐のレジスタ (gmap、vmap)、フラグのしまい方 (jf)、
+ * a64_jthr と a64_cpu の並び (下の _Static_assert)、共通の部分の入り方と、そこで壊れるもの、map / rel / link の形、pool_data の中身。
+ * 前のコードに誤りが見つかった時も上げる。上げなくてよい時: インタプリタに渡していた命令を直に出すようにした、並びを短くした、など、ブロックの外から見て同じもの
+ */
+#define JIT_ABI 0
 u64 jit_stamp(void)
 {
-	static const char when[] = __DATE__ " " __TIME__;
-	u64 h = 0xcbf29ce484222325ull;
-	for (const char *p = when; *p; p++)
-		h = (h ^ (u8)*p) * 0x100000001b3ull;
+	_Static_assert(offsetof(struct a64_jthr, jf) == 0 && offsetof(struct a64_jthr, status) == 4 && offsetof(struct a64_jthr, stop) == 8 && offsetof(struct a64_jthr, bbase) == 16 &&
+			       offsetof(struct a64_jthr, cpu) == 32 && offsetof(struct a64_jthr, mxcsr) == 932 && offsetof(struct a64_jthr, host_rsp) == 944 &&
+			       offsetof(struct a64_jthr, ras_base) == 952 && offsetof(struct a64_jthr, save) == 968 && offsetof(struct a64_jthr, bbase2) == 984 && offsetof(struct a64_jthr, bbase_bin) == 992 && offsetof(struct a64_jthr, stubs) == 1000 && offsetof(struct a64_jthr, jc) == 5272 &&
+			       sizeof(struct a64_cpu) == 896 && offsetof(struct a64_cpu, v) == 304 && offsetof(struct a64_cpu, pc) == 256 && A64_JC_N == 4096 && JS_N == 11, "a64_jthr の並びが変わった: JIT_ABI を上げて、ここの数を直す");
+	u64 h = 0xf9863a881cd767beull ^ ((u64)JIT_ABI << 32);
 	u8 *const s[] = {S_interp, S_interpf, S_link, S_miss, S_retmiss, S_retmiss30, S_stop, S_stopk, S_svc, jit_linkcall, S_callmiss};
 	for (size_t k = 0; k < sizeof s / sizeof *s; k++)
 		h = (h ^ (u64)(s[k] - jit_base)) * 0x100000001b3ull;
@@ -4356,12 +4432,13 @@ int a64_jit_init(u64 hint, size_t size)
 	__cpuid(1, r[0], r[1], r[2], r[3]);
 	if ((r[2] & (1u << 12 | 1u << 27 | 1u << 28 | 1u << 20)) != (1u << 12 | 1u << 27 | 1u << 28 | 1u << 20))
 		return 0; /* FMA、OSXSAVE、AVX、SSE4.2 */
-	int feat = (r[2] >> 25 & 1 ? FEAT_AES : 0) | (r[2] >> 1 & 1 ? FEAT_CLMUL : 0);
+	int feat = (r[2] >> 25 & 1 ? FEAT_AES : 0) | (r[2] >> 1 & 1 ? FEAT_CLMUL : 0), f16c = r[2] >> 29 & 1;
 	__cpuid_count(7, 0, r[0], r[1], r[2], r[3]);
 	if ((r[1] & (1u << 3 | 1u << 5 | 1u << 8)) != (1u << 3 | 1u << 5 | 1u << 8)) /* BMI1、AVX2、BMI2 */
 		return 0;
 	feat |= (r[2] >> 8 & 1 ? FEAT_GFNI : 0) | (r[1] >> 29 & 1 ? FEAT_SHA : 0);
 	jit_feat = feat;
+	jit_f16c = f16c;
 	/* コード、帳簿、ブロックの一覧を続けて 1 つの予約に (ほかの割り当てと混ざると、ゲストの番地とぶつかりうる) */
 	size_t all = size + META_RESERVE + BLK_MAX * sizeof *blks;
 	u8 *p = hint ? VirtualAlloc((void *)(uintptr_t)hint, all, MEM_RESERVE, PAGE_NOACCESS) : NULL;

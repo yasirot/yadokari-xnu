@@ -68,7 +68,7 @@ extern int32_t ydk_upid_of(pmap_t pmap);
  * user_ydk.c の MAX_UPMAP と同じ。前は 256 のまま (MAX_UPMAP だけ 1024 に上げた) で、設定アシスタントの起動で
  * ydkproc が 256 を超えると、後のプロセスは黙って影なしになり、ページを 1 枚ずつ置いていた (install-stage3.md の 7.5)
  */
-#define SH_MAX_PM 1024
+#define SH_MAX_PM 2040
 #define SH_MAX_GRAN YDK_SHADOW_MAXGRAN /* 8GB (host.h) */
 #define SH_GRAN (1ULL << YDK_SHADOW_GRAN_SHIFT)
 /* 穴がこれより多い (粒の数) か、穴を開けた回数がこれより多い pmap は、影をやめる (ふつうの形に戻す) */

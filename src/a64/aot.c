@@ -92,13 +92,17 @@ int a64_dmap_bin_active(void)
 }
 int a64_dmap_active(void)
 {
-	return dmap_dsc_active() || a64_dmap_bin_active();
+	extern int a64_img_active(void);
+	return dmap_dsc_active() || a64_dmap_bin_active() || a64_img_active();
 }
 /*
  * 1: 共有領域を外したプロセス (iOS シミュレーター)。同じ番地に iOS のキャッシュが来るので、番地だけで direct map のページとみなすと、変換したものを
  * a64.aot に書かず、プロセスごとに変換し直していた (2026-12-24)
  */
 static int region_gone;
+static int img_has_page(u64 base);
+static int sim_has_page(u64 base);
+static volatile LONG img_live; /* 下の kind 3 の、使える席の数 (0 なら何も見ない) */
 void a64_aot_region_gone(void)
 {
 	region_gone = 1;
@@ -115,7 +119,7 @@ static int dmap_has_page(u64 base)
 		if (pg < bmap_npages && bmap_index[pg])
 			return 1;
 	}
-	return 0;
+	return img_has_page(base) || sim_has_page(base);
 }
 
 /* 表の場所。hash の欄か、空きの欄。無ければ -1 */
@@ -805,6 +809,17 @@ static inline u8 *dm_find_in(const u8 *v, u64 base, u32 npages, const u32 *index
 	}
 	return NULL;
 }
+static u8 *img_find(u64 pc);
+static int img_loc(const u8 *rip, struct jloc *out);
+static int img_state; /* images.idx を 0: まだ見ていない、1: 使える、-1: 無い */
+static int img_inval(u64 lo, u64 hi);
+static volatile int sim_st;
+static const u8 *volatile sim_v;
+static u64 sim_va, sim_clo, sim_chi;
+static u32 sim_nrev;
+static const struct dmrev *sim_rev;
+static u8 *sim_find(u64 pc);
+static int sim_inval(u64 lo, u64 hi);
 u8 *a64_dmap_find(u64 pc)
 {
 	if (dmap_dsc_active()) {
@@ -812,9 +827,17 @@ u8 *a64_dmap_find(u64 pc)
 		if (h)
 			return h;
 	}
-	if (a64_dmap_bin_active())
-		return dm_find_in(bview, bin_va, bmap_npages, bmap_index, pc);
-	return NULL;
+	if (a64_dmap_bin_active()) {
+		u8 *h = dm_find_in(bview, bin_va, bmap_npages, bmap_index, pc);
+		if (h)
+			return h;
+	}
+	if (sim_st == 1 || sim_st == 2) {
+		u8 *h = sim_find(pc);
+		if (h)
+			return h;
+	}
+	return img_live ? img_find(pc) : NULL;
 }
 static int dm_loc_in(const u8 *v, u64 base, u64 clo, u64 chi, const struct dmrev *rev, u32 nrev, const u8 *rip, struct jloc *out)
 {
@@ -847,17 +870,503 @@ static int dm_loc_in(const u8 *v, u64 base, u64 clo, u64 chi, const struct dmrev
 	}
 	return 0;
 }
+/*
+ * --- ふつうのプログラムの direct map (kind 3。2026-12-25) ---
+ *
+ * 共有キャッシュの外の Mach-O (Xcode の clang、swift-frontend、ld、アプリの大きい framework など) も、先に変換したファイル (<UUID>.dmaot。a64aot の
+ * build-img-dmap) を直に写して走らせる。a64.aot の道は、使うページごとにハッシュを取り、写し、直し、表に入れるので、起きるたびに 1 ページ約 13 µs と 8.5 KB の
+ * 私的なメモリがかかる。clang は 1 回に数千ページを使う。
+ *
+ * - コードは、番地を作る時に「基点」(実行時の __TEXT の頭) を、自分のビューのすぐ前の 64 KB (IMG_GAP) から rip の差で読む。スレッドの状態には置かないので、
+ *   1 つのプロセスにいくつでも写せる (IMG_N 個まで。Xcode は 400 個ほどのライブラリを読む)
+ * - 置く所: 大きい物 (clang など) は jit_base + 128 GB から 2 GB ずつ IMG_BIG 個、256 MB までの物は + 256 GB から 256 MB ずつ IMG_SMALL 個。席の頭の 64 KB が
+ *   基点 (プロセスごとのセクションのビュー)、その後ろがファイル
+ * - どれがあるかは images.idx (UUID の順。a64aot の index が作る) を 2 分探しで見る。無いもののためにファイルを開きに行かない
+ * - 使ってよいか: UUID と、見出し (load command の終わりまで) のハッシュが同じ時だけ。UUID は ld が中身から作るので、作り直した物とは合わない。
+ *   見出しも見るので、install_name_tool や署名のし直しで変わった物は a64.aot の道になる
+ * - 写すのは、そこのコードを初めて走らせる時 (a64_dmap_find)。使い回し (a64_aot_recycle) ではビューを残し、同じ UUID なら次のプロセスがそのまま使う
+ * - 外した席 (on = 0) は、そのプロセスの間は使い回さない: ほかのスレッドが、錠なしで表を見ている
+ */
+#define IMG_BIG 48
+#define IMG_SMALL 1024
+#define IMG_N (IMG_BIG + IMG_SMALL)
+#define IMG_KEEP 64 /* 次のプロセスに残すビューの数 */
+#define IMG_IDX_AT ((size_t)127 << 30)
+#define IMG_CELL_AT ((size_t)126 << 30)
+#define IMG_AT ((size_t)128 << 30)
+#define IMG_STEP ((size_t)2 << 30)
+#define IMG_SAT ((size_t)256 << 30)
+#define IMG_SSTEP ((size_t)256 << 20)
+#define IMG_GAP 65536u
+static struct img {
+	volatile u64 va;  /* このプロセスで __TEXT を置いた所。0: 今は使っていない */
+	volatile int on;  /* 1: 使える。0 で va があれば、中身が変わったか外された (フォルトの逆引きだけに使う) */
+	volatile int bad; /* 開けなかった */
+	const u8 *volatile v; /* ファイルのビュー (前のプロセスの物を残していることがある) */
+	u64 len;
+	const u32 *index;
+	const struct dmrev *rev;
+	u32 npages, nrev;
+	u64 clo, chi;
+	u8 uuid[16];
+} img[IMG_N];
+static int img_hi;	       /* 使ったことのある席の上端 */
+/* 使える席を、番地の順に。書くのは img_lock の中だけで、読む側は錠を取らず、読んだ前後で img_seq が同じ偶数かを見る */
+static struct {
+	u64 va, end;
+	struct img *g;
+} img_ord[IMG_N];
+static volatile LONG img_seq;
+static volatile int img_nord;
+static u8 *img_cells;	       /* 席ごとに 64 KB。同じ物を、読み書き用にここと、読む用に席の頭に写す */
+static HANDLE img_cellm;
+static const struct imgidx *img_idx;
+static u32 img_nidx;
+static SRWLOCK img_lock = SRWLOCK_INIT; /* 葉 (jit_lock の中からも取る。中でほかの錠を取らない) */
+
+static u8 *img_at(const struct img *g)
+{
+	const size_t k = (size_t)(g - img);
+	return jit_base + (k < IMG_BIG ? IMG_AT + k * IMG_STEP : IMG_SAT + (k - IMG_BIG) * IMG_SSTEP);
+}
+/* img_ord を作り直す。img_lock の中で */
+static void img_order(void)
+{
+	InterlockedIncrement(&img_seq);
+	int n = 0;
+	for (int k = 0; k < img_hi; k++) {
+		if (!img[k].on)
+			continue;
+		int i = n++;
+		for (; i > 0 && img_ord[i - 1].va > img[k].va; i--)
+			img_ord[i] = img_ord[i - 1];
+		img_ord[i].va = img[k].va;
+		img_ord[i].end = img[k].va + img[k].len;
+		img_ord[i].g = &img[k];
+	}
+	img_nord = n;
+	InterlockedIncrement(&img_seq);
+}
+static struct img *img_of(u64 pc)
+{
+	for (;;) {
+		const LONG s = __atomic_load_n(&img_seq, __ATOMIC_ACQUIRE);
+		int lo = 0, hi = img_nord;
+		struct img *g = NULL;
+		while (lo < hi) {
+			const int m = (lo + hi) / 2;
+			if (pc < img_ord[m].va)
+				hi = m;
+			else if (pc >= img_ord[m].end)
+				lo = m + 1;
+			else {
+				g = img_ord[m].g;
+				break;
+			}
+		}
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (!(s & 1) && s == img_seq)
+			return g;
+		_mm_pause();
+	}
+}
+static int img_init(void)
+{
+	if (img_state)
+		return img_state > 0;
+	img_state = -1;
+	const char *e = getenv("YDK_A64_DMAP_IMG");
+	if ((e && e[0] == '0') || !dmap_want || !dsc_dir[0] || !jit_base)
+		return 0;
+	char path[MAX_PATH + 32];
+	snprintf(path, sizeof path, "%s\\img\\images.idx", dsc_dir);
+	HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE)
+		return 0;
+	LARGE_INTEGER z;
+	HANDLE m = GetFileSizeEx(f, &z) && z.QuadPart >= 16 && z.QuadPart < (64 << 20) ? CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+	const u8 *v = m ? MapViewOfFileEx(m, FILE_MAP_READ, 0, 0, 0, jit_base + IMG_IDX_AT) : NULL;
+	if (m)
+		CloseHandle(m);
+	CloseHandle(f);
+	if (!v)
+		return 0;
+	u64 magic;
+	u32 n;
+	memcpy(&magic, v, 8);
+	memcpy(&n, v + 8, 4);
+	if (magic != IMGIDX_MAGIC || 16 + (u64)n * sizeof(struct imgidx) > (u64)z.QuadPart || !n) {
+		UnmapViewOfFile(v);
+		return 0;
+	}
+	img_cellm = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 0, IMG_N * IMG_GAP, NULL); /* コミットは席を取る時に 4 KB ずつ */
+	img_cells = img_cellm ? MapViewOfFileEx(img_cellm, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0, jit_base + IMG_CELL_AT) : NULL;
+	if (!img_cells) {
+		UnmapViewOfFile(v);
+		return 0;
+	}
+	img_idx = (const struct imgidx *)(const void *)(v + 16);
+	img_nidx = n;
+	img_state = 1;
+	return 1;
+}
+static const struct imgidx *img_has(const u8 *uuid)
+{
+	u32 lo = 0, hi = img_nidx;
+	while (lo < hi) {
+		const u32 mid = (lo + hi) / 2;
+		const int c = memcmp(img_idx[mid].uuid, uuid, 16);
+		if (!c)
+			return &img_idx[mid];
+		if (c < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return NULL;
+}
+static void img_unview(struct img *g)
+{
+	u8 *at = img_at(g);
+	if (g->v) {
+		UnmapViewOfFile(g->v);
+		UnmapViewOfFile(at);
+	}
+	g->v = NULL;
+}
+/* 席 g のファイルを写す。img_lock の中で */
+static int img_open(struct img *g)
+{
+	if (g->v)
+		return 1;
+	if (g->bad)
+		return 0;
+	g->bad = 1;
+	u8 *at = img_at(g);
+	const size_t step = g - img < IMG_BIG ? IMG_STEP : IMG_SSTEP;
+	char path[MAX_PATH + 64];
+	int n = snprintf(path, sizeof path, "%s\\img\\", dsc_dir);
+	for (int k = 0; k < 16; k++)
+		n += snprintf(path + n, sizeof path - (size_t)n, "%02x", g->uuid[k]);
+	snprintf(path + n, sizeof path - (size_t)n, ".dmaot");
+	HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE)
+		return 0;
+	LARGE_INTEGER z;
+	HANDLE m = GetFileSizeEx(f, &z) && z.QuadPart >= (LONGLONG)DSC_INDEX && (u64)z.QuadPart <= step - 2 * IMG_GAP ? CreateFileMappingA(f, NULL, PAGE_EXECUTE_READ, 0, 0, NULL) : NULL;
+	const u8 *c = m ? MapViewOfFileEx(img_cellm, FILE_MAP_READ, 0, (DWORD)(g - img) * IMG_GAP, IMG_GAP, at) : NULL;
+	const u8 *v = c ? MapViewOfFileEx(m, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0, at + IMG_GAP) : NULL;
+	if (m)
+		CloseHandle(m);
+	CloseHandle(f);
+	const struct dmhead *h = (const struct dmhead *)(const void *)v;
+	if (!v || h->magic != DMAP_MAGIC || h->kind != 3 || h->stamp != jit_stamp() || h->feat != (u32)jit_feat || memcmp(h->uuid, g->uuid, 16) || h->used > (u64)z.QuadPart ||
+	    ((u64)h->npages << 12) != g->len || dsc_data(h->npages) > h->code_lo || h->code_lo > h->code_hi || h->rev_off < h->code_hi || h->rev_off + 8ull * h->nrev > h->used) {
+		if (v)
+			UnmapViewOfFile(v);
+		if (c)
+			UnmapViewOfFile(c);
+		return 0;
+	}
+	g->npages = h->npages;
+	g->nrev = h->nrev;
+	g->index = (const u32 *)(const void *)(v + DSC_INDEX);
+	g->rev = (const struct dmrev *)(const void *)(v + h->rev_off);
+	g->clo = (u64)(uintptr_t)(v + h->code_lo);
+	g->chi = (u64)(uintptr_t)(v + h->code_hi);
+	g->bad = 0;
+	__atomic_store_n(&g->v, v, __ATOMIC_RELEASE);
+	return 1;
+}
+/* va に、UUID が uuid で長さ len の __TEXT が置かれた。先に変換したファイルがあれば席を取る (写すのは、初めて走らせる時)。hash: 見出しのハッシュ (0 なら見ない) */
+static int img_bind(u64 va, const u8 *uuid, u64 hash)
+{
+	const struct imgidx *x = img_has(uuid);
+	if (!x || (hash && x->hash != hash))
+		return 0;
+	int got = -1;
+	const int k0 = x->mb < 250 ? IMG_BIG : 0, k1 = x->mb < 250 ? IMG_N : IMG_BIG;
+	AcquireSRWLockExclusive(&img_lock);
+	for (int k = 0; k < img_hi && got < 0; k++) /* 前のプロセスの残した同じ物 */
+		if (!img[k].va && img[k].v && !memcmp(img[k].uuid, uuid, 16))
+			got = k;
+	for (int k = k0; k < k1 && got < 0; k++)
+		if (!img[k].va && !img[k].v)
+			got = k;
+	for (int k = k0; k < k1 && got < 0; k++)
+		if (!img[k].va)
+			got = k;
+	if (got >= 0 && !VirtualAlloc(img_cells + (size_t)got * IMG_GAP, 4096, MEM_COMMIT, PAGE_READWRITE))
+		got = -1;
+	if (got >= 0) {
+		struct img *g = &img[got];
+		if (g->v && memcmp(g->uuid, uuid, 16))
+			img_unview(g);
+		memcpy(g->uuid, uuid, 16);
+		g->bad = 0;
+		g->len = (u64)x->npages << 12;
+		*(volatile u64 *)(void *)(img_cells + (size_t)got * IMG_GAP) = va;
+		__atomic_store_n(&g->va, va, __ATOMIC_RELEASE);
+		__atomic_store_n(&g->on, 1, __ATOMIC_RELEASE);
+		if (got >= img_hi)
+			__atomic_store_n(&img_hi, got + 1, __ATOMIC_RELEASE);
+		img_order();
+		InterlockedIncrement(&img_live);
+	}
+	ReleaseSRWLockExclusive(&img_lock);
+	return got >= 0;
+}
+/* ゲストの番地 va に Mach-O の __TEXT が置かれた (mmap か exec の後。ゲストのメモリを読むので、フォルトしてよい所で) */
+int a64_img_note(u64 va)
+{
+	if (!img_init() || !va || (va & 0xfff))
+		return 0;
+	static _Alignas(64) u8 buf[IMG_HDR_MAX];
+	static SRWLOCK lk = SRWLOCK_INIT;
+	u32 w[8];
+	memcpy(w, (const void *)(uintptr_t)va, sizeof w); /* mach_header_64: magic、cputype、subtype、filetype、ncmds、sizeofcmds */
+	if (w[0] != 0xfeedfacfu || w[1] != 0x0100000cu || w[5] > IMG_HDR_MAX - 32) /* 種類は問わない (iOS シミュレーターの dyld_sim は MH_DYLINKER) */
+		return 0;
+	const u32 n = (32 + w[5]) & ~7u;
+	for (u32 k = 0; k < n; k += 4096) /* 錠の外でフォルトを済ませる */
+		(void)*(const volatile u8 *)(uintptr_t)(va + k);
+	AcquireSRWLockExclusive(&lk);
+	memcpy(buf, (const void *)(uintptr_t)va, n);
+	const u64 h = hash64(buf, n);
+	u8 uuid[16];
+	int have = 0;
+	for (u32 i = 0, o = 32; i < w[4] && o + 8 <= n; i++) {
+		u32 lc[2];
+		memcpy(lc, buf + o, 8);
+		if (lc[1] < 8 || lc[1] > n - o)
+			break;
+		if (lc[0] == 0x1b && lc[1] >= 24) {
+			memcpy(uuid, buf + o + 8, 16);
+			have = 1;
+			break;
+		}
+		o += lc[1];
+	}
+	ReleaseSRWLockExclusive(&lk);
+	return have && img_bind(va, uuid, h);
+}
+/* fork: 親の席の一覧を書き出し (n 個まで。書いた数)、子で同じ席を取る (親が確かめた物なので、見出しはもう見ない) */
+u32 a64_img_export(struct a64_imgref *out, u32 n)
+{
+	u32 k = 0;
+	for (int i = 0; img_live && i < img_hi && k < n; i++)
+		if (img[i].on && img[i].v) { /* 走らせた物だけ (子はたいてい、すぐに exec する) */
+			out[k].va = img[i].va;
+			memcpy(out[k++].uuid, img[i].uuid, 16);
+		}
+	return k;
+}
+void a64_img_import(const struct a64_imgref *in, u32 n)
+{
+	if (!n || n > A64_IMGREF_MAX || !img_init())
+		return;
+	for (u32 k = 0; k < n; k++)
+		img_bind(in[k].va, in[k].uuid, 0);
+}
+/* 次のゲストのプロセスへ (スレッドは 1 本): 席を空ける。ビューは残す */
+void a64_img_reset(void)
+{
+	int keep = 0, top = 0;
+	for (int k = 0; k < img_hi; k++) {
+		img[k].on = 0;
+		img[k].va = 0;
+		if (img[k].v && ++keep > IMG_KEEP)
+			img_unview(&img[k]);
+		if (img[k].v)
+			top = k + 1;
+	}
+	if (img_live)
+		img_order();
+	img_hi = top;
+	img_live = 0;
+}
+/* 席を「使わない」にする (番地は、フォルトの逆引きのために残す)。img_lock の外で */
+static void img_off(struct img *g)
+{
+	AcquireSRWLockExclusive(&img_lock);
+	if (g->on) {
+		__atomic_store_n(&g->on, 0, __ATOMIC_RELEASE);
+		img_order();
+		InterlockedDecrement(&img_live);
+	}
+	ReleaseSRWLockExclusive(&img_lock);
+}
+static u8 *img_find(u64 pc)
+{
+	struct img *g = img_of(pc);
+	if (!g)
+		return NULL;
+	if (!__atomic_load_n(&g->v, __ATOMIC_ACQUIRE)) {
+		AcquireSRWLockExclusive(&img_lock);
+		const int ok = img_open(g);
+		ReleaseSRWLockExclusive(&img_lock);
+		if (!ok) {
+			img_off(g);
+			return NULL;
+		}
+	}
+	return dm_find_in(g->v, g->va, g->npages, g->index, pc);
+}
+static int img_has_page(u64 base)
+{
+	const struct img *g = img_live ? img_of(base) : NULL;
+	return g && g->v && g->index[(base - g->va) >> 12] != 0;
+}
+static int img_loc(const u8 *rip, struct jloc *out)
+{
+	const u64 d = (u64)(uintptr_t)rip - (u64)(uintptr_t)jit_base;
+	const u64 k = d - IMG_AT < (u64)IMG_BIG * IMG_STEP ? (d - IMG_AT) / IMG_STEP : d - IMG_SAT < (u64)IMG_SMALL * IMG_SSTEP ? IMG_BIG + (d - IMG_SAT) / IMG_SSTEP : IMG_N;
+	const struct img *g = &img[k < IMG_N ? k : 0];
+	return k < IMG_N && g->v && g->va && dm_loc_in(g->v, g->va, g->clo, g->chi, g->rev, g->nrev, rip, out);
+}
+static int img_inval(u64 lo, u64 hi)
+{
+	int hit = 0;
+	for (int k = 0; img_live && k < img_hi; k++) {
+		struct img *g = &img[k];
+		if (!g->on || hi <= g->va || lo >= g->va + g->len)
+			continue;
+		int any = !g->v; /* まだ走らせていない: 中身が変わったかもしれないので、そのまま使わない */
+		for (u64 p = (lo > g->va ? lo : g->va); g->v && !any && p < hi && p < g->va + g->len; p += 4096)
+			any = g->index[(p - g->va) >> 12] != 0;
+		if (any) {
+			img_off(g);
+			hit = 1;
+		}
+	}
+	return hit;
+}
+/*
+ * --- iOS シミュレーターの共有キャッシュの direct map (kind 4。2026-12-25) ---
+ * dyld_sim が、共有領域を外した後のプロセスに、ファイルから mmap で置く。番地はいつも同じ (maxSlide が 0) なので、コードは番地をそのまま持つ。
+ * 席は 1 つ (jit_base + 48 GB。Mac の共有キャッシュの 2 つ目の置き場と同じ所なので、そちらが使っていれば写さない)。
+ * 割り当てはいくつもの mmap で来て、そのたびに a64_jit_inval が呼ばれる。だから、1 つ目 (__TEXT) を見た時は「待ち」にしておき、そこのコードを初めて
+ * 走らせる時 (dyld_sim が全部を置き終えた後) に開く
+ */
+#define SIM_AT ((size_t)48 << 30)
+/* sim_st は 0: 無い、1: 待ち、2: 使える、3: 中身が変わった (逆引きだけ) */
+static u64 sim_text;
+static u8 sim_uuid[16];
+static u32 sim_np;
+static const u32 *sim_index;
+/* va に __TEXT (長さ text) を置いた。中身の直し (tb_apply) が済んでから呼ぶ。1: 先に変換した物があるかもしれない */
+int a64_sim_note(u64 va, u64 text, const u8 *uuid)
+{
+	const char *e = getenv("YDK_A64_DMAP_SIM");
+	if ((e && e[0] == '0') || !dmap_want || !dsc_dir[0] || !jit_base || sim_st == 2)
+		return 0;
+	if (sim_v && memcmp(sim_uuid, uuid, 16))
+		return 0; /* 前のプロセスの残した、別の版 */
+	memcpy(sim_uuid, uuid, 16);
+	sim_va = va;
+	sim_text = text;
+	__atomic_store_n(&sim_st, 1, __ATOMIC_RELEASE);
+	return 1;
+}
+/* fork で子に渡す: 使っているか待ちなら 1 */
+int a64_sim_export(u64 *va, u64 *text, u8 *uuid)
+{
+	if (sim_st != 1 && sim_st != 2)
+		return 0;
+	*va = sim_va;
+	*text = sim_text;
+	memcpy(uuid, sim_uuid, 16);
+	return 1;
+}
+static int sim_open(void)
+{
+	if (sim_v)
+		return 1;
+	char path[MAX_PATH + 64];
+	int n = snprintf(path, sizeof path, "%s\\", dsc_dir);
+	for (int k = 0; k < 16; k++)
+		n += snprintf(path + n, sizeof path - (size_t)n, "%02x", sim_uuid[k]);
+	snprintf(path + n, sizeof path - (size_t)n, ".dmaot");
+	HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE)
+		return 0;
+	LARGE_INTEGER z;
+	HANDLE m = GetFileSizeEx(f, &z) && z.QuadPart >= (LONGLONG)DSC_INDEX && (u64)z.QuadPart <= ((u64)28 << 30) ? CreateFileMappingA(f, NULL, PAGE_EXECUTE_READ, 0, 0, NULL) : NULL;
+	int own = 0;
+	const u8 *v = m ? dmap_view(m, (u64)z.QuadPart, LZ_DSC2, jit_base + SIM_AT, &own) : NULL;
+	if (m && !own)
+		CloseHandle(m);
+	CloseHandle(f);
+	const struct dmhead *h = (const struct dmhead *)(const void *)v;
+	if (!v || h->magic != DMAP_MAGIC || h->kind != 4 || h->stamp != jit_stamp() || h->feat != (u32)jit_feat || memcmp(h->uuid, sim_uuid, 16) || h->base != sim_va || h->used > (u64)z.QuadPart ||
+	    dsc_data(h->npages) > h->code_lo || h->code_lo > h->code_hi || h->rev_off < h->code_hi || h->rev_off + 8ull * h->nrev > h->used) {
+		if (v && !lz_drop(v))
+			UnmapViewOfFile(v);
+		return 0;
+	}
+	sim_np = h->npages;
+	sim_nrev = h->nrev;
+	sim_index = (const u32 *)(const void *)(v + DSC_INDEX);
+	sim_rev = (const struct dmrev *)(const void *)(v + h->rev_off);
+	sim_clo = (u64)(uintptr_t)(v + h->code_lo);
+	sim_chi = (u64)(uintptr_t)(v + h->code_hi);
+	__atomic_store_n(&sim_v, v, __ATOMIC_RELEASE);
+	return 1;
+}
+static u8 *sim_find(u64 pc)
+{
+	if (pc < sim_va || pc - sim_va >= (u64)1 << 32)
+		return NULL;
+	if (sim_st == 1) {
+		AcquireSRWLockExclusive(&img_lock);
+		if (sim_st == 1)
+			__atomic_store_n(&sim_st, sim_open() ? 2 : 0, __ATOMIC_RELEASE);
+		ReleaseSRWLockExclusive(&img_lock);
+	}
+	return sim_st == 2 ? dm_find_in(sim_v, sim_va, sim_np, sim_index, pc) : NULL;
+}
+static int sim_has_page(u64 base)
+{
+	return sim_st == 2 && base >= sim_va && (base - sim_va) >> 12 < sim_np && sim_index[(base - sim_va) >> 12] != 0;
+}
+static int sim_inval(u64 lo, u64 hi)
+{
+	if (sim_st == 1) { /* まだ開いていない: __TEXT の中が変わったら、あきらめる (ほかの割り当てが置かれるのは、ふつうのこと) */
+		if (hi > sim_va && lo < sim_va + sim_text)
+			sim_st = 0;
+		return 0;
+	}
+	const u64 end = sim_va + ((u64)sim_np << 12);
+	if (sim_st != 2 || hi <= sim_va || lo >= end)
+		return 0;
+	for (u64 p = lo > sim_va ? lo : sim_va; p < hi && p < end; p += 4096)
+		if (sim_index[(p - sim_va) >> 12]) {
+			__atomic_store_n(&sim_st, 3, __ATOMIC_RELEASE);
+			return 1;
+		}
+	return 0;
+}
+int a64_img_active(void)
+{
+	return img_live != 0 || sim_st == 1 || sim_st == 2;
+}
+int a64_dmap_has(u64 pc)
+{
+	return a64_dmap_active() && dmap_has_page(pc & ~0xfffull);
+}
 int a64_dmap_loc(const u8 *rip, struct jloc *out)
 {
 	if (dmap_on && dm_loc_in(dview, dsc_va, dmap_code_lo, dmap_code_hi, dmap_rev, dmap_nrev, rip, out))
 		return 1;
 	if (bmap_on && bin_va && dm_loc_in(bview, bin_va, bmap_code_lo, bmap_code_hi, bmap_rev, bmap_nrev, rip, out))
 		return 1;
-	return 0;
+	if (sim_v && sim_st >= 2 && dm_loc_in(sim_v, sim_va, sim_clo, sim_chi, sim_rev, sim_nrev, rip, out))
+		return 1;
+	return img_state > 0 && img_loc(rip, out);
 }
 int a64_dmap_inval(u64 lo, u64 hi)
 {
-	int hit = 0;
+	int hit = (img_live ? img_inval(lo, hi) : 0) | (sim_st ? sim_inval(lo, hi) : 0);
 	if (dmap_dsc_active() && dview) {
 		const u64 dlo = dsc_va, dhi = dsc_va + ((u64)dmap_npages << 12);
 		if (hi > dlo && lo < dhi) {
@@ -912,6 +1421,29 @@ void a64_aot_detail(void *file)
 	fprintf(file, "a64aot: 読み込み %llu ページ: hash %.2f ms、塊を引く %.2f ms、写してつなぐ %.2f ms (置き場 %.2f、写す %.2f、直す %.2f、表に入れる %.2f、つなぐ %.2f)\n", (unsigned long long)ld_n, (double)ld_hash / 3.9e6, (double)ld_find / 3.9e6, (double)ld_load / 3.9e6,
 		(double)lc_room / 3.9e6, (double)lc_copy / 3.9e6, (double)lc_fix / 3.9e6, (double)lc_pub / 3.9e6, (double)lc_relink / 3.9e6);
 	fprintf(file, "a64aot: 触って写したファイルの区画 %llu\n", (unsigned long long)lz_maps);
+	/* 直に写せず、このプロセスで写したか変換したページが、どの番地にあるか (1 MB ごと。多い所から探す) */
+	struct {
+		u64 mb;
+		u32 n, blk;
+	} at[64] = {0};
+	int na = 0;
+	for (const struct jpage *p = jit_pages; p; p = p->all) {
+		if (!p->first)
+			continue;
+		int k = 0;
+		while (k < na && at[k].mb != p->base >> 20)
+			k++;
+		if (k == 64)
+			continue;
+		if (k == na)
+			at[na++].mb = p->base >> 20;
+		at[k].n++;
+		at[k].blk += p->nblk;
+	}
+	fprintf(file, "a64aot: 写しの場所:");
+	for (int k = 0; k < na; k++)
+		fprintf(file, " %#llx:%u/%u", (unsigned long long)at[k].mb << 20, at[k].n, at[k].blk);
+	fprintf(file, " (番地:ページ/ブロック)\n");
 }
 /*
  * find (jit.c) が pg->bytes に取ったばかりのページの写し (4 KB) を返す。帳簿の置き場 (jit_meta) は積むだけなので、いちばん上にある時だけ、
@@ -1114,6 +1646,8 @@ int a64_aot_recycle(void)
 	int keep = !hot_at || (!hot_old && hot->va == hot_va && !memcmp(hot->uuid, hot_uuid, 16) && (u32)(hot->gen - hot_gen) < HOT_STALE);
 	region_va = 0;
 	region_gone = 0;
+	a64_img_reset();
+	sim_st = 0;
 	if (dmap_on)
 		__atomic_store_n(&dmap_dead, 0, __ATOMIC_RELEASE);
 	if (bmap_on) {
@@ -1850,6 +2384,26 @@ int a64_dmap_create_bin(const char *path, const u8 *uuid, u64 base, u32 npages, 
 {
 	return dmap_create_ex(path, uuid, base, npages, 2, entry_off, entry_sig);
 }
+int a64_dmap_same(const char *path, const u8 *uuid, u64 hash)
+{
+	struct dmhead d;
+	FILE *f = fopen(path, "rb");
+	const int ok = f && fread(&d, sizeof d, 1, f) == 1 && d.magic == DMAP_MAGIC && d.kind == 3 && d.stamp == jit_stamp() && d.feat == (u32)jit_feat && !memcmp(d.uuid, uuid, 16) && d.entry_sig == hash;
+	if (f)
+		fclose(f);
+	return ok;
+}
+/* いつも base に置く共有キャッシュの分 (kind 4。iOS シミュレーター) */
+int a64_dmap_create_fixed(const char *path, const u8 *uuid, u64 base, u32 npages)
+{
+	return dmap_create_ex(path, uuid, base, npages, 4, 0, 0);
+}
+/* ふつうのプログラムの分 (kind 3)。hdr_len、hash: 見出しの長さとハッシュ (a64_img_note が見る) */
+/* kind 3 の 1 つの大きさの上限は、席の大きさ (2 GB) から */
+int a64_dmap_create_img(const char *path, const u8 *uuid, u64 base, u32 npages, u64 hdr_len, u64 hash)
+{
+	return dmap_create_ex(path, uuid, base, npages, 3, hdr_len, hash);
+}
 int a64_dmap_save(void)
 {
 	enum { CAP = CHUNK_MAX };
@@ -1960,7 +2514,9 @@ int a64_dmap_save(void)
 				memcpy(&orig, co + at + roff, 4);
 				const u32 d = (u32)((u64)(uintptr_t)(b->host + roff) + orig - (u64)(uintptr_t)jit_base);
 				i64 nv;
-				if ((i32)d < (i32)(JIT_ISLAND_POOL - 4)) {
+				if ((i32)d >= (i32)JIT_IMG_CELL - 64) { /* 基点 (kind 3): ファイルのビューの 64 KB 前 */
+				nv = -(i64)IMG_GAP + ((i64)(i32)d - (i64)JIT_IMG_CELL) - (i64)(blk_off + roff);
+			} else if ((i32)d < (i32)(JIT_ISLAND_POOL - 4)) {
 					/* pool_data 参照 (immlen は d に既に含まれている) */
 					nv = (i64)dm_island + (i64)(i32)d - (i64)(blk_off + roff);
 				} else {
@@ -2060,6 +2616,10 @@ int a64_dmap_finish(void)
 		ok = dmwr(dmhd.rev_off + at, (const u8 *)dmrevs + at, (u32)(left < (1 << 20) ? left : (1 << 20)));
 	}
 	dmhd.used = (dmhd.rev_off + rev_bytes + 63ull) & ~63ull;
+	if (dmhd.kind == 3 && dmhd.used > IMG_STEP - 2 * IMG_GAP) {
+		fprintf(stderr, "a64dmap: 大きすぎる (%llu MB。1 つ 2 GB まで)\n", (unsigned long long)(dmhd.used >> 20));
+		ok = 0;
+	}
 	for (u64 at = 0; ok && at < 4ull * dmhd.npages; at += 1 << 20) {
 		u64 left = 4ull * dmhd.npages - at;
 		ok = dmwr(DSC_INDEX + at, (const u8 *)dmindex + at, (u32)(left < (1 << 20) ? left : (1 << 20)));

@@ -71,7 +71,7 @@ extern void ast_taken_user(void);
  * ydkd-xnu の MAX_UPROC と同じ。入れた macOS の設定アシスタントのセッションで 256 を超えた (g3smc3。本物の Mac でも
  * ログインの頃には数百のプロセスがある)。ユーザーに戻るたびに探すので、使った所の上端 (upmap_hi) までだけ見る
  */
-#define MAX_UPMAP 1024
+#define MAX_UPMAP 2040
 static struct {
 	pmap_t pmap;
 	int32_t upid;
@@ -4577,10 +4577,10 @@ ut_get(thread_t th, boolean_t create)
 
 /*
  * (upid, utid) → uthread[] の番号 + 1 の控え (トラップを届けるたびに引くので、線形に探すのを省く)。控えは当たりの見込み
- * だけで、引いた後で th、upid、utid を比べる (古ければ線形に探して書き直す)。upid はホストの MAX_UPROC (1024) 未満、
+ * だけで、引いた後で th、upid、utid を比べる (古ければ線形に探して書き直す)。upid はホストの MAX_UPROC (2040) 以下、
  * utid は枠 (YDK_USLOTS = 256) 未満
  */
-#define UT_HINT_N (1024 * 256)
+#define UT_HINT_N (2048 * 256)
 static uint16_t ut_hint[UT_HINT_N];
 
 static struct ydk_uthread *
@@ -6368,6 +6368,12 @@ urun_retry:;
 		r.rip = u->rs_to; /* 速い経路の syscall のやり直し: トランポリンの lea へ (PCB の rip は本物の形のまま) */
 	}
 	r.rflags = ss->isf.rflags | (asis ? YDK_UREGS_ASIS : 0);
+	if (ydk_host->version >= 49) { /* 優先度の組 (host.h)。ホストは変わった時だけ Windows に頼む */
+		/* 計算を続けると sched_pri は下がっていくので、元の優先度も見る (上げられている間は sched_pri の方が高い) */
+		const int pri = th->base_pri > th->sched_pri ? th->base_pri : th->sched_pri;
+		const uint64_t cls = th->sched_mode == TH_MODE_REALTIME ? YDK_CLS_RT : pri >= 37 ? YDK_CLS_UI : pri <= MAXPRI_THROTTLE ? YDK_CLS_BG : YDK_CLS_NORMAL;
+		r.rflags |= cls << YDK_UREGS_CLS_SHIFT;
+	}
 	r.gsbase = THREAD_TO_PCB(th)->cthread_self;
 
 	/* 待ちに入ってから走らせる (トラップは割り込みを許すまで受け取らないので、起こし損ねない) */
