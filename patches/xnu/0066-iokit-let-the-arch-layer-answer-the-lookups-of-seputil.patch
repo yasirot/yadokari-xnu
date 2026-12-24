@@ -1,0 +1,80 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0066] iokit: let the arch layer answer the lookups of seputil
+
+seputil --daemonize-reseed (com.apple.prngseedd of macOS 27) asks the kernel to
+add entropy to its random number generator. Without a Secure Enclave it exits
+before it takes its periodic work, so launchd starts it again every ten
+seconds. The arch layer (sep_ydk.cpp) has a port that does this work with the
+random number instruction of the CPU.
+
+It must answer two lookups for seputil only, and every other process must still
+see that there is no Secure Enclave, so a registered service or a device tree
+node will not do. The lookups are answered in IOUserClient.cpp, outside the arch
+layer: the path IODeviceTree:/arm-io/sep, and the matching notification for
+AppleSEPManager.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-24.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2955,6 +2955,12 @@
+ 			continue;
+ 		}
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
++#if defined(YDK_XNU_USER)
++		{ /* yadokari-xnu (patch 0066) */
++			extern void ydk_sep_matching(OSDictionary *dict);
++			ydk_sep_matching(dict);
++		}
++#endif
+ 
+ 		if ((sym == gIOPublishNotification)
+ 		    || (sym == gIOFirstPublishNotification)) {
+@@ -3436,6 +3442,12 @@
+ 	}
+ 
+ 	entry = IORegistryEntry::fromPath( path );
++#if defined(YDK_XNU_USER)
++	if (!entry) { /* yadokari-xnu (patch 0066): the reseed port of seputil */
++		extern IORegistryEntry *ydk_sep_from_path(const char *path);
++		entry = ydk_sep_from_path(path);
++	}
++#endif
+ 
+ 	if (!entry && IOTaskRegistryCompatibility(current_task())) {
+ 		OSDictionary * matching;
+@@ -3502,6 +3514,12 @@
+ 
+ 	if ((KERN_SUCCESS == err) && (KERN_SUCCESS == res)) {
+ 		entry = IORegistryEntry::fromPath(cpath);
++#if defined(YDK_XNU_USER)
++		if (!entry) { /* yadokari-xnu (patch 0066) */
++			extern IORegistryEntry *ydk_sep_from_path(const char *path);
++			entry = ydk_sep_from_path(cpath);
++		}
++#endif
+ 		res = entry ? kIOReturnSuccess : kIOReturnNotFound;
+ 	}
+ 

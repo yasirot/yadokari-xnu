@@ -17,6 +17,7 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSSerialize.h>
 
 extern "C" {
 void *ydk_ent_from_blob(const void *blob, size_t len);
@@ -24,6 +25,7 @@ int ydk_ent_bool(void *ent, const char *name);
 int ydk_ent_str(void *ent, const char *name, const char *value);
 void *ydk_ent_copy(void *ent, const char *name);
 void *ydk_ent_retain(void *ent);
+void *ydk_ent_serialize(void *dict, const void **bytes, size_t *len);
 }
 
 /* blob: CS_GenericBlob (magic と長さ、big endian) と XML。長さは blob 全体 */
@@ -97,4 +99,28 @@ ydk_ent_retain(void *ent)
 		((OSObject *)ent)->retain();
 	}
 	return ent;
+}
+
+/*
+ * 権限の辞書を OSSerialize の binary の形にする (本物の Quarantine.kext の entitlements_serialize と同じ)。返したものを呼んだ側が
+ * osobject_release するまで bytes が使える。空か作れなければ NULL
+ */
+void *
+ydk_ent_serialize(void *dict, const void **bytes, size_t *len)
+{
+	OSDictionary *d = OSDynamicCast(OSDictionary, (OSObject *)dict);
+	if (d == nullptr || d->getCount() == 0) {
+		return nullptr;
+	}
+	OSSerialize *s = OSSerialize::binaryWithCapacity(0x80);
+	if (s == nullptr) {
+		return nullptr;
+	}
+	if (!d->serialize(s)) {
+		s->release();
+		return nullptr;
+	}
+	*bytes = s->text();
+	*len = s->getLength();
+	return s;
 }

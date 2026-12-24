@@ -33,6 +33,7 @@ FIX_REBASE, FIX_BIND, FIX_BIND_ALT = 0, 1, 2  # FIX_BIND_ALT: 候補の取り込
 DESC_MAGIC = 0x4B343641  # 'A64K'
 DESC_VERSION = 2
 DESC_SIZE = 192
+AOT_MAGIC = 0x31544F414B343641  # 'A64KAOT1'
 KMOD_SIZE = 196  # kmod_info_t (#pragma pack(4))
 KMOD_START, KMOD_STOP = 0xB4, 0xBC
 
@@ -974,12 +975,15 @@ def build_vt(img, vt, deps=()):
 
 # ---------- 外枠 (x86_64 の MH_OBJECT) ----------
 
-def write_wrapper(img, bid, ver, out_exe, vtblob=b""):
+def write_wrapper(img, bid, ver, out_exe, vtblob=b"", aot=b""):
     # kext ごとに必ずある記号 (kmod_info と libkmod の入口) は書き出さない (二つ目の arm64 の kext で重なる)
     boiler = {"_kmod_info", "__realmain", "__antimain", "__kext_apple_cc", "__start", "__stop", "___dso_handle"}
     exps = sorted({n: o for o, n in img.exports if n not in boiler}.items(), key=lambda x: x[0])
     exps = [(o, n) for n, o in exps]
-    und0 = 1 + len(exps)  # 記号の表: 0 番が _kmod_info、続いて書き出す記号、その後が未定義
+    # C の名前は、x86_64 の kext も結べるようにそのままの名前でも出す (呼ぶと image への実行のフォルトで変換器に入る)。C++ の名前は、kxld が
+    # x86_64 の vtable と扱うので出さない
+    plain = [(o, n) for o, n in exps if not n.startswith("__Z")]
+    und0 = 1 + len(exps) + len(plain)  # 記号の表: 0 番が _kmod_info、続いて書き出す記号、その後が未定義
     names = []  # x86_64 の未定義の記号
     ydk = ["_ydk_a64k_start", "_ydk_a64k_stop", "_ydk_a64k_init", "_ydk_a64k_fini"]
     unres = img.imp("_gOSKextUnresolved")
@@ -1018,6 +1022,9 @@ def write_wrapper(img, bid, ver, out_exe, vtblob=b""):
         ("__DATA", "__mod_term_func", bytearray(8), 3, 0xA),
         ("__DATA", "__a64k_vt", bytearray(vtblob), 3, 0),
     ]
+    if aot:  # 先に訳したもの (tools/a64kaot.py)。desc のすぐ後ろに印と番地を置く (無い外枠では、そこはページの余りの 0)
+        secs.append(("__TEXT", "__a64k_aot", bytearray(aot), 12, 0x80000400))
+        secs[1][2].extend(bytes(24))
     addr, a = [], 0
     for s in secs:
         a = align(a, 1 << s[3])
@@ -1059,6 +1066,10 @@ def write_wrapper(img, bid, ver, out_exe, vtblob=b""):
         ptr(1, d + 120, 8, 0)  # C++ の vtable の表 (build_vt)
     struct.pack_into("<QQ", data, d + 80, none if img.start is None else img.start, none if img.stop is None else img.stop)
     data[d + 128:d + 128 + 63] = bid.encode()[:63].ljust(63, b"\0")
+    if aot:
+        struct.pack_into("<Q", data, d + DESC_SIZE, AOT_MAGIC)
+        ptr(1, d + DESC_SIZE + 8, 9, 0)
+        struct.pack_into("<Q", data, d + DESC_SIZE + 16, len(aot))
     # 取り込みの欄
     for i, n in enumerate(img.imports):
         relocs[3].append((8 * i, und0 + names.index(n), 0, 3, 1, 0))
@@ -1077,6 +1088,8 @@ def write_wrapper(img, bid, ver, out_exe, vtblob=b""):
     # 扱わないよう、_a64k. を付ける。取り込む側の外枠も同じ名前で取り込む (--arm-dep)
     for off, n in exps:
         syms.append(struct.pack("<IBBHQ", s_("_a64k." + n), 0x0F, 3, 0, addr[2] + off))
+    for off, n in plain:
+        syms.append(struct.pack("<IBBHQ", s_(n), 0x0F, 3, 0, addr[2] + off))
     for n in names:
         weak = n not in ydk and n != "_gOSKextUnresolved"
         syms.append(struct.pack("<IBBHQ", s_(n), 0x01, 0, 0x40 if weak else 0, 0))
@@ -1188,6 +1201,7 @@ def main():
     ap.add_argument("--drop-lib", action="append", default=[], help="OSBundleLibraries から外す依存 (x86_64 に無い kext。何度でも)")
     ap.add_argument("--arm-dep", action="append", default=[], help="依存する arm64 の kext の外枠 (この道具が作ったもの。何度でも)")
     ap.add_argument("--add-lib", action="append", default=[], help="OSBundleLibraries に足す依存 (bundle id=版。Graft などが実行時に結んでいた kext を、kxld に解かせる)")
+    ap.add_argument("--aot", action="store_true", help="arm64 のコードを先に x86_64 に訳して一緒に入れる (tools/a64kaot.py。clang が要る)")
     ap.add_argument("kext", nargs="?")
     a = ap.parse_args()
     if a.O:
@@ -1254,7 +1268,8 @@ def main():
         plistlib.dump(pl, f)
     find_sret(img)
     vtblob, info = b"", []
-    if any(n.startswith("__ZTV") for _, n in img.syms) or any(n.startswith("__ZTV") for n in img.imports):
+    # 自分のクラスを持たない kext (Sandbox など) も、カーネルの C++ のオブジェクト (OSString、OSDictionary など) の仮想関数を呼ぶ
+    if any(n.startswith("__ZTV") for _, n in img.syms) or any(n.startswith("__Z") for n in img.imports):
         if not a.vt:
             die("C++ の kext には --vt (tools/a64vtables.py の表) が要る")
         with open(a.vt) as f:
@@ -1269,7 +1284,14 @@ def main():
                 ren += 1
     if deps:
         print("a64kext: 依存する arm64 の kext %s から取り込む記号 %d" % (" ".join(d[0] for d in deps), ren))
-    write_wrapper(img, bid, ver, os.path.join(a.o, "Contents", "MacOS", exe), vtblob)
+    aot = b""
+    if a.aot:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import a64kaot
+        starts = [o for o, _ in img.syms] + [f[3] for f in img.fix if f[1] == FIX_REBASE]
+        aot, ni, nf, ne = a64kaot.translate(img.data, img.code + img.stubs, starts)
+        print("a64kext: 先に訳した命令 %d (関数 %d、入口 %d)、%d バイト" % (ni, nf, ne, len(aot)))
+    write_wrapper(img, bid, ver, os.path.join(a.o, "Contents", "MacOS", exe), vtblob, aot)
     nb = sum(1 for f in img.fix if f[1] == FIX_BIND)
     print("a64kext: %s (%s) image %#x、直し %d (bind %d)、取り込み %d、初期化 %d、後始末 %d" %
           (a.o, bid, len(img.data), len(img.fix), nb, len(img.imports), len(img.inits), len(img.terms)))

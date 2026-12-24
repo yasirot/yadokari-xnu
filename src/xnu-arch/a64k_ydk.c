@@ -23,6 +23,8 @@
 #include <kern/debug.h>
 #include <kern/cpu_data.h>
 #include <i386/machine_routines.h>
+#include <i386/tsc.h>
+#include <pexpert/pexpert.h>
 #include <i386/pmap.h>
 #include <i386/pmap_internal.h>
 #include <ydk_xnu/window.h>
@@ -65,6 +67,20 @@ struct a64k_desc {
 };
 _Static_assert(sizeof(struct a64k_desc) == 192, "a64k_desc");
 
+/*
+ * 先に訳した x86_64 のコード (tools/a64kaot.py。desc のすぐ後ろに置く。無い外枠では、そこは image の前のページの余りの 0)。
+ * run は c->pc から、訳した所を出るか訳せない命令に来るまで動かして、c->pc を次に置いて戻る。起動の引数 ydk_a64k_aot=0 で使わない
+ */
+struct a64k_aot_ops {
+	enum a64_stop (*simd)(struct a64_cpu *c, uint32_t i);
+	void (*bad_addr)(uint64_t va);
+};
+typedef void (*a64k_aot_run)(struct a64_cpu *c, uint64_t img, const struct a64k_aot_ops *o);
+struct a64k_aot {
+	uint64_t magic, run, size;
+};
+#define A64K_AOT_MAGIC 0x31544F414B343641ull
+
 struct a64k_fix {
 	uint32_t off, kind, idx, pad;
 	int64_t val;
@@ -74,6 +90,7 @@ struct a64k_fix {
 static struct {
 	uint64_t lo, hi;
 	struct a64k_desc *d;
+	a64k_aot_run aot;
 } a64k_imgs[A64K_IMAGES];
 /* ホスト (ydkd-xnu) が読む同じ範囲 ([lo, hi) の組)。この中の実行のフォルトだけをカーネルに渡す (trap_ydk.c が入口へ回す) */
 __attribute__((visibility("default"), used)) volatile uint64_t ydk_a64k_ranges[2 * A64K_IMAGES];
@@ -87,7 +104,7 @@ static const struct {
 	int8_t valist; /* va_list を受けるなら、その引数の位置 */
 } a64k_known[] = {
 	{"_IOLog", 1, -1}, {"_printf", 1, -1}, {"_kprintf", 1, -1}, {"_snprintf", 3, -1}, {"_scnprintf", 3, -1},
-	{"_sprintf", 2, -1}, {"_panic", 1, -1}, {"_sscanf", 2, -1}, {"_os_log_internal", 4, -1},
+	{"_sprintf", 2, -1}, {"_panic", 1, -1}, {"_sscanf", 2, -1}, {"__os_log_internal", 4, -1}, {"_sbuf_printf", 2, -1},
 	{"_IOLogv", -1, 1}, {"_vprintf", -1, 1}, {"_vsnprintf", -1, 3}, {"_vscnprintf", -1, 3}, {"_os_log_with_args", -1, 3},
 };
 /*
@@ -153,6 +170,26 @@ a64k_in_arm(uint64_t pc, struct a64k_desc **dp)
 				*dp = a64k_imgs[i].d;
 			return true;
 		}
+	}
+	return false;
+}
+
+/* pc を先に訳したもので動かす。1 命令も進まなければ false (呼ぶ側がインタプリタで 1 命令解く) */
+void a64k_bad_addr(uint64_t va);
+static bool
+a64k_aot_go(struct a64_cpu *c)
+{
+	static struct a64k_aot_ops ops;
+	uint64_t pc = c->pc;
+	for (int i = 0; i < A64K_IMAGES; i++) {
+		if (pc < a64k_imgs[i].lo || pc >= a64k_imgs[i].hi)
+			continue;
+		if (a64k_imgs[i].aot == NULL)
+			return false;
+		ops.simd = a64_simd;
+		ops.bad_addr = a64k_bad_addr;
+		a64k_imgs[i].aot(c, a64k_imgs[i].lo, &ops);
+		return c->pc != pc;
 	}
 	return false;
 }
@@ -270,6 +307,78 @@ a64k_bad_addr(uint64_t va)
 }
 
 /*
+ * 測り (起動の引数 ydk_a64k_stat=1 の時だけ): x86_64 から呼ばれた arm64 の関数ごとに、回数、解いた命令、かかった時間 (TSC)、
+ * うち x86_64 の関数へ出ていた時間。kern.ydk_a64k_stat (a64k_sysctl_ydk.c) で読むと、多い順に出して 0 に戻す
+ */
+#define A64K_STATS 128
+static struct a64k_stat {
+	uint64_t pc, n, insn, tsc, xn, xtsc;
+} a64k_stats[A64K_STATS];
+static int a64k_stat_on = -1;
+/* ydk_a64k_stat=2: 解いた命令の場所ごとの数も (最初に読み込んだ image を 64 バイトずつ) */
+#define A64K_HOT (0x200000 / 64)
+static uint32_t a64k_hot[A64K_HOT];
+static inline uint64_t
+a64k_tsc(void)
+{
+	uint32_t lo, hi;
+	__asm__ volatile ("rdtsc" : "=a" (lo), "=d" (hi));
+	return ((uint64_t)hi << 32) | lo;
+}
+static void
+a64k_stat_add(uint64_t pc, uint64_t insn, uint64_t tsc, uint64_t xn, uint64_t xtsc)
+{
+	for (uint32_t i = 0, h = (uint32_t)(pc >> 2) * 0x9E3779B1u >> 25; i < A64K_STATS; i++) {
+		struct a64k_stat *s = &a64k_stats[(h + i) % A64K_STATS];
+		uint64_t old = 0;
+		if (s->pc != pc && !__atomic_compare_exchange_n(&s->pc, &old, pc, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && old != pc)
+			continue;
+		__atomic_fetch_add(&s->n, 1, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&s->insn, insn, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&s->tsc, tsc, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&s->xn, xn, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&s->xtsc, xtsc, __ATOMIC_RELAXED);
+		return;
+	}
+}
+int ydk_a64k_stat_dump(void);
+int
+ydk_a64k_stat_dump(void)
+{
+	uint64_t mhz = tscFreq / 1000000, tn = 0, ti = 0, tt = 0, tx = 0;
+	if (a64k_stat_on <= 0 || mhz == 0)
+		return 0;
+	for (int k = 0; a64k_stat_on == 2 && k < 40; k++) {
+		uint32_t m = 0;
+		for (uint32_t i = 1; i < A64K_HOT; i++)
+			m = a64k_hot[i] > a64k_hot[m] ? i : m;
+		if (a64k_hot[m] == 0)
+			break;
+		kprintf("ydk_a64k_hot: image+%#x %u\n", m * 64, a64k_hot[m]);
+		a64k_hot[m] = 0;
+	}
+	memset(a64k_hot, 0, sizeof a64k_hot);
+	for (int k = 0; k < A64K_STATS; k++) {
+		struct a64k_stat *b = NULL;
+		for (int i = 0; i < A64K_STATS; i++) {
+			if (a64k_stats[i].n != 0 && (b == NULL || a64k_stats[i].tsc > b->tsc))
+				b = &a64k_stats[i];
+		}
+		if (b == NULL)
+			break;
+		struct a64k_desc *d = NULL;
+		(void)a64k_in_arm(b->pc, &d);
+		if (k < 24)
+			kprintf("ydk_a64k_stat: image+%#llx 回数 %llu、1 回あたり 命令 %llu、%llu ns (うち x86_64 の関数 %llu 回 %llu ns)\n",
+			    d ? b->pc - d->img : b->pc, b->n, b->insn / b->n, b->tsc * 1000 / mhz / b->n, b->xn / b->n, b->xtsc * 1000 / mhz / b->n);
+		tn += b->n, ti += b->insn, tt += b->tsc, tx += b->xtsc;
+		b->n = b->insn = b->tsc = b->xn = b->xtsc = 0;
+	}
+	kprintf("ydk_a64k_stat: 合計 回数 %llu、命令 %llu、%llu us (うち x86_64 の関数 %llu us)\n", tn, ti, tt / mhz, tx / mhz);
+	return 1;
+}
+
+/*
  * x86_64 から arm64 の関数 pc を呼ぶ。引数は args (x0〜x7 に) と、stk (9 番目からの引数。arm64 のスタックの頭に並べる)。
  * 戻り値は x0 と x1。止まったら false
  */
@@ -277,6 +386,12 @@ static bool
 a64k_run2(uint64_t pc, const uint64_t *args, int nargs, const uint64_t *stk, int nstk, uint64_t *ret, uint64_t *ret1)
 {
 	size_t sz = A64K_RUNSZ;
+	if (a64k_stat_on < 0) {
+		int v = 0;
+		a64k_stat_on = PE_parse_boot_argn("ydk_a64k_stat", &v, sizeof(v)) && v > 0 ? v : 0;
+	}
+	const int stat = a64k_stat_on;
+	uint64_t t0 = stat ? a64k_tsc() : 0, ninsn = 0, xn = 0, xtsc = 0;
 	/*
 	 * 割り込みの中や先取りを止めた所 (割り込みの filter、タイマーなどのコールバック) からも来る。そこでは確保できないので、
 	 * 読み込みの時に用意した控えから取る
@@ -284,7 +399,11 @@ a64k_run2(uint64_t pc, const uint64_t *args, int nargs, const uint64_t *stk, int
 	bool wait = ml_get_interrupts_enabled() && get_preemption_level() == 0;
 	int slot = -1;
 	uint8_t *mem = NULL;
-	int fast = ydk_a64_fast_on();
+	/* 先に訳したコードなら、作業の場所の用意のほうが高くつく: 控えを使い回し、確保する時も arm64 のスタックは 0 にしない */
+	bool aot = false;
+	for (int i = 0; i < A64K_IMAGES && !aot; i++)
+		aot = pc >= a64k_imgs[i].lo && pc < a64k_imgs[i].hi && a64k_imgs[i].aot != NULL;
+	int fast = aot || ydk_a64_fast_on();
 	if (!wait || fast) {
 		int lim = wait ? A64K_POOL_WAIT : A64K_POOL;
 		for (int i = 0; i < lim && mem == NULL; i++) {
@@ -334,11 +453,19 @@ a64k_run2(uint64_t pc, const uint64_t *args, int nargs, const uint64_t *stk, int
 			a64k_missing(c->pc, "呼んだ");
 		if (!a64k_in_arm(c->pc, NULL)) {
 			uint64_t fn = c->pc;
+			uint64_t x0 = stat ? a64k_tsc() : 0;
 			a64k_call_x86(c, fn);
+			if (stat)
+				xn++, xtsc += a64k_tsc() - x0;
 			c->pc = c->x[30];
 			continue;
 		}
 		a64k_cur[cpu_number() & 63] = c;
+		if (stat != 2 && a64k_aot_go(c)) /* 数えるのはインタプリタで解いた命令だけになる */
+			continue;
+		ninsn++;
+		if (__builtin_expect(stat == 2, 0) && a64k_imgs[0].lo <= c->pc && c->pc - a64k_imgs[0].lo < A64K_HOT * 64)
+			a64k_hot[(c->pc - a64k_imgs[0].lo) / 64]++;
 		enum a64_stop r = a64_step(c);
 		if (r != A64_OK) {
 			a64k_stopped(c, r);
@@ -354,6 +481,8 @@ a64k_run2(uint64_t pc, const uint64_t *args, int nargs, const uint64_t *stk, int
 		__atomic_fetch_and(&a64k_pool_used, ~(1u << slot), __ATOMIC_RELEASE);
 	else
 		kfree_data(mem, sz);
+	if (stat)
+		a64k_stat_add(pc, ninsn, a64k_tsc() - t0, xn, xtsc);
 	return ok;
 }
 
@@ -465,6 +594,44 @@ ydk_a64k_x86_entry(void)
                 "leave\n\t"
                 "retq\n\t");
 }
+
+/*
+ * 直通の入口: x86_64 が何度も呼ぶ arm64 の関数 (MAC のフック) を、実行のフォルト (1 回 1〜2 µs) を通らずに呼べるようにする。
+ * カーネルの中に決まった数の小さな入口を並べておき、番号で行き先の表を引いて ydk_a64k_x86_entry へ飛ぶ
+ */
+#define A64K_THUNKS 1024
+__attribute__((used)) uint64_t a64k_thunk_to[A64K_THUNKS];
+static uint32_t a64k_nthunk;
+extern char a64k_thunks[];
+__asm__ (".text\n\t.p2align 4\n\t.globl _a64k_thunks\n_a64k_thunks:\n\t.set Lydk_thunk_i, 0\n\t.rept 1024\n\t.p2align 4, 0xcc\n\t"
+    "movl $Lydk_thunk_i, %r11d\n\tjmp _a64k_thunk_go\n\t.set Lydk_thunk_i, Lydk_thunk_i + 1\n\t.endr\n\t"
+    ".p2align 4\n\t.globl _a64k_thunk_go\n_a64k_thunk_go:\n\tleaq _a64k_thunk_to(%rip), %r10\n\t"
+    "movq (%r10,%r11,8), %r11\n\tjmp _ydk_a64k_x86_entry\n\t");
+
+/* arm64 の関数 fn の直通の入口。もう無ければ fn のまま (フォルトで入る) */
+static uint64_t
+a64k_thunk(uint64_t fn)
+{
+	uint32_t n = __atomic_load_n(&a64k_nthunk, __ATOMIC_RELAXED);
+	for (uint32_t i = 0; i < n && i < A64K_THUNKS; i++) {
+		if (a64k_thunk_to[i] == fn)
+			return A64K_VA(a64k_thunks) + 16ull * i;
+	}
+	n = __atomic_fetch_add(&a64k_nthunk, 1, __ATOMIC_RELAXED);
+	if (n >= A64K_THUNKS)
+		return fn;
+	a64k_thunk_to[n] = fn;
+	return A64K_VA(a64k_thunks) + 16ull * n;
+}
+
+/* arm64 の関数なら直通の入口、違えばそのまま。登録の関数は a64k_sysctl_ydk.c (BSD の見出しが要る) */
+uint64_t ydk_a64k_thunk_for(uint64_t fn);
+uint64_t
+ydk_a64k_thunk_for(uint64_t fn)
+{
+	return fn != 0 && a64k_in_arm(fn, NULL) ? a64k_thunk(fn) : fn;
+}
+extern int ydk_a64k_mac_policy_register(void *mpc, void *handlep, void *xd);
 
 /*
  * ---------- C++ の vtable (段 K3) ----------
@@ -737,6 +904,40 @@ a64k_no_armfunction(void)
 	return 0;
 }
 
+/*
+ * arm64 のカーネルと kext だけが書き出している関数 (27 の Sandbox.kext などが使う)。x86_64 のカーネルの中の同じ働きの関数に渡す
+ * - proc_getcdhash: カーネルにあるが、Private.arm64.exports だけにある
+ * - amfi_is_cdhash_in_trust_cache(cdhash, all): arm64 の AMFI にある。all が 0 なら静的な trust cache だけ、1 なら後から
+ *   読み込んだもの (loadable と MobileAsset) も見る (27 の AMFI の本体と同じ順)
+ * - task_get_sanitizer_config: 27 のカーネルの関数。26 にその設定は無いので、何も有効でない (0) と答える
+ * - vnodeop_desc_name: 27 のカーネルの関数。vnode の操作の名前
+ */
+extern int proc_getcdhash(void *p, unsigned char *cdhash);
+extern kern_return_t query_trust_cache(uint32_t type, const uint8_t *cdhash, void *token);
+
+static uint64_t
+a64k_cdhash_in_trust_cache(const uint8_t *cdhash, uint64_t all)
+{
+	uint64_t token[8];
+	for (uint32_t type = 1; type <= ((all & 1) ? 3u : 1u); type++) { /* kTCQueryTypeStatic、Loadable、MobileAssetCode */
+		if (query_trust_cache(type, cdhash, token) == KERN_SUCCESS)
+			return 1;
+	}
+	return 0;
+}
+
+static uint64_t
+a64k_no_sanitizer_config(void)
+{
+	return 0;
+}
+
+static uint64_t
+a64k_vnodeop_desc_name(const uint8_t *desc)
+{
+	return desc != NULL ? *(const uint64_t *)(const void *)(desc + 8) : A64K_VA("?"); /* struct vnodeop_desc の vdesc_name */
+}
+
 static void
 a64k_shims(struct a64k_desc *d)
 {
@@ -756,6 +957,16 @@ a64k_shims(struct a64k_desc *d)
 			d->imp[i] = A64K_VA(a64k_ptmf2ptf);
 		else if (strncmp(n, "__ZN16AppleARMFunction12withProvider", 36) == 0)
 			d->imp[i] = A64K_VA(a64k_no_armfunction);
+		else if (strcmp(n, "_mac_policy_register") == 0)
+			d->imp[i] = A64K_VA(ydk_a64k_mac_policy_register);
+		else if (strcmp(n, "_proc_getcdhash") == 0)
+			d->imp[i] = A64K_VA(proc_getcdhash);
+		else if (strcmp(n, "_amfi_is_cdhash_in_trust_cache") == 0)
+			d->imp[i] = A64K_VA(a64k_cdhash_in_trust_cache);
+		else if (strcmp(n, "_task_get_sanitizer_config") == 0)
+			d->imp[i] = A64K_VA(a64k_no_sanitizer_config);
+		else if (strcmp(n, "_vnodeop_desc_name") == 0)
+			d->imp[i] = A64K_VA(a64k_vnodeop_desc_name);
 	}
 }
 
@@ -783,6 +994,12 @@ ydk_a64k_init(struct a64k_desc *d)
 			slot = i;
 	}
 	if (slot >= 0) {
+		const struct a64k_aot *ao = (const struct a64k_aot *)(const void *)(d + 1);
+		int use = 1;
+		(void)PE_parse_boot_argn("ydk_a64k_aot", &use, sizeof(use));
+		a64k_imgs[slot].aot = ao->magic == A64K_AOT_MAGIC && use ? (a64k_aot_run)(uintptr_t)ao->run : NULL;
+		if (a64k_imgs[slot].aot != NULL)
+			kprintf("ydk_a64k: %s: 先に訳したコード %llu バイトを使う\n", d->name, ao->size);
 		a64k_imgs[slot].d = d;
 		a64k_imgs[slot].lo = d->img;
 		a64k_imgs[slot].hi = d->img + d->img_size;
@@ -801,7 +1018,7 @@ ydk_a64k_init(struct a64k_desc *d)
 	unsigned missing = 0;
 	for (uint32_t i = 0; i < d->nimp; i++) {
 		if (unres && d->imp[i] == unres) {
-			if (missing++ < 16)
+			if (strncmp(a64k_import_name(d, i), "__ZTV", 5) != 0 && missing++ < 16)
 				kprintf("ydk_a64k: %s: カーネルに無い記号 %s\n", d->name, a64k_import_name(d, i));
 		}
 	}

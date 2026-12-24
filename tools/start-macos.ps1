@@ -10,6 +10,8 @@
 #   -PrintArgs と合わせると、起こさずに行を見られる
 #   27 以上は、変換した共有キャッシュ (tools\aea\ipsw-aot.ps1) があれば全部のプロセスで 1 つ使う (メモリが減る)。落ち方が残っているので
 #   (decisions-2026-12-22 の 5)、おかしければ -NoShareAot で切る
+#   -Es: 本物の EndpointSecurity.kext (27 の x86_64) も載せる。無いと xprotectd と endpointsecurityd が終わっては起き直し続ける
+#   -Fp: 本物の FairPlayIOKit.kext (27 の arm64e) も載せる。無いと lskdd が終わっては起き直し続ける
 # イメージは -Image、無ければ download\macos-image.txt の 1 行目、それも無ければ download\work\target.img。NVRAM は -Nvram、
 # 無ければ <イメージ>.nvram (既定のイメージで download\work\nvram-stage3.bin があればそれ。前からの形)。
 # 音は既定で鳴る (一式に audio-kexts、download\work に kdk26-audio がある時)。-NoAudio で切る。-Mic: Windows のマイクをゲストに見せる (既定は見せない)
@@ -22,7 +24,7 @@ param([string]$Image = '', [string]$Nvram = '', [int]$Cpus = 0, [int]$Mem = 0, [
 	[string]$BootArgs = '', [switch]$NoRestart, [switch]$NoClipboard, [switch]$RealGraft, [switch]$FakeGraft, [switch]$RealAmfi, [switch]$FakeAmfi,
 	[switch]$RealSandbox, [switch]$FakeSandbox, [string]$Share = '', [string]$ShareName = '', [switch]$ShareWrite, [switch]$ShareDrives,
 	[string]$ShareDrivesSkip = '', [string]$ShareDrivesWrite = '', [switch]$ShareLocal, [switch]$ShareNetwork, [switch]$PrintArgs,
-	[switch]$Launcher, [switch]$Arm64, [switch]$Arm64Full, [string]$Ipsw = '', [switch]$NoShareAot, [switch]$NoShadow,
+	[switch]$Launcher, [switch]$Arm64, [switch]$Arm64Full, [string]$Ipsw = '', [switch]$NoShareAot, [switch]$NoShadow, [switch]$Es, [switch]$Fp,
 	[switch]$NoAudio, [switch]$Mic)
 # -RealGraft、-RealAmfi、-RealSandbox、-ShareLocal は前の呼び方のために受けるだけ (今は既定)
 $ErrorActionPreference = 'Stop'
@@ -76,6 +78,32 @@ function Edit-GuestLine([string]$line) {
 	if ($ipswPlan.KextDir) {
 		if ($line -notmatch ' --fb=') { throw "ydkd-xnu の行に --fb が無い: $line" }
 		$line = $line.Replace(' --fb=', " --kextdir=$($ipswPlan.KextDir) --fb=")
+	}
+	# 本物の Sandbox で起こす時、27 の決まりは 26 の Sandbox.kext が断るので、27.3 のもの (arm64e を a64k で。tests/a64/kext/sbx27.sh) に替える
+	$sb = Join-Path (Get-Location) 'download\work\kdk26-sbx'
+	if ($ipswPlan.Kernel -and $line.Contains("--kextdir=$sb ")) {
+		$sb27 = Join-Path (Get-Location) 'build\a64\kext27'
+		foreach ($k in 'Sandbox.kext', 'AppleMatch.kext') { if (-not (Test-Path (Join-Path $sb27 $k))) { throw "-Ipsw: $sb27 に $k が無い (tests/a64/kext/sbx27.sh で作る)" } }
+		$line = $line.Replace("--kextdir=$sb ", "--kextdir=$sb27 ")
+		if ($Fp) {
+			# 27 の本物の FairPlayIOKit.kext (arm64e。a64k で包んだもの)。27 の lskdd が起きてすぐに探し、無いと exit 92 で終わる
+			$fpd = Join-Path (Get-Location) 'build\a64\kext27fp'
+			if (-not (Test-Path (Join-Path $fpd 'FairPlayIOKit.kext'))) { throw "-Fp: $fpd に FairPlayIOKit.kext が無い (KDK 26C5047e から取り出して tools/a64kext.py で包む)" }
+			$line = $line.Replace(' --fb=', " --kextdir=$fpd --fb=")
+		}
+		if ($Es) {
+			# AMFI と Quarantine の関数を使うので、本物の Sandbox の一式がある時だけ
+			$esd = Join-Path (Get-Location) 'download\work\kdk27-es\System\Library\Extensions'
+			if (-not (Test-Path (Join-Path $esd 'EndpointSecurity.kext'))) { throw "-Es: $esd に EndpointSecurity.kext が無い (KDK 26C5047e から tools/kdkextract.py で取り出す)" }
+			$line = $line.Replace(' --fb=', " --kextdir=$esd --fb=")
+			# 27 の kext の使う関数 (csblob_get_cdhash_with_length など) は、play-a64 の公開の一覧にまだ無い。build\xnu.dylib と対の build\xnu-kexts を使う
+			$xk = Join-Path (Get-Location) 'build\play-a64\xnu-kexts'; $xkn = Join-Path (Get-Location) 'build\xnu-kexts'
+			if (-not $line.Contains("--kextdir=$xk ")) { throw "ydkd-xnu の行に --kextdir=$xk が無い: $line" }
+			if (-not (Select-String -Path "$xkn\System.kext\PlugIns\*\*" -Pattern '_csblob_get_cdhash_with_length' -List)) { throw "-Es: $xkn の公開の一覧が古い (パッチ 0067 の版のカーネルと一緒に入れ替える)" }
+			$line = $line.Replace("--kextdir=$xk ", "--kextdir=$xkn ")
+		}
+	} elseif ($Es -or $Fp) {
+		throw '-Es と -Fp は、27 を本物の Sandbox で起こす時だけ (NVRAM に AMFITrustedKeys が要る)'
 	}
 	if ($ipswPlan.Kernel) {
 		$old = Join-Path (Get-Location) 'build\play-a64\xnu.dylib'

@@ -78,6 +78,8 @@ def main():
     ydkunsup = os.path.join(work, "YDK-Unsupported.exports")
     with open(ydkunsup, "w") as f:
         f.write("__ZN9IODTNVRAM10getVarDictER11OSSharedPtrI12OSDictionaryE\n__ZN9IODTNVRAM6reloadEv\n")
+        # macOS 27 の EndpointSecurity.kext (x86_64) が引き、26 の config/*.exports に無いもの (初めの 1 つは src/xnu-arch/macf_ydk.c)
+        f.write("_csblob_get_cdhash_with_length\n_proc_coalitionids\n_task_coalition_role_for_type\n_ml_stack_remaining\n")
     # com.apple.kpi.dsep: 公開の XNU に無い KPI (本物の Mac の System.kext には Dsep.kext がある)。KDK の
     # AppleFSCompressionTypeZlib / Dataless (APFS の透過圧縮を開く。製品の BaseSystem は圧縮されている) が依存し、
     # ほかの依存 (bsd、iokit、libkern、private、unsupported) に無い記号はこの 2 つだけ。Unsupported.kext の形で作る

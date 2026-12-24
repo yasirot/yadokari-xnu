@@ -1,0 +1,256 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0065] kern: answer pipe2 and dup3 of macOS 27 for arm64 programs
+
+macOS 27 added system calls that xnu-12377.121.6 does not have; its table sends
+them to nosys, which raises SIGSYS. libcurl of 27.3 calls pipe2 (148) for every
+transfer, so curl died with "Bad system call". Of the eight new stubs in
+libsystem_kernel, the libraries of the 27.3 shared cache use only pipe2
+(libcurl, libswiftSystem) and dup3 (libswiftSystem).
+
+nosys asks the arch layer first (ydk_a64_newcall), which answers for arm64
+programs only. System calls the table knows do not go through here, and x86_64
+programs still get SIGSYS. The two calls cannot live in the arch layer:
+pipeops, pipepair_alloc and finishdup are static, and the close-on-exec and
+close-on-fork flags must be set before the descriptors become visible.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-24.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/subr_xxx.c
++++ b/bsd/kern/subr_xxx.c
+@@ -180,6 +180,18 @@
+ int
+ nosys(__unused struct proc *p, __unused struct nosys_args *args, __unused int32_t *retval)
+ {
++#if defined(YDK_XNU_USER)
++	/*
++	 * yadokari-xnu (patch 0065): arm64 programs of macOS 27 use system calls
++	 * this kernel does not have. The arch layer answers those it knows
++	 * (ydk_a64_newcall); -1 means the call is unknown there too.
++	 */
++	extern int ydk_a64_newcall(struct proc *p, int32_t *retval);
++	int ydk_error = ydk_a64_newcall(p, retval);
++	if (ydk_error >= 0) {
++		return ydk_error;
++	}
++#endif
+ 	if (send_sigsys) {
+ 		psignal_uthread(current_thread(), SIGSYS);
+ 	}
+--- a/bsd/kern/sys_pipe.c
++++ b/bsd/kern/sys_pipe.c
+@@ -452,6 +452,88 @@
+ 	return error;
+ }
+ 
++#if defined(YDK_XNU_USER)
++/*
++ * yadokari-xnu (patch 0065): pipe2 of macOS 27 (system call 148), for arm64
++ * programs only (ydk_a64_newcall). pipe() above with the flags set before the
++ * descriptors become visible, so that a fork or an exec in another thread
++ * cannot see them without the flags.
++ */
++int ydk_pipe2(proc_t p, int flags, int32_t *retval);
++int
++ydk_pipe2(proc_t p, int flags, int32_t *retval)
++{
++	struct fileproc *rf, *wf;
++	struct pipe *rpipe, *wpipe;
++	int error;
++	fileproc_flags_t fp_flags = ((flags & O_CLOEXEC) ? FP_CLOEXEC : 0) |
++	    ((flags & O_CLOFORK) ? FP_CLOFORK : 0);
++	int nonblock = (flags & O_NONBLOCK) ? FNONBLOCK : 0;
++
++	if (flags & ~(O_CLOEXEC | O_CLOFORK | O_NONBLOCK)) {
++		return EINVAL;
++	}
++
++	error = pipepair_alloc(&rpipe, &wpipe);
++	if (error) {
++		return error;
++	}
++
++	/*
++	 * for now we'll create half-duplex pipes(refer returns section above).
++	 * this is what we've always supported..
++	 */
++
++	error = falloc(p, &rf, &retval[0]);
++	if (error) {
++		goto freepipes;
++	}
++	rf->f_flag = FREAD | nonblock;
++	rf->fp_flags |= fp_flags;
++	rf->f_ops = &pipeops;
++	fp_set_data(rf, rpipe);
++
++	error = falloc(p, &wf, &retval[1]);
++	if (error) {
++		fp_free(p, retval[0], rf);
++		goto freepipes;
++	}
++	wf->f_flag = FWRITE | nonblock;
++	wf->fp_flags |= fp_flags;
++	wf->f_ops = &pipeops;
++	fp_set_data(wf, wpipe);
++
++	rpipe->pipe_peer = wpipe;
++	wpipe->pipe_peer = rpipe;
++
++#if CONFIG_MACF
++	/*
++	 * XXXXXXXX SHOULD NOT HOLD FILE_LOCK() XXXXXXXXXXXX
++	 *
++	 * struct pipe represents a pipe endpoint.  The MAC label is shared
++	 * between the connected endpoints.  As a result mac_pipe_label_init() and
++	 * mac_pipe_label_associate() should only be called on one of the endpoints
++	 * after they have been connected.
++	 */
++	mac_pipe_label_init(rpipe);
++	mac_pipe_label_associate(kauth_cred_get(), rpipe);
++	mac_pipe_set_label(wpipe, mac_pipe_label(rpipe));
++#endif
++	proc_fdlock_spin(p);
++	procfdtbl_releasefd(p, retval[0], NULL);
++	procfdtbl_releasefd(p, retval[1], NULL);
++	fp_drop(p, retval[0], rf, 1);
++	fp_drop(p, retval[1], wf, 1);
++	proc_fdunlock(p);
++	return 0;
++
++freepipes:
++	pipeclose(rpipe);
++	pipeclose(wpipe);
++	return error;
++}
++#endif /* YDK_XNU_USER */
++
+ int
+ pipe_stat(struct pipe *cpipe, void *ub, int isstat64)
+ {
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -2612,6 +2612,102 @@
+ 	return error;
+ }
+ 
++#if defined(YDK_XNU_USER)
++/*
++ * yadokari-xnu (patch 0065): dup3 of macOS 27 (system call 149), for arm64
++ * programs only (ydk_a64_newcall). dup2() above with the flags given to
++ * finishdup(), and EINVAL when both descriptors are the same.
++ */
++int ydk_dup3(proc_t p, int old, int new, int flags, int *retval);
++int
++ydk_dup3(proc_t p, int old, int new, int flags, int *retval)
++{
++	struct filedesc *fdp = &p->p_fd;
++	struct fileproc *fp, *nfp;
++	int i, error;
++	kauth_cred_t p_cred = current_cached_proc_cred(p);
++	fileproc_flags_t fp_flags = ((flags & O_CLOEXEC) ? FP_CLOEXEC : 0) |
++	    ((flags & O_CLOFORK) ? FP_CLOFORK : 0);
++
++	if (old == new || (flags & ~(O_CLOEXEC | O_CLOFORK))) {
++		return EINVAL;
++	}
++
++	proc_fdlock(p);
++
++startover:
++	if ((error = fp_lookup(p, old, &fp, 1))) {
++		proc_fdunlock(p);
++		return error;
++	}
++	if (fp_isguarded(fp, GUARD_DUP)) {
++		error = fp_guard_exception(p, old, fp, kGUARD_EXC_DUP);
++		(void) fp_drop(p, old, fp, 1);
++		proc_fdunlock(p);
++		return error;
++	}
++	if (new < 0 || new >= proc_limitgetcur_nofile(p)) {
++		fp_drop(p, old, fp, 1);
++		proc_fdunlock(p);
++		return EBADF;
++	}
++	if (new < 0 || new >= fdp->fd_nfiles) {
++		if ((error = fdalloc(p, new, &i))) {
++			fp_drop(p, old, fp, 1);
++			proc_fdunlock(p);
++			return error;
++		}
++		if (new != i) {
++			fdrelse(p, i);
++			goto closeit;
++		}
++	} else {
++closeit:
++		if ((fdp->fd_ofileflags[new] & UF_RESERVED) == UF_RESERVED) {
++			fp_drop(p, old, fp, 1);
++			procfdtbl_waitfd(p, new);
++#if DIAGNOSTIC
++			proc_fdlock_assert(p, LCK_MTX_ASSERT_OWNED);
++#endif
++			goto startover;
++		}
++
++		if ((nfp = fdp->fd_ofiles[new]) != NULL) {
++			if (fp_isguarded(nfp, GUARD_CLOSE)) {
++				fp_drop(p, old, fp, 1);
++				error = fp_guard_exception(p,
++				    new, nfp, kGUARD_EXC_CLOSE);
++				proc_fdunlock(p);
++				return error;
++			}
++			(void)fp_close_and_unlock(p, p_cred, new, nfp, FD_DUP2RESV);
++			proc_fdlock(p);
++			assert(fdp->fd_ofileflags[new] & UF_RESERVED);
++		} else {
++#if DIAGNOSTIC
++			if (fdp->fd_ofiles[new] != NULL) {
++				panic("dup3: no ref on fileproc %d", new);
++			}
++#endif
++			procfdtbl_reservefd(p, new);
++		}
++	}
++#if DIAGNOSTIC
++	if (fdp->fd_ofiles[new] != 0) {
++		panic("dup3: overwriting fd_ofiles with new %d", new);
++	}
++	if ((fdp->fd_ofileflags[new] & UF_RESERVED) == 0) {
++		panic("dup3: unreserved fileflags with new %d", new);
++	}
++#endif
++	error = finishdup(p, p_cred, old, new, fp_flags, retval);
++	fp_drop(p, old, fp, 1);
++	proc_fdunlock(p);
++
++	return error;
++}
++#endif /* YDK_XNU_USER */
++
+ 
+ /*
+  * fcntl

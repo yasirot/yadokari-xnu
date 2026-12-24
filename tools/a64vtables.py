@@ -218,6 +218,9 @@ def return_kinds(dsym):
         if tag == "subprogram":
             if "linkage_name" in a and "type" in a:
                 funcs.append(("_" + a["linkage_name"].strip('"'), a["type"]))
+            elif "name" in a and "type" in a and "external" in a:
+                # C の関数には linkage_name が無い (developer_mode_state など、bool を返すもの)
+                funcs.append(("_" + a["name"].strip('"'), a["type"]))
         elif tag in ("base_type", "typedef", "class_type", "structure_type", "union_type", "enumeration_type", "const_type",
                      "volatile_type", "pointer_type", "reference_type", "rvalue_reference_type", "ptr_to_member_type"):
             types[c[0]] = (tag, a.get("name", "").strip('"'), a.get("byte_size"), a.get("calling_convention"), a.get("type"),
@@ -232,7 +235,7 @@ def return_kinds(dsym):
         if cur is None:
             continue
         m = attr.match(line)
-        if m and m.group(1) in ("linkage_name", "type", "name", "byte_size", "calling_convention", "encoding"):
+        if m and m.group(1) in ("linkage_name", "type", "name", "byte_size", "calling_convention", "encoding", "external"):
             v = m.group(2)
             if m.group(1) == "type":
                 v = int(v.split()[0], 16)

@@ -1,0 +1,112 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0067] iokit, vm: more calls from a kext take an address in either form
+
+Patch 0054 explains the two forms of a kernel address and why an unmodified
+kext can hold the window form. EndpointSecurity.kext of macOS 27 (x86_64)
+allocates memory with IOMallocPageableZero(), writes to it, and passes the
+address as an integer to IOPageableMapForAddress(), which panicked with
+"address out of range" while the kext was starting.
+
+With YDK_XNU_USER defined, IOPageableMapForAddress(), and for a kernel map also
+mach_make_memory_entry_64() and vm_map_copyin(), turn the address back into the
+real form. An address in real form and every address of a user map are
+unchanged.
+
+Builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-24.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/iokit/Kernel/IOLib.cpp
++++ b/iokit/Kernel/IOLib.cpp
+@@ -48,6 +48,9 @@
+ #include <IOKit/IOMapper.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOKitDebug.h>
++#if defined(YDK_XNU_USER)
++#include <ydk_xnu/window.h>
++#endif
+ 
+ #include "IOKitKernelInternal.h"
+ 
+@@ -988,6 +991,9 @@
+ vm_map_t
+ IOPageableMapForAddress(uintptr_t address)
+ {
++#if defined(YDK_XNU_USER)
++	address = (uintptr_t)ydk_xnu_addr(address); /* yadokari-xnu (patch 0067): a kext may pass the window form */
++#endif
+ 	if (address < gIOKitPageableMap.address || address >= gIOKitPageableMap.end) {
+ 		panic("IOPageableMapForAddress: address out of range");
+ 	}
+--- a/osfmk/vm/vm_memory_entry.c
++++ b/osfmk/vm/vm_memory_entry.c
+@@ -41,6 +41,9 @@
+ #include <vm/vm_object_internal.h>
+ #include <vm/vm_iokit.h>
+ #include <vm/vm_map_lock_internal.h>
++#if defined(YDK_XNU_USER)
++#include <ydk_xnu/window.h>
++#endif
+ 
+ static void mach_memory_entry_no_senders(ipc_port_t, mach_port_mscount_t);
+ 
+@@ -66,6 +69,12 @@
+ 	ipc_port_t              *object_handle,
+ 	ipc_port_t              parent_handle)
+ {
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu (patch 0067): a kext may pass the window form of a kernel address */
++	if (target_map != VM_MAP_NULL && vm_map_pmap(target_map) == kernel_pmap) {
++		offset_u = vm_sanitize_wrap_addr(ydk_xnu_addr(VM_SANITIZE_UNSAFE_UNWRAP(offset_u)));
++	}
++#endif
+ 	return mach_make_memory_entry_internal(target_map,
+ 	           size_u,
+ 	           offset_u,
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -124,6 +124,9 @@
+ #include <vm/vm_memory_entry.h>
+ #include <vm/vm_sanitize_internal.h>
+ #include <vm/vm_reclaim_xnu.h>
++#if defined(YDK_XNU_USER)
++#include <ydk_xnu/window.h>
++#endif
+ #if HAS_MTE
+ #include <vm/vm_mteinfo_internal.h>
+ #include <arm64/mte.h>
+@@ -11181,6 +11184,12 @@
+ 	boolean_t               src_destroy,
+ 	vm_map_copy_t          *copy_result)   /* OUT */
+ {
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu (patch 0067): a kext may pass the window form of a kernel address */
++	if (src_map != VM_MAP_NULL && vm_map_pmap(src_map) == kernel_pmap) {
++		src_addr = vm_sanitize_wrap_addr(ydk_xnu_addr(VM_SANITIZE_UNSAFE_UNWRAP(src_addr)));
++	}
++#endif
+ 	return vm_map_copyin_common(src_map, src_addr, len, src_destroy,
+ 	           FALSE, copy_result, FALSE);
+ }

@@ -1380,6 +1380,37 @@ ydk_a64_mac_syscall(struct proc *p, const char *policy, int call, uint64_t arg, 
 	*err = 0;
 	return 1;
 }
+/*
+ * パッチ 0065 (subr_xxx.c の nosys) から: このカーネルの表に無いシステムコールに、arm64 のプロセスの時だけ答える。知らなければ -1 (今までどおり
+ * SIGSYS)。macOS 27 の libsystem_kernel で増えたのは pipe2 (148)、dup3 (149)、fchflagsat (214)、getumask (215)、aio_readv (246)、
+ * aio_writev (247)、fsctlat (249)、guarded_ftruncate_np (352)。27.3 の共有キャッシュの中で使うのは前の 2 つだけ (libcurl と libswiftSystem)
+ */
+int ydk_a64_newcall(struct proc *p, int32_t *retval);
+int
+ydk_a64_newcall(struct proc *p, int32_t *retval)
+{
+	extern int ydk_pipe2(struct proc *p, int flags, int32_t *retval);
+	extern int ydk_dup3(struct proc *p, int old, int new, int flags, int *retval);
+	extern x86_saved_state_t *find_user_regs(thread_t thread); /* 宣言が無いと戻り値が 32 ビットに切られる */
+	extern int proc_pid(struct proc *p);
+	if (!ydk_a64_self()) {
+		return -1;
+	}
+	const x86_saved_state64_t *ss = saved_state64(find_user_regs(current_thread()));
+	uint32_t no = (uint32_t)(ss->rax & 0xffffff);
+	switch (no) {
+	case 148: /* pipe2(fds, flags): fds には libsystem_kernel が書く (答えは pipe と同じ 2 つの番号) */
+		return ydk_pipe2(p, (int)ss->rsi, retval);
+	case 149: /* dup3(old, new, flags) */
+		return ydk_dup3(p, (int)ss->rdi, (int)ss->rsi, (int)ss->rdx, retval);
+	}
+	static int said;
+	if (said < 32) {
+		said++;
+		kprintf("ydk_a64: pid %d がこのカーネルに無いシステムコール %u を呼んだ (SIGSYS)\n", proc_pid(p), no);
+	}
+	return -1;
+}
 /* 今のプロセスが arm64 か */
 bool ydk_a64_self(void);
 bool

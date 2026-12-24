@@ -29,6 +29,11 @@
 #include <kern/mach_filter.h>
 #include <sys/sysctl.h>
 #include <security/mac_policy.h>
+#include <sys/proc_internal.h>
+#include <sys/kauth.h>
+#include <sys/priv.h>
+#include <mach/task_info.h>
+#include <libkern/crypto/sha2.h>
 
 extern void kprintf(const char *fmt, ...) __printflike(1, 2);
 extern void proc_selfname(char *buf, int size);
@@ -889,6 +894,7 @@ static mac_policy_handle_t ydk_sbx_handle;
  *            ydk_amfi_dyld_policy の印を書く (@ のパスの展開と、実行ファイル自身の dyld の変数だけ)
  *   Quarantine 87: プロセスの隔離の情報を取る。隔離されていないプロセスと同じく ENOATTR (93) を返す
  *   Quarantine 80 / 82 / 88: ファイルとマウントの隔離の情報を取る。ENOATTR (隔離されていない。ydk_qtn_syscall)
+ *   Quarantine 180 / 181 / 182: 責任者のプロセス (ARM のユーザーランドの時だけ。下の ydk_resp_get と ydk_resp_set)
  */
 static void
 ydk_macsc_log(const char *pol, int call, user_addr_t arg)
@@ -987,10 +993,369 @@ ydk_amfi_syscall(struct proc *p, int call, user_addr_t arg)
 	return ENOTSUP;
 }
 
+/*
+ * 責任者 (responsible process) の問い合わせ。180 / 181 / 182 (libquarantine の responsibility_get_* / _set_*)。tccd は許しを決める前に
+ * 必ず 182 で「この audit token のプロセスの責任者は誰か」を聞き、誤りが返ると、entitlement (com.apple.private.tcc.allow) も見ずに全部断る。
+ * 代役が ENOTSUP を返していたので、photolibraryd は自分の写真への許しを断られ、「assetsd requires TCCPhotosService access」の例外で落ちては
+ * 起き直していた (2026-12-24)。引数と答えは本物の Quarantine.kext (KDK 26 の x86_64) の _hook_policy_syscall を読んで合わせた:
+ *   180 {pid, pid の出力, uniqueid の出力, 大きさの入出力, パスの出力}
+ *   181 {対象の pid (0 は自分), 責任者の pid}: 0 は xpcproxy だけ、ほかは entitlement (...responsibility.set-arbitrary) が要る
+ *   182 {pid, pidversion, audit token の出力, 大きさの入出力, パスの出力, 責任者の identity の欄が 20 個}: tccd は責任者を聞いた後、その
+ *       responsibility_get_attribution_for_audittoken で identity も聞く。ここが誤りでも全部断る (ydk_resp_identity)
+ * 本物は責任者を cred のラベルに {pid, uniqueid} で持つ。ここでは XNU の p_responsible_pid (fork で親から引き継ぐ) を使う。本物と同じく 5 段まで
+ * たどり、記録が無いか、責任者がもう居なければ、そこまでで分かったプロセス (初めは自分) を答える。違うところ: uniqueid を持たないので、責任者が
+ * 終わった後に pid が 1 周して使い回されると取り違える。posix_spawn の disclaim (親から引き継がない印) と 183 〜 187 は入れていない
+ * (hosted path と hosted team ID は、付ける口が無いのでいつも空)。
+ * ydk_a64=1 の時だけ (ほかの起動の動きは変えない)。ydk_a64_resp=0 で前の形
+ */
+#define YDK_RESP_ARGS 25 /* 182 の引数の欄の数 (0xc8 バイト) */
+
+static bool
+ydk_resp_on(void)
+{
+	extern bool ydk_a64_on(void);
+	static int on = -1;
+	if (on < 0) {
+		int v = 1;
+		(void)PE_parse_boot_argn("ydk_a64_resp", &v, sizeof(v));
+		on = v != 0 && ydk_a64_on();
+	}
+	return on != 0;
+}
+
+/* p の責任者。参照を持って返す (呼んだ側が proc_rele)。p はもう参照を持っていること */
+static struct proc *
+ydk_resp_proc(struct proc *p)
+{
+	struct proc *cur = proc_find(proc_pid(p));
+	for (int i = 0; cur != NULL && i < 5; i++) {
+		int r = cur->p_responsible_pid;
+		if (r <= 0 || r == proc_pid(cur)) {
+			break;
+		}
+		struct proc *next = proc_find(r);
+		if (next == NULL) {
+			break;
+		}
+		proc_rele(cur);
+		cur = next;
+	}
+	return cur;
+}
+
+/* ほかの利用者のプロセスのことは、特権が無ければ答えない */
+static int
+ydk_resp_may_ask(struct proc *t)
+{
+	kauth_cred_t me = kauth_cred_get();
+	if (priv_check_cred(me, PRIV_GLOBAL_PROC_INFO, 0) == 0) {
+		return 0;
+	}
+	kauth_cred_t c = kauth_cred_proc_ref(t);
+	uid_t uid = kauth_cred_getuid(c);
+	kauth_cred_unref(&c);
+	return uid == kauth_cred_getuid(me) ? 0 : EPERM;
+}
+
+/* 文字列を 0 まで書く。usize は大きさの入出力 (番地か中身が 0 なら頼まれていない)。s が NULL なら大きさ 0 */
+static int
+ydk_resp_out_str(const char *s, user_addr_t usize, user_addr_t ubuf)
+{
+	uint64_t cap = 0, len = s != NULL ? strlen(s) + 1 : 0;
+	int e = usize != 0 ? copyin(usize, &cap, sizeof(cap)) : 0;
+	if (e != 0 || cap == 0) {
+		return e;
+	}
+	if (len > cap) {
+		return ENAMETOOLONG;
+	}
+	if (len != 0 && (e = copyout(s, ubuf, (size_t)len)) != 0) {
+		return e;
+	}
+	return copyout(&len, usize, sizeof(len));
+}
+
+static int
+ydk_resp_out(const void *v, user_addr_t to, size_t n)
+{
+	return to != 0 ? copyout(v, to, n) : 0;
+}
+
+/*
+ * 利用者の GUID。本物と同じく、root と、opendirectoryd がまだ答えられない間は uid から作る決まった形 (FFFFEEEE-DDDD-CCCC-BBBB-AAAA<uid>)。
+ * 答えられるかは、root でない cred が localaccounts (gid 61) の一員と答えが返るかで見る
+ */
+static void
+ydk_resp_guid(kauth_cred_t c, uint8_t g[16])
+{
+	static bool resolver;
+	uid_t uid = kauth_cred_getuid(c);
+	int member = 0, e = ENOENT;
+	if (uid != 0 && !resolver && kauth_cred_ismember_gid(c, 61, &member) == 0 && member) {
+		resolver = true;
+	}
+	if (uid != 0 && resolver) {
+		guid_t id;
+		for (int i = 0; i < 3 && (e = kauth_cred_uid2guid(uid, &id)) == EWOULDBLOCK; i++) {
+		}
+		if (e == 0) {
+			memcpy(g, &id, 16);
+		}
+	}
+	if (e != 0) {
+		static const uint8_t head[12] = {0xff, 0xff, 0xee, 0xee, 0xdd, 0xdd, 0xcc, 0xcc, 0xbb, 0xbb, 0xaa, 0xaa};
+		uint32_t be = htonl(uid);
+		memcpy(g, head, 12);
+		memcpy(g + 12, &be, 4);
+	}
+}
+
+static void
+ydk_resp_sha_str8(SHA256_CTX *h, const char *s)
+{
+	size_t n = s != NULL ? strlen(s) : 0;
+	uint8_t l = (uint8_t)MIN(n, 255);
+	SHA256_Update(h, &l, 1);
+	SHA256_Update(h, s, l);
+}
+
+static void
+ydk_resp_sha_str32(SHA256_CTX *h, const char *s)
+{
+	uint32_t l = s != NULL ? (uint32_t)strlen(s) : 0;
+	SHA256_Update(h, &l, 4);
+	SHA256_Update(h, s, l);
+}
+
+/*
+ * 責任者 r の identity: パス (a[3], a[4]) と、182 の a[5] から後ろ。番地が 0 の欄は書かない。欄の並びと persistent ID の作り方は
+ * 本物の _hook_policy_syscall、_identity_create_from_executable_vnode、_identity_derive_persistent_id_v0 に合わせた。
+ * 本物は identity を責任者を決めた時に作って持つ。ここでは聞かれるたびに、責任者の今の実行ファイルから作る。本物が
+ * com.apple.installer.osinstallersetupd の権限から kTCCServiceSystemPolicyAllFiles を除くのは入れていない
+ */
+static int
+ydk_resp_identity(struct proc *r, const uint64_t a[YDK_RESP_ARGS])
+{
+	extern off_t proc_getexecutableoffset(proc_t p);
+	extern void *ydk_ent_serialize(void *dict, const void **bytes, size_t *len);
+	extern void osobject_release(void *object);
+	const char *team = NULL, *sid = NULL;
+	uint64_t off = (uint64_t)proc_getexecutableoffset(r), flags = 0, plat = 0, zero = 0, fileid = 0;
+	uint32_t fsid = 0, platform = proc_platform(r), sdk = proc_sdk(r);
+	uint8_t has_vnode = 0;
+	void *ent = NULL;
+	bool wants_ident = false;
+	int e = 0;
+	for (int i = 5; i < YDK_RESP_ARGS; i++) {
+		wants_ident |= a[i] != 0;
+	}
+	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
+	if (path == NULL) {
+		return ENOMEM;
+	}
+	/* vp の参照を持つ間は、署名の blob の中の文字列 (team、sid) も使える */
+	struct vnode *vp = proc_getexecutablevnode(r);
+	if (vp != NULL) {
+		int n = MAXPATHLEN;
+		if (vn_getpath(vp, path, &n) != 0) {
+			path[0] = 0;
+		}
+	}
+	const char *spath = path[0] != 0 ? path : NULL;
+	e = ydk_resp_out_str(spath, (user_addr_t)a[3], (user_addr_t)a[4]);
+	if (e != 0 || !wants_ident) {
+		goto out;
+	}
+	if (vp != NULL) {
+		struct vnode_attr va;
+		VATTR_INIT(&va);
+		VATTR_WANTED(&va, va_fsid);
+		VATTR_WANTED(&va, va_fileid);
+		if (vnode_getattr(vp, &va, vfs_context_current()) == 0 && VATTR_IS_SUPPORTED(&va, va_fsid) &&
+		    VATTR_IS_SUPPORTED(&va, va_fileid)) {
+			fsid = va.va_fsid;
+			fileid = va.va_fileid;
+			has_vnode = 1;
+		}
+		struct cs_blob *b = csvnode_get_blob(vp, (off_t)off);
+		if (b != NULL) {
+			team = csblob_get_teamid(b);
+			sid = csblob_get_identity(b);
+			plat = csblob_get_platform_binary(b) != 0;
+			flags = csblob_get_flags(b);
+			ent = csblob_entitlements_dictionary_copy(b);
+		}
+	}
+	if (flags == 0) {
+		(void)proc_csflags(r, &flags);
+	}
+	if ((e = ydk_resp_out(&off, (user_addr_t)a[5], 8)) != 0 ||
+	    (e = ydk_resp_out_str(team, (user_addr_t)a[6], (user_addr_t)a[7])) != 0 ||
+	    (e = ydk_resp_out_str(sid, (user_addr_t)a[8], (user_addr_t)a[9])) != 0) {
+		goto out;
+	}
+	uint8_t guid[16] = {0};
+	if (a[10] != 0 || a[16] != 0) {
+		kauth_cred_t c = kauth_cred_proc_ref(r);
+		ydk_resp_guid(c, guid);
+		kauth_cred_unref(&c);
+	}
+	if ((e = ydk_resp_out(guid, (user_addr_t)a[10], sizeof(guid))) != 0 ||
+	    (e = ydk_resp_out(&plat, (user_addr_t)a[11], 8)) != 0) {
+		goto out;
+	}
+	/* 権限: 入りきらなければ、要る大きさを書いて ERANGE (呼んだ側が広げて呼び直す) */
+	uint64_t cap = 0;
+	if (a[12] != 0 && (e = copyin((user_addr_t)a[12], &cap, sizeof(cap))) != 0) {
+		goto out;
+	}
+	if (cap != 0) {
+		const void *bytes = NULL;
+		size_t len = 0;
+		void *ser = ent != NULL ? ydk_ent_serialize(ent, &bytes, &len) : NULL;
+		uint64_t need = ser != NULL ? len : 0;
+		if (need > cap) {
+			e = ERANGE;
+		} else if (need != 0) {
+			e = copyout(bytes, (user_addr_t)a[13], len);
+		}
+		if (ser != NULL) {
+			osobject_release(ser);
+		}
+		int e2 = copyout(&need, (user_addr_t)a[12], sizeof(need));
+		if ((e = e2 != 0 ? e2 : e) != 0) {
+			goto out;
+		}
+	}
+	if ((e = ydk_resp_out_str(NULL, (user_addr_t)a[14], 0)) != 0 || /* hosted path */
+	    (e = ydk_resp_out_str(NULL, (user_addr_t)a[22], 0)) != 0) { /* hosted team ID */
+		goto out;
+	}
+	if (a[16] != 0) {
+		SHA256_CTX h;
+		uint8_t id[SHA256_DIGEST_LENGTH], plat8 = (uint8_t)plat;
+		SHA256_Init(&h);
+		SHA256_Update(&h, &zero, 1);
+		SHA256_Update(&h, guid, sizeof(guid));
+		if (sid != NULL) {
+			SHA256_Update(&h, "S", 1);
+			ydk_resp_sha_str8(&h, team);
+			ydk_resp_sha_str8(&h, sid);
+			SHA256_Update(&h, &plat8, 1);
+		} else if (spath != NULL) {
+			SHA256_Update(&h, "U", 1);
+			SHA256_Update(&h, &off, 8);
+			ydk_resp_sha_str32(&h, spath);
+		} else {
+			uint8_t rnd[32];
+			read_random(rnd, sizeof(rnd));
+			SHA256_Update(&h, "R", 1);
+			SHA256_Update(&h, rnd, sizeof(rnd));
+		}
+		ydk_resp_sha_str32(&h, NULL); /* hosted path */
+		SHA256_Final(id, &h);
+		if ((e = copyout(id, (user_addr_t)a[16], sizeof(id))) != 0) {
+			goto out;
+		}
+	}
+	if ((e = ydk_resp_out(&platform, (user_addr_t)a[17], 4)) == 0 && (e = ydk_resp_out(&sdk, (user_addr_t)a[18], 4)) == 0 &&
+	    (e = ydk_resp_out(&flags, (user_addr_t)a[19], 8)) == 0 && (e = ydk_resp_out(&fsid, (user_addr_t)a[20], 4)) == 0 &&
+	    (e = ydk_resp_out(&fileid, (user_addr_t)a[21], 8)) == 0) {
+		e = ydk_resp_out(&has_vnode, (user_addr_t)a[24], 1);
+	}
+out:
+	if (ent != NULL) {
+		osobject_release(ent);
+	}
+	if (vp != NULL) {
+		vnode_put(vp);
+	}
+	kfree_data(path, MAXPATHLEN);
+	return e;
+}
+static int
+ydk_resp_get(int call, user_addr_t arg)
+{
+	uint64_t a[YDK_RESP_ARGS] = {0};
+	int e = copyin(arg, a, call == 182 ? sizeof(a) : 5 * sizeof(a[0]));
+	if (e != 0) {
+		return e;
+	}
+	if ((uint64_t)(int64_t)(int)a[0] != a[0]) {
+		return ESRCH;
+	}
+	struct proc *t = proc_find((int)a[0]);
+	if (t == NULL) {
+		return ESRCH;
+	}
+	struct proc *r = NULL;
+	if (call == 182 && (uint64_t)(int64_t)proc_pidversion(t) != a[1]) {
+		e = ESRCH;
+	} else if ((e = ydk_resp_may_ask(t)) == 0 && (r = ydk_resp_proc(t)) == NULL) {
+		e = ESRCH;
+	}
+	if (e == 0 && call == 180) {
+		uint64_t pid = (uint64_t)proc_pid(r), uid = proc_uniqueid(r);
+		e = copyout(&pid, (user_addr_t)a[1], sizeof(pid));
+		if (e == 0) {
+			e = copyout(&uid, (user_addr_t)a[2], sizeof(uid));
+		}
+	} else if (e == 0 && a[2] != 0) {
+		audit_token_t tok;
+		mach_msg_type_number_t n = TASK_AUDIT_TOKEN_COUNT;
+		if (task_info(proc_task(r), TASK_AUDIT_TOKEN, (task_info_t)&tok, &n) != KERN_SUCCESS) {
+			e = ESRCH;
+		} else {
+			e = copyout(&tok, (user_addr_t)a[2], sizeof(tok));
+		}
+	}
+	if (e == 0) {
+		e = ydk_resp_identity(r, a);
+	}
+	if (r != NULL) {
+		proc_rele(r);
+	}
+	proc_rele(t);
+	return e;
+}
+
+static int
+ydk_resp_set(user_addr_t arg)
+{
+	extern const char *proc_best_name(struct proc *p);
+	uint64_t a[2];
+	int e = copyin(arg, a, sizeof(a));
+	if (e != 0) {
+		return e;
+	}
+	struct proc *me = current_proc();
+	if (a[0] == 0 ? strcmp(proc_best_name(me), "xpcproxy") != 0 :
+	    !IOCurrentTaskHasEntitlement("com.apple.private.responsibility.set-arbitrary")) {
+		return EPERM;
+	}
+	struct proc *t = proc_find(a[0] == 0 ? proc_pid(me) : (int)a[0]);
+	struct proc *r = proc_find((int)a[1]);
+	if (t != NULL && r != NULL) {
+		proc_set_responsible_pid(t, proc_pid(r));
+	} else {
+		e = ESRCH;
+	}
+	if (r != NULL) {
+		proc_rele(r);
+	}
+	if (t != NULL) {
+		proc_rele(t);
+	}
+	return e;
+}
+
 static int
 ydk_qtn_syscall(struct proc *p, int call, user_addr_t arg)
 {
 	(void)p;
+	if (call >= 180 && call <= 182 && ydk_resp_on()) {
+		return call == 181 ? ydk_resp_set(arg) : ydk_resp_get(call, arg);
+	}
 	/*
 	 * 87 (libquarantine の quarantine_setprocinfo): ENOATTR では cfprefsd が終わった。
 	 * 84: iconservicesagent が起動の初めに呼び、ENOTSUP だと exit(1) を繰り返した (RecoveryOS Agent が
@@ -1189,3 +1554,19 @@ ydk_macf_init(void)
 	}
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, ydk_macf_init);
+
+/*
+ * macOS 27 のカーネルで増えた KPI。27 の EndpointSecurity.kext (x86_64) が呼ぶ。cdhash と、その長さを返す。
+ * このカーネルの cdhash はいつも CS_CDHASH_LEN (20 バイト。長い hash は切り詰めてある)。kext への公開は tools/wsl/mkkexts.py
+ */
+extern const uint8_t *csblob_get_cdhash(struct cs_blob *csblob);
+const uint8_t *csblob_get_cdhash_with_length(struct cs_blob *csblob, uint8_t *len);
+const uint8_t *
+csblob_get_cdhash_with_length(struct cs_blob *csblob, uint8_t *len)
+{
+	const uint8_t *h = csblob_get_cdhash(csblob);
+	if (len != NULL) {
+		*len = h != NULL ? 20 : 0;
+	}
+	return h;
+}
