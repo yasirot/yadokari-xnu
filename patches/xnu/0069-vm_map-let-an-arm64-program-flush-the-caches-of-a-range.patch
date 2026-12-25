@@ -1,0 +1,57 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0069] vm_map: let an arm64 program flush the caches of a range
+
+vm_machine_attribute(MATTR_CACHE) always fails on x86_64
+(pmap_attribute_cache_sync() is a macro that gives an error). The arm64
+debugserver calls it after every write into the debugged task and takes a
+failure for a failed write, so lldb could not set a breakpoint.
+
+When the calling process is arm64, answer KERN_SUCCESS and tell the arch layer
+the range, so that it drops the code it translated from there.
+
+x86_64 programs and builds without YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-25.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -14567,6 +14567,17 @@
+ 		return KERN_INVALID_ADDRESS;
+ 	}
+ 
++#if defined(YDK_XNU_USER) && !defined(__arm64__)
++	{
++		/* yadokari-xnu (patch 0069): an arm64 program (debugserver) flushes the instruction cache of a task it wrote into */
++		extern bool ydk_a64_icache_note(vm_map_t map, mach_vm_offset_t start, mach_vm_offset_t end);
++		if (ydk_a64_icache_note(map, start, end)) {
++			vmlp_api_end(VM_MAP_MACHINE_ATTRIBUTE, KERN_SUCCESS);
++			return KERN_SUCCESS;
++		}
++	}
++#endif
++
+ 	/* lock exclusive for serializing access to pmap at that range */
+ 	ret = vm_map_range_ex_lock(ctx, &map, start, end, VMRL_EX_ATOMIC | VMRL_EX_SIMPLIFY | VMRL_EX_DESCEND_INTO_CONSTANT);
+ 	if (ret != KERN_SUCCESS) {

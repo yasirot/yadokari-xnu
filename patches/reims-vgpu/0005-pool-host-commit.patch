@@ -1,0 +1,453 @@
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 48a29f4..a058451 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -365,6 +365,17 @@ typedef void (*RvgGraphicsPoolAddFn)(void *ctx,
+                                      void *host_address,
+                                      uint64_t length);
+ 
++// (yadokari-xnu's patch) `pool_host_commit(ctx, host_address, length)`: back the `length` bytes
++// at `host_address`, a part of the memory at the config's `pool_host_address`, both multiples of
++// 2 MiB from its start, with memory, and answer true once they can be read and written; false
++// where the host has none, and the library then refuses the block. Bytes backed before stay so,
++// with what they hold. `ctx` is the callbacks' own.
++//
++// Thread: the one that takes the block (the pool's, or a take worker's), more than one at a time,
++// never for bytes another call is at, with no lock of the library's held. May call: nothing of
++// the library's.
++typedef bool (*RvgGraphicsPoolHostCommitFn)(void *ctx, void *host_address, uint64_t length);
++
+ // `pool_remove(ctx, physical_address, length)`: unmap the piece of the pool at
+ // `physical_address` that pool_add mapped, and call rvg_graphics_device_pool_removed with
+ // `physical_address` once it is out of the guest's address space and no thread of the host's
+@@ -730,6 +741,14 @@ typedef struct {
+   // host built before this field, whose `struct_size` ends before it, gives none. Refused
+   // (RVG_ERR_INVALID_ARGUMENT): an address given with no pool, or one not 2 MiB aligned.
+   void *pool_host_address;
++  // (yadokari-xnu's patch) Backs a part of the memory at `pool_host_address` before the GPU
++  // imports it, for a host that only reserved it (on Windows a view of a SEC_RESERVE section):
++  // nothing of the library's touches a byte of it before. NULL where every byte is backed
++  // already, as a host built before this field, whose `struct_size` ends before it, has it.
++  // Unread with no `pool_host_address`. A library that knows the field exports
++  // rvg_pool_host_commits: a host asks for that before it only reserves the memory, since an
++  // older library reads a longer config as its own.
++  RvgGraphicsPoolHostCommitFn pool_host_commit;
+ } RvgGraphicsDeviceConfig;
+ 
+ #ifdef __cplusplus
+@@ -754,6 +773,10 @@ const char *rvg_status_message(RvgStatus status);
+ RvgStatus rvg_graphics_device_create(const RvgGraphicsDeviceConfig *config,
+                                      RvgGraphicsDevice **device);
+ 
++// (yadokari-xnu's patch) True: the library calls the config's `pool_host_commit`. A library that
++// does not has no such function. Any thread. Calls back: never.
++bool rvg_pool_host_commits(void);
++
+ // The host mapped the pool's piece at `physical_address` that pool_add asked for: the guest's
+ // address space has it from now on. RVG_ERR_INVALID_ARGUMENT for a device without a pool, an
+ // address the device asked no add at, or one the host said it added already. On any thread, the
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index a3f5add..d4000eb 100644
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -12,7 +12,7 @@ use std::sync::Arc;
+ 
+ use reims_vgpu::{
+     GraphicsCallbacks, GraphicsConfig, GraphicsDevice, GraphicsRaiseFn, GuestArch, PoolAddFn,
+-    PoolConfig, PoolRemoveFn, RawDoorbell,
++    PoolCommitFn, PoolConfig, PoolRemoveFn, RawDoorbell,
+ };
+ #[cfg(not(windows))]
+ use reims_vgpu::{GraphicsRouteDoorbellFn, GraphicsRouteDoorbellPageFn};
+@@ -243,6 +243,19 @@ pub type RvgGraphicsPoolAddFn = Option<
+     ),
+ >;
+ 
++/// (yadokari-xnu's patch) `pool_host_commit(ctx, host_address, length)`: back the `length` bytes
++/// at `host_address`, a part of the memory at the config's `pool_host_address`, both multiples of
++/// 2 MiB from its start, with memory, and answer true once they can be read and written; false
++/// where the host has none, and the library then refuses the block. Bytes backed before stay so,
++/// with what they hold. `ctx` is the callbacks' own.
++///
++/// Thread: the one that takes the block (the pool's, or a take worker's), more than one at a time,
++/// never for bytes another call is at, with no lock of the library's held. May call: nothing of
++/// the library's.
++pub type RvgGraphicsPoolHostCommitFn = Option<
++    unsafe extern "C-unwind" fn(ctx: *mut c_void, host_address: *mut c_void, length: u64) -> bool,
++>;
++
+ /// `pool_remove(ctx, physical_address, length)`: unmap the piece of the pool at
+ /// `physical_address` that pool_add mapped, and call rvg_graphics_device_pool_removed with
+ /// `physical_address` once it is out of the guest's address space and no thread of the host's
+@@ -464,6 +477,14 @@ pub struct RvgGraphicsDeviceConfig {
+     /// host built before this field, whose `struct_size` ends before it, gives none. Refused
+     /// (RVG_ERR_INVALID_ARGUMENT): an address given with no pool, or one not 2 MiB aligned.
+     pub pool_host_address: *mut c_void,
++    /// (yadokari-xnu's patch) Backs a part of the memory at `pool_host_address` before the GPU
++    /// imports it, for a host that only reserved it (on Windows a view of a SEC_RESERVE section):
++    /// nothing of the library's touches a byte of it before. NULL where every byte is backed
++    /// already, as a host built before this field, whose `struct_size` ends before it, has it.
++    /// Unread with no `pool_host_address`. A library that knows the field exports
++    /// rvg_pool_host_commits: a host asks for that before it only reserves the memory, since an
++    /// older library reads a longer config as its own.
++    pub pool_host_commit: RvgGraphicsPoolHostCommitFn,
+ }
+ 
+ // SAFETY: repr(C), a u32 first; pointers and u32s.
+@@ -702,6 +723,7 @@ unsafe fn create(
+             (true, _) => return refuse(RVG_ERR_INVALID_ARGUMENT),
+         },
+         pool_memory: (!c.pool_host_address.is_null()).then_some(c.pool_host_address as usize),
++        pool_commit: pool_commit(&table, c.pool_host_commit),
+     };
+     match GraphicsDevice::with_platform(<Plat as reims_vgpu::ApiPlatform>::process(), config) {
+         Ok(d) => {
+@@ -743,6 +765,26 @@ fn pool_remove(table: &Arc<Table>, f: RvgGraphicsPoolRemoveFn) -> Option<PoolRem
+     Some(remove)
+ }
+ 
++/// The host's pool_host_commit, called with the table's ctx.
++fn pool_commit(table: &Arc<Table>, f: RvgGraphicsPoolHostCommitFn) -> Option<PoolCommitFn> {
++    let f = f?;
++    let t = table.clone();
++    let commit: PoolCommitFn = Arc::new(move |host, length| {
++        // SAFETY: the host's function over its ctx.
++        ffi::host_call("pool_host_commit", || unsafe {
++            f(t.ctx(), host.cast(), length)
++        })
++    });
++    Some(commit)
++}
++
++/// (yadokari-xnu's patch) True: the library calls the config's `pool_host_commit`. A library that
++/// does not has no such function. Any thread. Calls back: never.
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_pool_host_commits() -> bool {
++    true
++}
++
+ /// The host mapped the pool's piece at `physical_address` that pool_add asked for: the guest's
+ /// address space has it from now on. RVG_ERR_INVALID_ARGUMENT for a device without a pool, an
+ /// address the device asked no add at, or one the host said it added already. On any thread, the
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index c8ba0cd..39987e5 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -168,8 +168,8 @@ use crate::graphics::slow_answers::{
+ use crate::memory::{GuestMemoryLease, MemoryMap};
+ use crate::platform::{ApiPlatform, api_state};
+ use crate::pool::{
+-    Give, HostBlocks, Pool, PoolAddFn, PoolConfig, PoolHost, PoolLedger, PoolRemoveFn,
+-    PrivateBlocks, PrivateGive, PrivateTakeAnswer, PrivateTakeError, TAKE_MAX,
++    Give, HostBlocks, Pool, PoolAddFn, PoolCommitFn, PoolConfig, PoolHost, PoolLedger,
++    PoolRemoveFn, PrivateBlocks, PrivateGive, PrivateTakeAnswer, PrivateTakeError, TAKE_MAX,
+ };
+ use crate::trail;
+ use crate::window::WindowLink;
+@@ -394,6 +394,11 @@ pub struct GraphicsConfig {
+     /// own memory, as before. [`Error::InvalidArgument`]: without a pool, unaligned, or on a
+     /// platform that makes no such blocks.
+     pub pool_memory: Option<usize>,
++    /// (yadokari-xnu's patch) Backs a part of [`Self::pool_memory`] before the GPU imports it
++    /// ([`PoolCommitFn`]), for a host that only reserved the range: nothing of the library's
++    /// touches a byte of it before. `None` where every byte is backed already. Unread without
++    /// [`Self::pool_memory`].
++    pub pool_commit: Option<PoolCommitFn>,
+ }
+ 
+ /// The architecture of the macOS guest a graphics device serves ([`GraphicsConfig::guest_arch`]).
+@@ -860,11 +865,13 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                         let clock = Arc::clone(&platform);
+                         let now = Box::new(move || clock.clock().now_mono());
+                         // SAFETY: the host's contract (`GraphicsConfig::pool_memory`): the range's
+-                        // bytes, mapped readable and writable until the process exits; the pool's
+-                        // range is at most the one given.
++                        // bytes, mapped readable and writable until the process exits, once
++                        // `pool_commit` backed them where it is given; the pool's range is at most
++                        // the one given.
+                         let over = pool_memory.map(|base| unsafe {
+                             let len = range.physical_length;
+-                            (platform.host_range_block_source(&gpu_device, base, len))
++                            let commit = config.pool_commit.clone();
++                            (platform.host_range_block_source(&gpu_device, base, len, commit))
+                                 .map(|source| (base, source))
+                                 .ok_or(Error::InvalidArgument)
+                         });
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+index d175935..d279976 100644
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -52,7 +52,9 @@ pub use graphics::{
+ };
+ pub use memory::{HostFile, MemoryFile, MemoryMap};
+ pub use platform::ApiPlatform;
+-pub use pool::{BLOCK_LEN, PIECE_ALIGN, PoolAddFn, PoolConfig, PoolRemoveFn, RELEASE_DELAY};
++pub use pool::{
++    BLOCK_LEN, PIECE_ALIGN, PoolAddFn, PoolCommitFn, PoolConfig, PoolRemoveFn, RELEASE_DELAY,
++};
+ pub use reims_vgpu_graphics::RawDoorbell;
+ pub use reims_vgpu_vulkan::RtPlatform;
+ 
+diff --git a/crates/reims-vgpu/src/platform.rs b/crates/reims-vgpu/src/platform.rs
+index c546df8..217f0be 100644
+--- a/crates/reims-vgpu/src/platform.rs
++++ b/crates/reims-vgpu/src/platform.rs
+@@ -157,19 +157,21 @@ pub trait ApiPlatform: Platform {
+ 
+     /// (yadokari-xnu's patch) The source of the guest's Shared pool's blocks on `device` where the
+     /// host gives the pool's memory (`GraphicsConfig::pool_memory`): parts of the `len` bytes at
+-    /// `base` that the GPU imports (`pool::HostRangeBlocks`). `None` by default, where the platform
+-    /// makes none.
++    /// `base` that the GPU imports (`pool::HostRangeBlocks`), each backed by `commit` first where
++    /// the host only reserved them. `None` by default, where the platform makes none.
+     ///
+     /// # Safety
+     ///
+-    /// The bytes are mapped readable and writable, and not mapped anew, until the process exits.
++    /// The bytes are mapped readable and writable, once `commit` backed them where it is given, and
++    /// not mapped anew, until the process exits.
+     unsafe fn host_range_block_source(
+         &self,
+         device: &Self::Device,
+         base: std::ptr::NonNull<u8>,
+         len: u64,
++        commit: Option<crate::pool::PoolCommitFn>,
+     ) -> Option<Arc<dyn crate::pool::BlockSource>> {
+-        let _ = (device, base, len);
++        let _ = (device, base, len, commit);
+         None
+     }
+ 
+diff --git a/crates/reims-vgpu/src/platform/rt.rs b/crates/reims-vgpu/src/platform/rt.rs
+index ff65786..f1f748f 100644
+--- a/crates/reims-vgpu/src/platform/rt.rs
++++ b/crates/reims-vgpu/src/platform/rt.rs
+@@ -100,11 +100,13 @@ impl ApiPlatform for RtPlatform {
+         device: &<Self as Platform>::Device,
+         base: std::ptr::NonNull<u8>,
+         len: u64,
++        commit: Option<crate::pool::PoolCommitFn>,
+     ) -> Option<Arc<dyn crate::pool::BlockSource>> {
+         let known = Box::new(device.known_blocks().clone());
++        let device = device.clone_ref();
+         // SAFETY: the caller's contract.
+         let source =
+-            unsafe { crate::pool::HostRangeBlocks::new(device.clone_ref(), known, base, len) };
++            unsafe { crate::pool::HostRangeBlocks::new(device, known, base, len, commit) };
+         Some(Arc::new(source))
+     }
+ 
+diff --git a/crates/reims-vgpu/src/pool.rs b/crates/reims-vgpu/src/pool.rs
+index c463c46..6e45dec 100644
+--- a/crates/reims-vgpu/src/pool.rs
++++ b/crates/reims-vgpu/src/pool.rs
+@@ -386,6 +386,14 @@ pub type PoolAddFn = Arc<dyn Fn(u64, *mut u8, u64) + Send + Sync>;
+ /// the host holds while it calls the device.
+ pub type PoolRemoveFn = Arc<dyn Fn(u64, u64) + Send + Sync>;
+ 
++/// (yadokari-xnu's patch) `(host_address, length)`: back the bytes of the host's range
++/// (`GraphicsConfig::pool_memory`) with memory, a multiple of 2 MiB from a multiple of 2 MiB,
++/// before the GPU imports a block there; true once they can be read and written, false where the
++/// host has no memory for them. Bytes backed before stay so, with what they hold. Called on the
++/// thread that takes the block, with no lock of the device's or the pool's held; it calls nothing
++/// of the library's.
++pub type PoolCommitFn = Arc<dyn Fn(*mut u8, u64) -> bool + Send + Sync>;
++
+ /// The platform's monotonic clock, which times an empty piece's delay.
+ pub(crate) type PoolNow = Box<dyn Fn() -> MonoTime + Send + Sync>;
+ 
+diff --git a/crates/reims-vgpu/src/pool/host_range_blocks.rs b/crates/reims-vgpu/src/pool/host_range_blocks.rs
+index 59fe32e..4800196 100644
+--- a/crates/reims-vgpu/src/pool/host_range_blocks.rs
++++ b/crates/reims-vgpu/src/pool/host_range_blocks.rs
+@@ -16,6 +16,10 @@
+ //! one import, one of the device's `maxMemoryAllocationCount` allocations. Its bytes are what the
+ //! range's last holder left: the pool zeroes what it hands the guest (`takes`).
+ //!
++//! A host may only have reserved the range (`GraphicsConfig::pool_commit`): it then backs each
++//! part with memory just before the part's import, so what the range costs is the parts blocks
++//! ever held, and not its whole length. Parts are taken lowest first, so those stay few.
++//!
+ //! A block is known to the rt platform's device from its take until just before it goes back
+ //! (`rt_platform::KnownBlocks`), as [`super::RtBlocks`]' are, so a heap the guest places in it lies
+ //! at the address the guest was given. The source makes no Private blocks.
+@@ -30,7 +34,9 @@ use reims_vgpu_vulkan::core::num::ToU64 as _;
+ use reims_vgpu_vulkan::rt_platform::{RtDevice, RtObj};
+ 
+ use super::rt_blocks::Knowing;
+-use super::{BlockError, BlockId, BlockInfo, BlockSource, MemoryClass, PIECE_ALIGN};
++use super::{
++    BlockError, BlockId, BlockInfo, BlockSource, MemoryClass, PIECE_ALIGN, PoolCommitFn,
++};
+ 
+ /// A block's length is a multiple of this: 64 KiB, rt's granule.
+ const GRANULE: u64 = 64 << 10;
+@@ -91,6 +97,8 @@ pub(crate) struct HostRangeBlocks {
+     free: Arc<Mutex<Free>>,
+     /// The handle of each block handed out, by its number.
+     held: Mutex<HashMap<BlockId, rt::Block>>,
++    /// Backs a part before its import, where the host only reserved the range.
++    commit: Option<PoolCommitFn>,
+ }
+ 
+ // SAFETY: `base` is an address of memory the host keeps mapped until the process exits; the source
+@@ -101,16 +109,18 @@ unsafe impl Sync for HostRangeBlocks {}
+ 
+ impl HostRangeBlocks {
+     /// A source of the `len` bytes at `base`, none handed out, each block known in `known` while
+-    /// it is; holding `device` until it goes.
++    /// it is, and backed by `commit` first where that is given; holding `device` until it goes.
+     ///
+     /// # Safety
+     ///
+-    /// The bytes are mapped readable and writable, and not mapped anew, until the process exits.
++    /// The bytes are mapped readable and writable, those of a part once `commit` answered true for
++    /// it where that is given, and not mapped anew, until the process exits.
+     pub(crate) unsafe fn new(
+         device: RtObj<RtDevice>,
+         known: Box<dyn Knowing>,
+         base: NonNull<u8>,
+         len: u64,
++        commit: Option<PoolCommitFn>,
+     ) -> HostRangeBlocks {
+         HostRangeBlocks {
+             device,
+@@ -118,6 +128,7 @@ impl HostRangeBlocks {
+             base,
+             free: Arc::new(Mutex::new(Free::new(len))),
+             held: Mutex::new(HashMap::new()),
++            commit,
+         }
+     }
+ 
+@@ -137,6 +148,12 @@ impl HostRangeBlocks {
+         };
+         // SAFETY: the part lies in the range, which is mapped (`new`'s contract).
+         let contents = unsafe { self.base.add(offset) };
++        if let Some(commit) = &self.commit
++            && !commit(contents.as_ptr(), span)
++        {
++            give();
++            return Err("the host has no memory to back it".to_owned());
++        }
+         let release = Box::new(give.clone());
+         // SAFETY: the bytes are mapped readable and writable until the process exits (`new`'s
+         // contract), and no other block's import lies over them until `release` runs.
+@@ -286,6 +303,107 @@ mod tests {
+         NonNull::new(unsafe { std::alloc::alloc_zeroed(layout.unwrap()) }).expect("memory")
+     }
+ 
++    /// On the GPU, over a view of a section the host only reserved, as yadokari-xnu's: the source
++    /// has the host back a block's part before the import, whole and no other; a part is asked for
++    /// again when a block takes it again, and keeps its bytes; and a part the host has no memory
++    /// for is refused and free again.
++    #[cfg(windows)]
++    #[test]
++    fn on_vulkan_a_reserved_range_is_backed_a_block_at_a_time() {
++        use std::sync::atomic::{AtomicBool, Ordering};
++
++        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
++        use windows_sys::Win32::System::Memory::{
++            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEMORY_BASIC_INFORMATION,
++            MapViewOfFile, PAGE_READWRITE, SEC_RESERVE, VirtualAlloc, VirtualQuery,
++        };
++
++        let len = 64 * MIB;
++        // 2 MiB more than the range, whose start is the view's first multiple of 2 MiB.
++        let bytes = (len + PIECE_ALIGN) as u32;
++        // SAFETY: a new pagefile section, no name; its view lives to the process's exit.
++        let view = unsafe {
++            let section = CreateFileMappingW(
++                INVALID_HANDLE_VALUE,
++                std::ptr::null(),
++                PAGE_READWRITE | SEC_RESERVE,
++                0,
++                bytes,
++                std::ptr::null(),
++            );
++            MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value
++        };
++        let view = NonNull::new(view.cast::<u8>()).expect("a view");
++        let skip = view.as_ptr().align_offset(PIECE_ALIGN as usize);
++        // SAFETY: the view is 2 MiB longer than the range.
++        let base = unsafe { view.add(skip) };
++        // How many bytes from `at` are backed: 0 where the first is only reserved.
++        let backed = |at: u64| {
++            // SAFETY: plain data, which the query fills; the address is only asked about.
++            unsafe {
++                let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
++                let size = size_of::<MEMORY_BASIC_INFORMATION>();
++                VirtualQuery(base.as_ptr().add(at as usize).cast(), &mut m, size);
++                if m.State == MEM_COMMIT { m.RegionSize as u64 } else { 0 }
++            }
++        };
++        let asked = Arc::new(Mutex::new(Vec::new()));
++        let dry = Arc::new(AtomicBool::new(false));
++        let commit: PoolCommitFn = {
++            let (asked, dry, start) = (Arc::clone(&asked), Arc::clone(&dry), base.as_ptr().addr());
++            Arc::new(move |at, span| {
++                asked.lock().push(((at.addr() - start) as u64, span));
++                // SAFETY: a part of the view above.
++                !dry.load(Ordering::SeqCst)
++                    && !unsafe { VirtualAlloc(at.cast(), span as usize, MEM_COMMIT, PAGE_READWRITE) }
++                        .is_null()
++            })
++        };
++        let platform = crate::rt_test_end::platform();
++        let device = platform.metal_device(None).expect("rt's device on the GPU");
++        let known = Box::new(device.known_blocks().clone());
++        // SAFETY: the view is never unmapped, and `commit` backs what it answers true for.
++        let source =
++            unsafe { HostRangeBlocks::new(device.clone_ref(), known, base, len, Some(commit)) };
++        assert_eq!(backed(0), 0, "nothing is backed before a block");
++
++        // A block 64 KiB past 2 MiB takes 4 MiB of the range: all of it is backed, no more.
++        let block = source.take_block(MemoryClass::Shared, 2 * MIB + GRANULE).unwrap();
++        assert_eq!(*asked.lock(), [(0, 4 * MIB)]);
++        assert_eq!((backed(0), backed(4 * MIB)), (4 * MIB, 0));
++        let first = block.contents.unwrap().as_ptr();
++        // SAFETY: backed above, and the GPU was given nothing to do there.
++        unsafe {
++            assert_eq!(first.read_volatile(), 0, "zeros");
++            first.write_volatile(7);
++        }
++
++        dry.store(true, Ordering::SeqCst);
++        let refused = source.take_block(MemoryClass::Shared, 16 * MIB).err();
++        assert_eq!(refused, Some(BlockError::OutOfMemory));
++        assert_eq!(backed(4 * MIB), 0);
++        dry.store(false, Ordering::SeqCst);
++        let next = source.take_block(MemoryClass::Shared, 16 * MIB).unwrap();
++        assert_eq!(asked.lock()[1..], [(4 * MIB, 16 * MIB); 2], "the refused part, free again");
++        assert_eq!((backed(0), backed(20 * MIB)), (20 * MIB, 0));
++
++        assert_eq!(source.release_block(block.id), Ok(()));
++        let again = (0..500).find_map(|_| {
++            let block = source.take_block(MemoryClass::Shared, MIB).unwrap();
++            if block.contents == Some(base) {
++                return Some(block);
++            }
++            let _ = source.release_block(block.id);
++            std::thread::sleep(Duration::from_millis(10));
++            None
++        });
++        let again = again.expect("the first part, once rt freed its import");
++        // SAFETY: backed, as above.
++        assert_eq!(unsafe { base.as_ptr().read_volatile() }, 7, "its bytes stay");
++        for block in [next, again] {
++            assert_eq!(source.release_block(block.id), Ok(()));
++        }
++    }
+     /// On the GPU: a pool over the host's range has its headroom's pieces live with no word from
+     /// the host, each at the guest address its bytes have, at a GPU address of its own that the
+     /// device knows; and the GPU writes a block's bytes where the host reads them.
+@@ -299,7 +417,8 @@ mod tests {
+         let known = device.known_blocks().clone();
+         // SAFETY: the memory is never freed.
+         let source =
+-            Arc::new(unsafe { HostRangeBlocks::new(device.clone_ref(), Box::new(known), base, len) });
++            Arc::new(unsafe { HostRangeBlocks::new(device.clone_ref(), Box::new(known), base, len, None)
++            });
+         let block = source.take_block(MemoryClass::Shared, MIB + 1).unwrap();
+         assert_eq!(block.len, MIB + GRANULE);
+         assert_ne!(block.gpu_address, 0);

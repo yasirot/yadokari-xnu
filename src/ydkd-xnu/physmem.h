@@ -25,10 +25,16 @@ int32_t physmem_kprotect(uint64_t va, uint64_t size, uint32_t prot);
  * 装置の範囲 (Metal の段 1。internal/design/metal-stage1.md): RAM の後ろの物理番地。
  * physmem_add_device: [pa, pa + size) をセクションで裏付け、physmap のその番地 (YDK_PHYSMAP_BASE + pa) にビューを置いて
  *   その番地を返す (失敗なら NULL)。カーネルと ydkproc には RAM と同じ道で写せる。64KB の倍数
+ *   reserve が 1 なら番地だけ取る (SEC_RESERVE)。使う分は、使う前に返った番地へ VirtualAlloc(MEM_COMMIT) する (exp/e23-pool-reserve)。
+ *   reserve が 2 なら番地だけ取り、pa_backing と VEH (physmem_dev_fault) で 2 MB 単位に自動コミットする (BAR 2 用)。
+ *   していない所は読めず (例外)、した分は終わるまで返せない
  * physmem_add_mmio: [pa, pa + size) を裏付けの無い範囲にする。カーネルの窓に写すと placeholder のまま覚え、
  *   physmem_mmio_lookup がその仮想番地から物理番地を引く (1 なら当たり)
  */
-void *physmem_add_device(uint64_t pa, uint64_t size);
+void *physmem_add_device(uint64_t pa, uint64_t size, int reserve);
+int physmem_dev_precommit(uint64_t pa, uint64_t off, uint64_t len);
+int physmem_dev_fault(uint64_t addr);
+void physmem_dev_report(void);
 /* RAM の区画の一覧 (物理番地、大きさ、セクション)。physmap では YDK_PHYSMAP_BASE + pa に続けて置いてある */
 struct physmem_range {
 	uint64_t pa, size;

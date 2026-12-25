@@ -139,6 +139,8 @@ static void __attribute__((noreturn)) host_exit(UINT code)
 	hostfs_tab_flush(10000); /* 取り込みの表のうち裏で書き残したもの (todo の firstfast)。書き終わらなければ次の起動で取り込み直す */
 	if (code == 11 || code == 12) /* 電源断と再起動: パイプラインのキャッシュを書かせる (次の起動で作り直さない) */
 		hostgpu_quiesce(3000);
+	hostgpu_pool_report();   /* Shared pool のうち使った量 (YDK_GPU_POOL_RESERVE=1 の時だけ) */
+	physmem_dev_report();    /* BAR 2 のうち使った量 (YDK_GPU_REGION_RESERVE=1 の時だけ) */
 	hostgpu_cursor_report(); /* 入力からゲストのカーソルが動くまで */
 	hostinput_report();      /* 入力がカーネルに届くまで */
 	prof_dump();
@@ -655,6 +657,8 @@ static LONG veh_body(EXCEPTION_POINTERS *ep)
 				 (unsigned long long)off, (size_t)(a - missing_base) % SLOT_SPAN);
 			host_exit(3);
 		}
+		if (physmem_dev_fault((uint64_t)(uintptr_t)a))
+			return EXCEPTION_CONTINUE_EXECUTION;
 		/* GPU の BAR 0 (裏付けの無い物理番地をカーネルの窓に写した所): 1 命令を真似てライブラリに回す */
 		uint64_t mpa;
 		if (hostgpu_present() && physmem_mmio_lookup((uint64_t)(uintptr_t)a, &mpa)) {
@@ -2872,6 +2876,7 @@ int main(int argc, char **argv)
 	int kextdirs = 0, no_kexts = 0;
 	uint64_t mem_mb = 1024;
 	uint32_t test = YDK_TEST_NONE;
+	const int user_spare = getenv("YDK_SPARE") != NULL;
 	defaults_env(); /* いつもの形の環境変数 (defaults.c)。ほかのどの getenv よりも先に */
 	const char *perf_env = getenv("YDK_PERF");
 	ydk_perf = perf_env && *perf_env == '1';
@@ -3067,6 +3072,23 @@ int main(int argc, char **argv)
 			/* Reims の Shared pool (hostgpu.c)。x86_64 だけの起動は前の形のままにするので、ここで入れる */
 			if (!getenv("YDK_GPU_POOL_MB"))
 				_putenv("YDK_GPU_POOL_MB=4096");
+			/* プールは番地だけ取り、使う分だけコミットする (hostgpu.c の on_pool_commit。macOS 27.3 で最大 160 MB だった)。=0 で丸ごと */
+			if (!getenv("YDK_GPU_POOL_RESERVE"))
+				_putenv("YDK_GPU_POOL_RESERVE=1");
+			/* BAR 2 (1 GiB) も 2 MB 単位で自動コミットする (physmem.c の physmem_dev_fault / pa_backing)。=0 で丸ごと */
+			if (!getenv("YDK_GPU_REGION_RESERVE"))
+				_putenv("YDK_GPU_REGION_RESERVE=1");
+			/* ARM64 のメモリ消費を抑える既定 (12-25): 作り置き・アイドルスレッドを引き締め、休止中の ydkproc のキャッシュを回収する (x86_64 には触らない) */
+			if (!getenv("YDK_SPARE_A64"))
+				_putenv("YDK_SPARE_A64=8");
+			if (!getenv("YDK_A64_THREAD_POOL"))
+				_putenv("YDK_A64_THREAD_POOL=1");
+			if (!getenv("YDK_A64_IDLE_MAX"))
+				_putenv("YDK_A64_IDLE_MAX=4");
+			if (!getenv("YDK_A64_IDLE_TRIM"))
+				_putenv("YDK_A64_IDLE_TRIM=20");
+			if (!getenv("YDK_A64_MAP_HIB"))
+				_putenv("YDK_A64_MAP_HIB=1");
 			/* arm64 のゲストにも Shared pool を出す (reims のパッチ 0004)。出さないと、動画の壁紙などを毎フレーム 25 MB ずつ写し直す */
 			if (!getenv("REIMS_VGPU_ARM64_POOL"))
 				_putenv("REIMS_VGPU_ARM64_POOL=1");
@@ -3078,6 +3100,19 @@ int main(int argc, char **argv)
 				_putenv("YDK_IDLE_HIRES=1");
 			if (!getenv("YDK_UTHREAD_QOS"))
 				_putenv("YDK_UTHREAD_QOS=7");
+			/*
+			 * ゲストの vsync は、165 Hz までの画面ならその速さのまま (2026-12-25)。reims の既定 (auto) は 120 Hz 以上の画面を 100 Hz 以下に割る。
+			 * 160 Hz の画面を 80 Hz で見せると、1 枚に 12.5 ms を少し超えるアプリが 25 ms おきになり、Xcode のスクロールが 45 枚/秒だった (160 Hz で
+			 * 76 枚/秒)。Safari は自分で 80 fps に抑え、止まっている時の CPU も変わらない。もっと速い画面だけ、165 Hz 以下になるように割る
+			 */
+			if (!getenv("REIMS_VGPU_WINDOW_REFRESH_DIV") && !getenv("REIMS_VGPU_WINDOW_REFRESH")) {
+				DEVMODEA dm = {.dmSize = sizeof dm};
+				const DWORD hz = EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm) ? dm.dmDisplayFrequency : 0;
+				const DWORD by = hz > 165 ? (hz + 164) / 165 : 1;
+				char v[48];
+				snprintf(v, sizeof v, "REIMS_VGPU_WINDOW_REFRESH_DIV=%lu", by > 4 ? 4 : by);
+				_putenv(v);
+			}
 		}
 		else if (!strncmp(argv[i], "--share-name=", 13)) {
 			share_nm = argv[i] + 13;
@@ -3115,6 +3150,11 @@ int main(int argc, char **argv)
 	if (i != argc - 1) {
 		eprintf("使い方: ydkd-xnu [--test=missing-call|missing-read|panic|assert|poison|hang|kmap] [--dump-startup] [--boot] [--boot-args=...] [--mem=MB] [--ramdisk=ファイル] [--hostdir=ゲストのパス=ディレクトリ] [--kextdir=ディレクトリ|--no-kexts] [--disk=ファイル[:ro]] [--patchdir=ディレクトリ] [--rtpatch=ディレクトリ] [--shadowdir=ディレクトリ] [--nvram=ファイル] [--smc-keys=ファイル] [--smbios=ファイル] [--share=フォルダ] [--share-name=名前] [--share-write] [--share-drives] [--share-drives-skip=文字] [--share-drives-write=文字] [--share-local] [--fb=幅x高さ] [--cpus=N] [--net] [--watchdog=秒] [--stall=秒] [--bad-ops] xnu.dylib\n");
 		return 2;
+	}
+	/* フル ARM64 起動 (ydk_a64_ok=*) では x86_64 の作り置き 32 個はほぼ使われないため、明示指定が無ければ 2 個に抑える */
+	if (a64_dir && !user_spare && strstr(cmdline, "ydk_a64_ok=*")) {
+		SetEnvironmentVariableA("YDK_SPARE", "2");
+		_putenv("YDK_SPARE=2");
 	}
 	wake_event = CreateEventA(NULL, FALSE, FALSE, NULL);
 	InitializeCriticalSection(&cons_cs);

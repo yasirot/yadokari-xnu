@@ -86,7 +86,7 @@ static inline int ps_grow(struct pageset *s, size_t cap)
 /* va を入れ、控えを val にする (0 は分からない) */
 static inline int ps_set(struct pageset *s, uint64_t va, uint64_t val)
 {
-	if ((s->used + 1) * 2 > s->cap && ps_grow(s, s->cap ? (s->n * 4 > s->cap ? s->cap * 2 : s->cap) : 4096) < 0)
+	if ((s->used + 1) * 2 > s->cap && ps_grow(s, s->cap ? (s->n * 4 > s->cap ? s->cap * 2 : s->cap) : 256) < 0)
 		return -1;
 	size_t tomb = SIZE_MAX, i = ps_hash(va, s->cap);
 	for (size_t k = 0; k < s->cap; k++, i = (i + 1) & (s->cap - 1)) {

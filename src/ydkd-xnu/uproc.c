@@ -198,13 +198,23 @@ struct uproc {
 	 */
 	struct sview {
 		uint64_t lo, hi;
+		HANDLE sec;
+		uint64_t foff;
+		DWORD prot;
 		uint8_t confirmed; /* 1: 今のプロセスが ushadow_sync で確定済み。0: 使い回しで持ち越した未確定ビュー */
+		uint8_t hib;       /* 0: 写し済み、1: 休止中 (placeholder)、2: 休止中 (MEM_FREE) */
 	} *sv;
 	size_t nsv, capsv;
 	int32_t sv_sid;
 	uint64_t sv_slide;
 	uint64_t sv_blo, sv_bhi; /* YDK_DSCFILL=sim: 影の本体の mapping の帯 (スライド後)。uproc_map のきっかけの前の比べ */
 	SRWLOCK sv_lock;
+	SRWLOCK trim_rw;                /* 休止縮小/復帰と uproc_run_in の排他 (順序: trim_rw → cs → map_cs → sv_lock) */
+	volatile uint32_t a64_last_sec; /* 最後に uproc_run した時刻 (GetTickCount64() >> 10) */
+	volatile uint8_t a64_hib;       /* 0: 通常、2: sv 休止中 (uproc_run 前に sv_wake 必須) */
+	volatile uint8_t a64_trimmed;   /* 1: 休止縮小済み (再び動いたら 0 に戻す) */
+	volatile uint8_t sv_hibernated; /* 1: u->sv の中に hib != 0 のエントリがある */
+	volatile LONG mapped_hib_n;     /* u->mapped の中で PS_HIB (休止中) のページ数 */
 	/* YDK_RZ_COUNT=1: red zone の重なりの数え (rzcount.h)。デバッガーの口は見込みを書く。ctxbuf は XSTATE の CONTEXT */
 	struct rzc_hdr *rzc;
 	void *rz_ctxbuf;
@@ -2250,9 +2260,24 @@ static INIT_ONCE a64_spare_once = INIT_ONCE_STATIC_INIT;
  * 終わった arm64 の ydkproc の使い回し (2026-12-17。下の a64_reuse_work): 作り置きに戻し、作り手が動くのは残りが半分を切った時だけにする。
  * 環境変数 YDK_A64_REUSE=0 で使わない
  */
-#define A64_REUSE_OVER 16 /* 作り置きの数を、これだけ超えるまで戻す */
+#define A64_REUSE_OVER 8 /* 作り置きの数を、これだけ超えるまで戻す */
 static volatile LONG a64_reuse_pending, a64_reuse_ok, a64_reuse_ng, a64_reuse_no;
 static volatile LONG64 a64_reuse_tsc, a64_reuse_child_tsc, a64_reuse_views;
+static int a64_trim_sec;
+static volatile LONG64 perf_a64_thr_clean, perf_a64_thr_term;
+static volatile LONG64 perf_a64_trim_n, perf_a64_trim_child_ok, perf_a64_trim_child_skip, perf_a64_trim_sv, perf_a64_trim_wake,
+	perf_a64_trim_idle_thr, perf_a64_map_hib_pg, perf_a64_map_wake_n, perf_a64_map_wake_pg,
+	perf_a64_trim_skip_pool, perf_a64_trim_skip_state, perf_a64_trim_skip_ulock;
+static DWORD WINAPI a64_trim_thread(void *arg);
+static int a64_map_hib_on(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_A64_MAP_HIB");
+		v = e && *e == '1';
+	}
+	return v;
+}
 static int a64_reuse_on(void)
 {
 	static int v = -1;
@@ -2301,6 +2326,15 @@ static BOOL CALLBACK a64_spare_init(PINIT_ONCE o, PVOID p, PVOID *q)
 		else if (i == 0)
 			a64_spare_target = 0;
 	}
+	e = getenv("YDK_A64_IDLE_TRIM");
+	a64_trim_sec = e && *e ? atoi(e) : 0;
+	if (a64_trim_sec > 0) {
+		HANDLE th = CreateThread(NULL, 64 * 1024, a64_trim_thread, NULL, 0, NULL);
+		if (th) {
+			SetThreadPriority(th, THREAD_PRIORITY_BELOW_NORMAL);
+			CloseHandle(th);
+		}
+	}
 	return TRUE;
 }
 
@@ -2315,8 +2349,10 @@ static int32_t a64_spare_take(void)
 	for (int32_t i = 1; i <= MAX_UPROC && !id; i++)
 		if (up[i].used == UP_SPARE_A64)
 			id = i;
-	if (id)
+	if (id) {
+		up[id].a64_last_sec = (uint32_t)(GetTickCount64() >> 10);
 		up[id].used = UP_READY;
+	}
 	uproc_unlock();
 	if (id)
 		InterlockedDecrement(&a64_spare_count);
@@ -2494,6 +2530,7 @@ static int32_t create_one(int final_state, int use_dbg)
 	int32_t r = uproc_create_unlocked(u, use_dbg);
 	if (r >= 0 && a64) {
 		u->a64 = 1;
+		u->a64_last_sec = (uint32_t)(GetTickCount64() >> 10);
 		u->sh->a64 = 1; /* 枠 1 のスレッドを作る前に (guest_entry が見て、JIT の準備をする) */
 		if (final_state == UP_SPARE_A64 || a64_reuse_on()) {
 			spare_prethread(u);
@@ -2914,8 +2951,9 @@ static int uprot_on(void)
  * 一部なら割ってから。印のあるページは、YDK_UNMAP_KNOWN によらず帳簿の道で外す (問い合わせる形の physmem_unmap は
  * 4KB ちょうどでないビューを飛ばすので、大きいビューが解放済みのページを指したまま残る)
  */
+#define PS_HIB 0x200ull
 #define PS_BIG 0x400ull
-#define PS_VIEW_FLAGS PS_BIG
+#define PS_VIEW_FLAGS (PS_BIG | PS_HIB)
 static volatile LONG64 perf_big_placed, perf_big_split, perf_big_unmap, perf_big_refused;
 
 static int bigview_on(void)
@@ -3829,8 +3867,12 @@ static int32_t umap_locked(int32_t upid, uint64_t va, uint64_t pa, uint64_t size
 	}
 	if (same_on) {
 		uint64_t o = 0;
-		while (o < size && (ps_val(u->mapped, va + o) & ~PS_VIEW_FLAGS) == PS_VAL(pa + o, prot))
+		while (o < size) {
+			uint64_t cv = ps_val(u->mapped, va + o);
+			if ((cv & PS_HIB) || (cv & ~PS_VIEW_FLAGS) != PS_VAL(pa + o, prot))
+				break;
 			o += 0x1000;
+		}
 		if (o >= size) {
 			InterlockedIncrement64(&perf_umap_same);
 			umap_path |= UP_SAME;
@@ -3908,6 +3950,10 @@ static int32_t umap_locked(int32_t upid, uint64_t va, uint64_t pa, uint64_t size
 	for (uint64_t o = 0; o < size; o += 0x1000) {
 		uint64_t v = va + o, p = pa + o;
 		uint64_t cur = ps_val(u->mapped, v);
+		if (cur & PS_HIB) {
+			InterlockedDecrement(&u->mapped_hib_n);
+			cur = 0;
+		}
 		if (cur & PS_BIG) {
 			if ((cur & ~PS_BIG) == PS_VAL(p, prot)) {
 				InterlockedIncrement64(&perf_umap_same);
@@ -4024,6 +4070,13 @@ static int32_t unmap_one(struct uproc *u, size_t i)
 {
 	struct pageset *s = u->mapped;
 	uint64_t a = s->slot[i];
+	if (s->val[i] & PS_HIB) {
+		s->slot[i] = 1;
+		s->val[i] = 0;
+		s->n--;
+		InterlockedDecrement(&u->mapped_hib_n);
+		return 0;
+	}
 	int known = s->val[i] != 0;
 	int32_t r = 0;
 	if (known && physmem_unmap_known(u->proc, a) == 0) {
@@ -4104,7 +4157,7 @@ static int32_t unmap_piece(struct uproc *u, uint64_t va, uint64_t end)
 			InterlockedIncrement64(&perf_uunmap_skip);
 		return 0;
 	}
-	if (unmap_known_on() || bigview_on()) {
+	if (unmap_known_on() || bigview_on() || u->mapped_hib_n) {
 		size_t n0 = u->mapped ? u->mapped->n : 0;
 		int32_t kr = unmap_known_pages(u, va, end);
 		if (kr == 0 && n0 && u->mapped->n != n0 && end - va <= 0x100000 && pta_on()) {
@@ -4328,6 +4381,10 @@ static int32_t uprotect_locked(struct uproc *u, uint64_t va, uint64_t size, uint
 			uint32_t newp = oldp & prot;
 			if (newp == oldp)
 				continue;
+			if (cur & PS_HIB) {
+				s->val[idx] = PS_VAL(cur & ~0xfffull, newp) | PS_HIB;
+				continue;
+			}
 			if (cur & PS_BIG) {
 				uint64_t vsz = 0, vh = big_head(u, a, &vsz);
 				uint64_t limit = vh + vsz;
@@ -4369,6 +4426,10 @@ static int32_t uprotect_locked(struct uproc *u, uint64_t va, uint64_t size, uint
 		uint32_t newp = oldp & prot;
 		if (newp == oldp)
 			continue;
+		if (cur & PS_HIB) {
+			s->val[j] = PS_VAL(cur & ~0xfffull, newp) | PS_HIB;
+			continue;
+		}
 		if (physmem_protect_known(u->proc, a, newp) != 0)
 			return -2;
 		s->val[j] = PS_VAL(cur & ~0xfffull, newp) | (cur & PS_VIEW_FLAGS);
@@ -4509,7 +4570,7 @@ void uproc_gsabs_perf(void)
 }
 
 /* ビューの表に足す (sv_lock を排他で持って) */
-static int sv_add(struct uproc *u, uint64_t lo, uint64_t hi)
+static int sv_add(struct uproc *u, uint64_t lo, uint64_t hi, HANDLE sec, uint64_t foff, DWORD prot)
 {
 	if (u->nsv == u->capsv) {
 		size_t c = u->capsv ? u->capsv * 2 : 64;
@@ -4523,7 +4584,11 @@ static int sv_add(struct uproc *u, uint64_t lo, uint64_t hi)
 	memmove(&u->sv[i + 1], &u->sv[i], (u->nsv - i) * sizeof *u->sv);
 	u->sv[i].lo = lo;
 	u->sv[i].hi = hi;
+	u->sv[i].sec = sec;
+	u->sv[i].foff = foff;
+	u->sv[i].prot = prot;
 	u->sv[i].confirmed = 1;
+	u->sv[i].hib = 0;
 	u->nsv++;
 	return 0;
 }
@@ -4569,7 +4634,8 @@ static uint64_t ws_scan_proc(struct uproc *u, int now)
 			break;
 		}
 		uint64_t lo = u->sv[i].lo, hi = u->sv[i].hi;
-		nv += ws_scan_view(u, lo, hi, now);
+		if (!u->sv[i].hib)
+			nv += ws_scan_view(u, lo, hi, now);
 		ReleaseSRWLockShared(&u->sv_lock);
 		a = hi;
 	}
@@ -5012,26 +5078,30 @@ static void sv_unmap_in(struct uproc *u, uint64_t lo, uint64_t hi)
 {
 	size_t i = sv_first(u, lo);
 	while (i < u->nsv && u->sv[i].lo < hi) {
-		if (shadow_ws_on()) {
-			/* 外すと触った印 (作業セット) が消えるので、外す前に 今まで に足す */
-			uint64_t w0 = __rdtsc();
-			ws_scan_view(u, u->sv[i].lo, u->sv[i].hi, 0);
-			InterlockedIncrement64(&ws_unmap_n);
-			InterlockedAdd64(&ws_unmap_tsc, (LONG64)(__rdtsc() - w0));
-		}
-		uint64_t t0 = ydk_perf ? __rdtsc() : 0;
-		if (!sv_uv2(u->proc, (void *)(uintptr_t)u->sv[i].lo, MEM_PRESERVE_PLACEHOLDER))
-			eprintf("ydkd-xnu: 共有キャッシュのビューを外せない: %#llx (err=%lu)\n",
-				(unsigned long long)u->sv[i].lo, GetLastError());
-		if (ydk_perf) {
-			InterlockedIncrement64(&perf_sv_unmap_n);
-			InterlockedAdd64(&perf_sv_unmap_tsc, (LONG64)(__rdtsc() - t0));
+		if (!u->sv[i].hib) {
+			if (shadow_ws_on()) {
+				/* 外すと触った印 (作業セット) が消えるので、外す前に 今まで に足す */
+				uint64_t w0 = __rdtsc();
+				ws_scan_view(u, u->sv[i].lo, u->sv[i].hi, 0);
+				InterlockedIncrement64(&ws_unmap_n);
+				InterlockedAdd64(&ws_unmap_tsc, (LONG64)(__rdtsc() - w0));
+			}
+			uint64_t t0 = ydk_perf ? __rdtsc() : 0;
+			if (!sv_uv2(u->proc, (void *)(uintptr_t)u->sv[i].lo, MEM_PRESERVE_PLACEHOLDER))
+				eprintf("ydkd-xnu: 共有キャッシュのビューを外せない: %#llx (err=%lu)\n",
+					(unsigned long long)u->sv[i].lo, GetLastError());
+			if (ydk_perf) {
+				InterlockedIncrement64(&perf_sv_unmap_n);
+				InterlockedAdd64(&perf_sv_unmap_tsc, (LONG64)(__rdtsc() - t0));
+			}
 		}
 		memmove(&u->sv[i], &u->sv[i + 1], (u->nsv - i - 1) * sizeof *u->sv);
 		u->nsv--;
 	}
-	if (!u->nsv)
+	if (!u->nsv) {
 		u->warm_unconfirmed = 0;
+		u->sv_hibernated = 0;
+	}
 }
 
 /*
@@ -5059,7 +5129,7 @@ static int sv_evict_unconfirmed(struct uproc *u, uint64_t lo, uint64_t hi)
 		 * 空き (MEM_FREE) に戻すと、塊の頭の 4KB のビューを残したまま残り 60KB だけが空きになり、そこにはもう placeholder を
 		 * 作れず (64KB の境でないので予約できない) 4KB を置けない → arch 層の panic「user map failed」(iPad の起動で毎回)
 		 */
-		if (!sv_uv2(u->proc, (void *)(uintptr_t)u->sv[i].lo, MEM_PRESERVE_PLACEHOLDER))
+		if (!u->sv[i].hib && !sv_uv2(u->proc, (void *)(uintptr_t)u->sv[i].lo, MEM_PRESERVE_PLACEHOLDER))
 			eprintf("ydkd-xnu: 未確定の影ビューを外せない: %#llx (err=%lu)\n",
 				(unsigned long long)u->sv[i].lo, GetLastError());
 		if (ydk_perf) {
@@ -5182,21 +5252,24 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 	int keep_sv = 0;
 	if (u->nsv) {
 		AcquireSRWLockExclusive(&u->sv_lock);
-		if (u->sv_sid > 0) {
+		if (u->sv_sid > 0 && !u->sv_hibernated) {
 			for (size_t i = 0; i < u->nsv; i++)
 				u->sv[i].confirmed = 0;
 			keep_sv = 1;
 		} else {
 			for (size_t i = 0; i < u->nsv; i++) {
 				/* 跡は placeholder に戻し、下の 3. で塊を崩さずに解放する (12-15。sv_evict_unconfirmed と同じ訳) */
-				if (!sv_uv2(u->proc, (void *)(uintptr_t)u->sv[i].lo, MEM_PRESERVE_PLACEHOLDER)) {
-					ReleaseSRWLockExclusive(&u->sv_lock);
-					InterlockedIncrement64(&perf_reuse_fail_mem);
-					return 0;
+				if (!u->sv[i].hib) {
+					if (!sv_uv2(u->proc, (void *)(uintptr_t)u->sv[i].lo, MEM_PRESERVE_PLACEHOLDER)) {
+						ReleaseSRWLockExclusive(&u->sv_lock);
+						InterlockedIncrement64(&perf_reuse_fail_mem);
+						return 0;
+					}
+					n_views++;
 				}
-				n_views++;
 			}
 			u->nsv = 0;
+			u->sv_hibernated = 0;
 			u->sv_sid = 0;
 			u->sv_slide = 0;
 			u->sv_blo = 0;
@@ -5239,9 +5312,9 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 #define REUSE_A64_AOT_HI (REUSE_A64_JIT + (8ull << 30))
 #define REUSE_A64_DSC_LO (REUSE_A64_JIT + (16ull << 30))
 #define REUSE_A64_DSC_HI (REUSE_A64_JIT + (512ull << 30))
-/* その帯の、写したビューか、まだ写していない区画の placeholder (aot.c の a64_view_fault) */
+/* その帯の、写したビューか、まだ写していない区画の placeholder (aot.c の a64_view_fault / lz_trim_all) */
 #define REUSE_A64_KEPT(m, b, e) \
-	(((m).Type == MEM_MAPPED && (b) >= REUSE_A64_AOT_LO && (e) <= REUSE_A64_AOT_HI) || \
+	((((m).Type == MEM_MAPPED || (m).State == MEM_RESERVE) && (b) >= REUSE_A64_AOT_LO && (e) <= REUSE_A64_AOT_HI) || \
 	 (((m).Type == MEM_MAPPED || (m).State == MEM_RESERVE) && (b) >= REUSE_A64_DSC_LO && (e) <= REUSE_A64_DSC_HI))
 	struct pageset *kept_ph = NULL, *kept_ph64 = NULL;
 	uint64_t a = 0x10000;
@@ -5552,6 +5625,10 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 	u->m_trap_kern = 0;
 	u->pf_handout = 0;
 	u->warm_unconfirmed = keep_sv ? 1 : 0;
+	u->a64_hib = 0;
+	u->a64_trimmed = 0;
+	u->a64_last_sec = 0;
+	u->mapped_hib_n = 0;
 	u->hybrid_checked = 1;
 	u->trace_left = 0;
 	u->nexc_all = 0;
@@ -5846,7 +5923,7 @@ static void sv_place_run(struct uproc *u, HANDLE sec, int32_t sid, uint64_t slid
 		InterlockedIncrement64(&perf_sv_place_n);
 		InterlockedAdd64(&perf_sv_place_tsc, (LONG64)(__rdtsc() - t0));
 	}
-	if (v != (void *)(uintptr_t)lo || sv_add(u, lo, hi) < 0) {
+	if (v != (void *)(uintptr_t)lo || sv_add(u, lo, hi, sec, fo, wp) < 0) {
 		static volatile LONG logged;
 		if (InterlockedIncrement(&logged) <= 8)
 			eprintf("ydkd-xnu: 共有キャッシュのビューを置けない: ydkproc %d %#llx〜%#llx (err=%lu)\n",
@@ -5899,7 +5976,7 @@ static int32_t shadow_sync_locked(int32_t upid, int32_t sid, uint64_t slide, uin
 	uint32_t nn = 0;
 	int sim = sim_on();
 	/* 使い回しで持ち越した影: すでに同じ (sid, slide) で事前 map 済みで一致していれば即返す */
-	if (u->nsv && u->sv_sid == sid && u->sv_slide == slide) {
+	if (u->nsv && !u->sv_hibernated && u->sv_sid == sid && u->sv_slide == slide) {
 		uint64_t end0 = va + size;
 		int match = 1, any_need = 0;
 		uint32_t sim_nn = 0;
@@ -6074,7 +6151,7 @@ int32_t uproc_shadow_sync_units(const struct ydk_sh_units_req *req)
 		memset(hit, 0, nr);
 
 	uint32_t nhits = 0;
-	if (u->nsv && u->sv_sid == sid && u->sv_slide == slide) {
+	if (u->nsv && !u->sv_hibernated && u->sv_sid == sid && u->sv_slide == slide) {
 		AcquireSRWLockShared(&u->sv_lock);
 		if (u->sv_sid == sid && u->sv_slide == slide) {
 			uint32_t mi = 0;
@@ -6353,6 +6430,19 @@ static int32_t resume_suspended(struct uproc *u, int t, const struct ydk_uregs *
  * CreateRemoteThread、デバッグの知らせ 2 回 (作る、終わる)、イベントを作る手間を省く
  */
 #define IDLE_MAX 16
+static int idle_max_for(int a64)
+{
+	if (!a64)
+		return IDLE_MAX;
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_A64_IDLE_MAX");
+		v = e && *e ? atoi(e) : IDLE_MAX;
+		if (v < 0 || v > IDLE_MAX)
+			v = IDLE_MAX;
+	}
+	return v;
+}
 static int reuse_ok(void)
 {
 	static int v = -1;
@@ -6364,20 +6454,30 @@ static int reuse_ok(void)
 }
 
 /*
- * スレッドの作り置き (環境変数 YDK_THREAD_POOL=N。既定 0 = 使わない): ydkproc ごとに、使い回し待ちと作り置きを合わせて
+ * スレッドの作り置き (環境変数 YDK_THREAD_POOL=N、arm64 は YDK_A64_THREAD_POOL=N。既定 0 = 使わない): ydkproc ごとに、使い回し待ちと作り置きを合わせて
  * N 本になるように、ydkproc 自身に CreateThread で作らせておく (ushared.h の版 10)。ゲストがスレッドを作る時
  * (run_new_thread) は、できたものを th に入れて使い回しと同じ道で走らせる。前は urun の中で CreateRemoteThread を
  * 呼び、この PC では 1 回 1〜180 ms (最大 1.4 秒) かかって、その間ゲストの CPU が止まっていた (ページを開く 12 秒で
  * 66 回、12 秒。decisions-2026-12-04.md の「スレッドを作る重さ」)。デバッガーの口で TEB を書き換えない形 (reuse_ok) だけ
  */
-static int thread_pool_n(void)
+static int thread_pool_n(int a64)
 {
-	static int v = -1;
+	static int v = -1, va = -2;
 	if (v < 0) {
 		const char *e = getenv("YDK_THREAD_POOL");
 		v = e ? atoi(e) : 0;
 		if (v < 0 || v > 16)
 			v = 0;
+	}
+	if (a64) {
+		if (va == -2) {
+			const char *e = getenv("YDK_A64_THREAD_POOL");
+			va = e && *e ? atoi(e) : -1;
+			if (va > 16)
+				va = 16;
+		}
+		if (va >= 0)
+			return reuse_ok() ? va : 0;
 	}
 	return reuse_ok() ? v : 0;
 }
@@ -6399,6 +6499,7 @@ static void pool_harvest(struct uproc *u)
 					      DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE)) {
 			u->th[i] = h;
 			u->tid[i] = u->sh->mk[i].tid;
+			u->pcls[i] = 0; /* 新しい Windows のスレッドは普通の優先度。前にこの枠にいたスレッドの組を残すと、同じ組の時に thr_class が飛ばされる */
 			u->tctx_valid[i] = 0;
 			u->idle[i] = 1; /* 枠は US_FREE のまま: スレッドは host_wait で眠って待つ */
 			InterlockedIncrement64(&perf_thr_pool);
@@ -6414,7 +6515,7 @@ static void pool_harvest(struct uproc *u)
 /* 使い回し待ちと作り置きを合わせて N 本になるまで、ydkproc に作り置きを頼む (u->cs を持って。待たない) */
 static void pool_refill(struct uproc *u)
 {
-	int want = thread_pool_n();
+	int want = thread_pool_n(u->a64);
 	if (!want || !u->sh || !u->sh->mk_event || !u->sh->thread_entry)
 		return;
 	if (!u->mk_ev &&
@@ -6514,12 +6615,15 @@ static void spare_prethread(struct uproc *u)
 	 */
 }
 
-/* 新しいスレッドを作って走らせる (u->cs を持って呼ぶ。同じ ydkproc の枠の取り合いと uthread_exit を 1 つずつに) */
-static int32_t run_new_thread(struct uproc *u, int32_t *utid, const struct ydk_uregs *regs)
+static void thr_class(struct uproc *u, int32_t t, int cls);
+/* 新しいスレッドを作って走らせる (u->cs を持って呼ぶ。同じ ydkproc の枠の取り合いと uthread_exit を 1 つずつに)。cls は優先度の組 (thr_class) */
+static int32_t run_new_thread(struct uproc *u, int32_t *utid, const struct ydk_uregs *regs, int cls)
 {
+	const uint8_t ss = cls >> 2 & 1; /* 1 命令ずつ (YDK_UREGS_STEP) */
+	cls &= 3;
 	uint64_t tt0 = __rdtsc();
 	int32_t t = 0;
-	if (thread_pool_n())
+	if (thread_pool_n(u->a64))
 		pool_harvest(u); /* ydkproc が作り終えた作り置きを使い回し待ちに */
 	if (reuse_ok()) {
 		int hi = (int)u->slot_hi;
@@ -6550,6 +6654,8 @@ static int32_t run_new_thread(struct uproc *u, int32_t *utid, const struct ydk_u
 		u->tslot[t] = regs->gsbase;
 		u->tslot_set[t] = 1;
 		*utid = t;
+		thr_class(u, t, cls); /* 前のゲストのスレッドの優先度のまま走り出さない */
+		u->sh->a64_ss[t] = ss;
 		InterlockedExchange((volatile LONG *)&s->state, US_USER);
 		if (!s->child_spinning)
 			SetEvent(u->ev[t]);
@@ -6633,6 +6739,8 @@ static int32_t run_new_thread(struct uproc *u, int32_t *utid, const struct ydk_u
 		return -1;
 	}
 	u->pcls[t] = 0;
+	thr_class(u, t, cls);
+	u->sh->a64_ss[t] = ss;
 	uint64_t tp2 = ydk_perf ? __rdtsc() : 0;
 	*utid = t;
 	if (u->use_debug && !nopark)
@@ -6735,18 +6843,546 @@ static void thr_class(struct uproc *u, int32_t t, int cls)
 	}
 }
 
-static int32_t uproc_run_in(int32_t upid, int32_t *utid, const struct ydk_uregs *regs);
+static int32_t uproc_run_in(int32_t upid, int32_t *utid, const struct ydk_uregs *regs, int cls);
 int32_t uproc_run(int32_t upid, int32_t *utid, const struct ydk_uregs *regs)
 {
 	struct ydk_uregs r = *regs;
 	const int cls = (int)(r.rflags >> YDK_UREGS_CLS_SHIFT & 3);
-	r.rflags &= ~YDK_UREGS_CLS;
+	const uint8_t ss = (r.rflags & YDK_UREGS_STEP) != 0;
+	r.rflags &= ~(YDK_UREGS_CLS | YDK_UREGS_STEP);
 	struct uproc *u = *utid > 0 && *utid < YDK_USLOTS ? get(upid) : NULL;
 	if (u && u->pcls[*utid] != cls)
 		thr_class(u, *utid, cls);
-	return uproc_run_in(upid, utid, &r);
+	if (u && u->sh->a64_ss[*utid] != ss)
+		u->sh->a64_ss[*utid] = ss;
+	return uproc_run_in(upid, utid, &r, cls | ss << 2);
 }
-static int32_t uproc_run_in(int32_t upid, int32_t *utid, const struct ydk_uregs *regs)
+/* 休止していた u->sv を再マップする (trim_rw を排他で持って呼ぶ) */
+static void sv_wake_locked(struct uproc *u)
+{
+	if (!u->a64_hib)
+		return;
+	map_lock(u, "wake");
+	AcquireSRWLockExclusive(&u->sv_lock);
+	if (u->sv_hibernated) {
+		for (size_t i = 0; i < u->nsv; i++) {
+			if (!u->sv[i].hib)
+				continue;
+			void *lo = (void *)(uintptr_t)u->sv[i].lo;
+			SIZE_T len = (SIZE_T)(u->sv[i].hi - u->sv[i].lo);
+			int ok = 1;
+			if (u->sv[i].hib == 2)
+				ok = sv_va2(u->proc, lo, len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0) == lo;
+			if (ok)
+				ok = sv_mv3(u->sv[i].sec, u->proc, lo, u->sv[i].foff, len, MEM_REPLACE_PLACEHOLDER, u->sv[i].prot, NULL, 0) == lo;
+			if (!ok) {
+				static volatile LONG logged;
+				if (InterlockedIncrement(&logged) <= 16)
+					eprintf("ydkd-xnu: 休止した共有キャッシュのビューを戻せない: ydkproc %d (%s) %#llx〜%#llx hib=%u (err=%lu)\n",
+						(int)(u - up), u->name[0] ? u->name : "?", (unsigned long long)u->sv[i].lo,
+						(unsigned long long)u->sv[i].hi, (unsigned)u->sv[i].hib, GetLastError());
+			} else {
+				u->sv[i].hib = 0;
+			}
+		}
+		u->sv_hibernated = 0;
+		InterlockedIncrement64(&perf_a64_trim_wake);
+	}
+	u->a64_hib = 0;
+	ReleaseSRWLockExclusive(&u->sv_lock);
+	LeaveCriticalSection(&u->map_cs);
+}
+
+/* arm64 スレッドを安全終了させて a64_thr / hctx / ev_child を解放する (u->cs 保持中)。終了を確認できたら 1 */
+static int a64_clean_exit_slot(struct uproc *u, int utid, DWORD wait_ms)
+{
+	struct ydk_uslot *s = &u->sh->slot[utid];
+	s->fresh_fp = 2;
+	InterlockedExchange((volatile LONG *)&s->state, US_USER);
+	SetEvent(u->ev[utid]);
+	if (WaitForSingleObject(u->th[utid], wait_ms) == WAIT_OBJECT_0) {
+		InterlockedIncrement64(&perf_a64_thr_clean);
+		return 1;
+	}
+	return 0;
+}
+
+static void a64_clear_slot(struct uproc *u, int utid)
+{
+	struct ydk_uslot *s = &u->sh->slot[utid];
+	u->idle[utid] = 0;
+	CloseHandle(u->th[utid]);
+	CloseHandle(u->ev[utid]);
+	u->th[utid] = NULL;
+	u->ev[utid] = NULL;
+	s->child_spinning = 0;
+	s->fresh_fp = 0;
+	s->ulock_wait = 0;
+	s->ulock_abort = 0;
+	s->a64_stop = 0;
+	s->a64_set = 0;
+	s->t_post = 0;
+	s->t_run = 0;
+	s->a64_cpu = 0;
+	s->state = US_FREE;
+	u->gsb[utid] = 0;
+	u->teb[utid] = 0;
+	u->tslot_set[utid] = 0;
+	u->poisoned[utid] = 0;
+}
+
+/* 休止中 arm64 プロセスの通常ゲストビュー (u->mapped) を 64 KB 塊単位で MEM_FREE へ戻す (map_cs + sv_lock 共有保持中) */
+static void map_hib_locked(struct uproc *u)
+{
+	struct pageset *s = u->mapped;
+	if (!s || !s->n || !sv_uv2 || !a64_map_hib_on())
+		return;
+	pta_evict(u, 0, UINT64_MAX);
+	const uint64_t lo_lim = 0x100000000ull, hi_lim = 0x7ff000000000ull;
+	int64_t nhib_pg = 0;
+
+	/* パス 1: PS_BIG (64 KB 以上の大ビュー) をビュー単位で即 MEM_FREE 解放 */
+	for (size_t j = 0; j < s->cap; j++) {
+		uint64_t a = s->slot[j];
+		if (a <= 1)
+			continue;
+		uint64_t val = s->val[j];
+		if (!(val & PS_BIG) || (val & PS_HIB) || !(val & 0x800u))
+			continue;
+		uint64_t vsz = 0, vh = big_head(u, a, &vsz);
+		if (vh < lo_lim || vh + vsz > hi_lim || ((vh | vsz) & 0xffffull) ||
+		    busy_hit(u, vh, vh + vsz) || sv_hit_locked(u, vh, vh + vsz))
+			continue;
+		int all_ok = 1;
+		for (uint64_t o = 0; o < vsz; o += 0x1000) {
+			uint64_t pv = ps_val(s, vh + o);
+			if (!(pv & PS_BIG) || (pv & PS_HIB) || !(pv & 0x800u)) {
+				all_ok = 0;
+				break;
+			}
+		}
+		if (!all_ok)
+			continue;
+		if (!sv_uv2(u->proc, (void *)(uintptr_t)vh, 0))
+			continue;
+		for (uint64_t o = 0; o < vsz; o += 0x10000) {
+			if (u->hv)
+				ps_del(u->hv, vh + o);
+			if (u->ph64)
+				ps_del(u->ph64, vh + o);
+		}
+		for (uint64_t o = 0; o < vsz; o += 0x1000) {
+			size_t idx = ps_find(s, vh + o);
+			if (idx != SIZE_MAX)
+				s->val[idx] = (s->val[idx] & ~PS_BIG) | PS_HIB;
+		}
+		uint32_t np = (uint32_t)(vsz >> 12);
+		InterlockedAdd(&u->mapped_hib_n, (LONG)np);
+		nhib_pg += np;
+	}
+
+	/* パス 2: 4 KB ビュー群を 64 KB 塊単位で MEM_FREE 解放 */
+	for (size_t j = 0; j < s->cap; j++) {
+		uint64_t a = s->slot[j];
+		if (a <= 1)
+			continue;
+		uint64_t val = s->val[j];
+		if ((val & (PS_BIG | PS_HIB)) || !(val & 0x800u))
+			continue;
+		uint64_t c = a & ~0xffffull;
+		if (c < lo_lim || c + 0x10000 > hi_lim || busy_hit(u, c, c + 0x10000) || sv_hit_locked(u, c, c + 0x10000))
+			continue;
+		int ok = 1, np = 0;
+		size_t idxs[16];
+		for (int k = 0; k < 16; k++) {
+			size_t idx = ps_find(s, c + ((uint64_t)k << 12));
+			idxs[k] = idx;
+			if (idx == SIZE_MAX)
+				continue;
+			uint64_t pv = s->val[idx];
+			if ((pv & (PS_BIG | PS_HIB)) || !(pv & 0x800u)) {
+				ok = 0;
+				break;
+			}
+			np++;
+		}
+		if (!ok || np == 0)
+			continue;
+		/* 塊 [c, c+64KB) が完全にビュー / placeholder / 空きだけで構成されていることを確認 */
+		uint64_t mv[16];
+		int nmv = 0;
+		uint64_t cur = c;
+		while (cur < c + 0x10000) {
+			MEMORY_BASIC_INFORMATION mi;
+			if (VirtualQueryEx(u->proc, (void *)(uintptr_t)cur, &mi, sizeof mi) != sizeof mi || !mi.RegionSize) {
+				ok = 0;
+				break;
+			}
+			uint64_t b = (uint64_t)(uintptr_t)mi.BaseAddress, e = b + mi.RegionSize;
+			if (e <= cur) {
+				ok = 0;
+				break;
+			}
+			if (mi.State == MEM_FREE) {
+				cur = e < c + 0x10000 ? e : c + 0x10000;
+				continue;
+			}
+			if (b < c || e > c + 0x10000 || (uint64_t)(uintptr_t)mi.AllocationBase != b) {
+				ok = 0;
+				break;
+			}
+			if (mi.Type == MEM_MAPPED) {
+				if (nmv >= 16) {
+					ok = 0;
+					break;
+				}
+				mv[nmv++] = b;
+			} else if (!(mi.State == MEM_RESERVE && mi.Type == MEM_PRIVATE && mi.AllocationProtect == PAGE_NOACCESS)) {
+				ok = 0;
+				break;
+			}
+			cur = e;
+		}
+		if (!ok || nmv == 0)
+			continue;
+		int unmapped_all = 1;
+		for (int i = 0; i < nmv; i++) {
+			if (!sv_uv2(u->proc, (void *)(uintptr_t)mv[i], MEM_PRESERVE_PLACEHOLDER)) {
+				unmapped_all = 0;
+				break;
+			}
+		}
+		if (!unmapped_all)
+			continue;
+		/* 塊内の placeholder 連続区間をまとめて MEM_FREE へ解放 */
+		int freed_all = 1;
+		cur = c;
+		while (cur < c + 0x10000) {
+			MEMORY_BASIC_INFORMATION mi;
+			if (VirtualQueryEx(u->proc, (void *)(uintptr_t)cur, &mi, sizeof mi) != sizeof mi || !mi.RegionSize) {
+				freed_all = 0;
+				break;
+			}
+			uint64_t b = (uint64_t)(uintptr_t)mi.BaseAddress, e = b + mi.RegionSize;
+			if (mi.State == MEM_FREE) {
+				cur = e < c + 0x10000 ? e : c + 0x10000;
+				continue;
+			}
+			if (mi.State != MEM_RESERVE || mi.Type != MEM_PRIVATE || mi.AllocationProtect != PAGE_NOACCESS || b < c || e > c + 0x10000) {
+				freed_all = 0;
+				break;
+			}
+			uint64_t run_lo = b, run_hi = e;
+			int cnt = 1;
+			while (run_hi < c + 0x10000) {
+				MEMORY_BASIC_INFORMATION m2;
+				if (VirtualQueryEx(u->proc, (void *)(uintptr_t)run_hi, &m2, sizeof m2) != sizeof m2 || !m2.RegionSize)
+					break;
+				uint64_t b2 = (uint64_t)(uintptr_t)m2.BaseAddress, e2 = b2 + m2.RegionSize;
+				if (b2 != run_hi || m2.State != MEM_RESERVE || m2.Type != MEM_PRIVATE ||
+				    m2.AllocationProtect != PAGE_NOACCESS || e2 > c + 0x10000)
+					break;
+				run_hi = e2;
+				cnt++;
+			}
+			if (cnt > 1)
+				(void)VirtualFreeEx(u->proc, (void *)(uintptr_t)run_lo, (SIZE_T)(run_hi - run_lo),
+						    MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+			if (!VirtualFreeEx(u->proc, (void *)(uintptr_t)run_lo, 0, MEM_RELEASE)) {
+				freed_all = 0;
+				break;
+			}
+			cur = run_hi;
+		}
+		if (freed_all) {
+			if (u->ph)
+				ps_range(u->ph, c, c + 0x10000, 1);
+			if (u->ph64)
+				ps_del(u->ph64, c);
+		}
+		for (int k = 0; k < 16; k++) {
+			if (idxs[k] != SIZE_MAX)
+				s->val[idxs[k]] |= PS_HIB;
+		}
+		InterlockedAdd(&u->mapped_hib_n, np);
+		nhib_pg += np;
+	}
+	if (nhib_pg)
+		InterlockedAdd64(&perf_a64_map_hib_pg, nhib_pg);
+	/* 休止後に空になった pageset (ph / ph64 / hv) を解放して ydkd-xnu 側ヒープも返す */
+	if (u->ph && u->ph->n == 0) {
+		ps_free(u->ph);
+		free(u->ph);
+		u->ph = NULL;
+	}
+	if (u->ph64 && u->ph64->n == 0) {
+		ps_free(u->ph64);
+		free(u->ph64);
+		u->ph64 = NULL;
+	}
+	if (u->hv && u->hv->n == 0) {
+		ps_free(u->hv);
+		free(u->hv);
+		u->hv = NULL;
+	}
+}
+
+/* 休止中の u->mapped ページ (PS_HIB) で起きたフォルトを XNU を通さずに 64 KB 塊単位で即時復帰する。解決できたら 1 */
+static int hib_fault_try(struct uproc *u, int32_t id, int t)
+{
+	if (!u->a64 || !u->mapped_hib_n)
+		return 0;
+	struct ydk_uslot *s = &u->sh->slot[t];
+	if (s->kind != YDK_UEV_FAULT)
+		return 0;
+	uint64_t va = s->addr & ~0xfffull;
+	map_lock(u, "hibfault");
+	uint64_t cur = u->mapped ? ps_val(u->mapped, va) : 0;
+	if (!(cur & PS_HIB)) {
+		LeaveCriticalSection(&u->map_cs);
+		return 0;
+	}
+	uint32_t prot = (uint32_t)(cur & 7);
+	/* 本物の権限違反 (書き込み不可ページへの書き込み = COW 等、実行不可への実行) は XNU の vm_fault へ渡す */
+	if (((s->err & 2) && !(prot & YDK_PROT_WRITE)) || ((s->err & 0x10) && !(prot & YDK_PROT_EXEC))) {
+		LeaveCriticalSection(&u->map_cs);
+		return 0;
+	}
+	uint64_t c = va & ~0xffffull;
+	int all16 = 1, nhas = 0;
+	uint64_t pa0 = 0, p_pa[16];
+	uint32_t pr0 = 0, p_pr[16];
+	uint8_t p_has[16];
+	for (int k = 0; k < 16; k++) {
+		uint64_t v = ps_val(u->mapped, c + ((uint64_t)k << 12));
+		if (v & PS_HIB) {
+			p_has[k] = 1;
+			p_pa[k] = v & ~0xfffull;
+			p_pr[k] = (uint32_t)(v & 7);
+			nhas++;
+			if (k == 0) {
+				pa0 = p_pa[0];
+				pr0 = p_pr[0];
+			} else if (p_pa[k] != pa0 + ((uint64_t)k << 12) || p_pr[k] != pr0) {
+				all16 = 0;
+			}
+		} else {
+			p_has[k] = 0;
+			all16 = 0;
+		}
+	}
+	int32_t rr = 0;
+	if (all16 && bigview_on()) {
+		for (int k = 0; k < 16; k++)
+			ps_del(u->mapped, c + ((uint64_t)k << 12));
+		InterlockedAdd(&u->mapped_hib_n, -16);
+		if (big_map_try(u, c, pa0, pr0) != 0) {
+			for (int k = 0; k < 16; k++)
+				rr |= umap_locked(id, c + ((uint64_t)k << 12), pa0 + ((uint64_t)k << 12), 0x1000, pr0);
+		}
+	} else {
+		for (int k = 0; k < 16; k++) {
+			if (!p_has[k])
+				continue;
+			rr |= umap_locked(id, c + ((uint64_t)k << 12), p_pa[k], 0x1000, p_pr[k]);
+		}
+	}
+	LeaveCriticalSection(&u->map_cs);
+	if (rr != 0)
+		return 0;
+	InterlockedIncrement64(&perf_a64_map_wake_n);
+	InterlockedAdd64(&perf_a64_map_wake_pg, nhas);
+	uint32_t now_s = (uint32_t)(GetTickCount64() >> 10);
+	if (u->a64_last_sec != now_s)
+		u->a64_last_sec = now_s;
+	InterlockedExchange((volatile LONG *)&s->state, US_USER);
+	if (!s->child_spinning)
+		SetEvent(u->ev[t]);
+	return 1;
+}
+
+/* 一定時間動きのない arm64 ydkproc のキャッシュ (JIT/AOT/遅延ビュー/共有キャッシュ影/通常ビュー/余剰アイドルスレッド) を回収する */
+static void a64_trim_one(int32_t id, uint32_t now_s)
+{
+	int how = uproc_read_enter(RD_CPUS - 1, id);
+	struct uproc *u = get(id);
+	if (!u || !u->a64 || u->destroying || u->a64_trimmed || !u->proc || !u->sh ||
+	    (uint32_t)(now_s - u->a64_last_sec) < (uint32_t)a64_trim_sec) {
+		uproc_read_exit(RD_CPUS - 1, how);
+		return;
+	}
+	if (!TryAcquireSRWLockExclusive(&u->trim_rw)) {
+		uproc_read_exit(RD_CPUS - 1, how);
+		return;
+	}
+	if (u->used != UP_READY || u->destroying || u->a64_trimmed ||
+	    (uint32_t)(now_s - u->a64_last_sec) < (uint32_t)a64_trim_sec ||
+	    WaitForSingleObject(u->proc, 0) != WAIT_TIMEOUT) {
+		ReleaseSRWLockExclusive(&u->trim_rw);
+		uproc_read_exit(RD_CPUS - 1, how);
+		return;
+	}
+	EnterCriticalSection(&u->cs);
+	/* 作成済みで未回収の作り置きスレッド (u->pool[i] == 1, mk[i].ready == 1) をここで回収する。これをしないと 2 本以上のプロセスが永久に縮小されない */
+	pool_harvest(u);
+	int hi = (int)u->slot_hi;
+	if (hi >= YDK_USLOTS)
+		hi = YDK_USLOTS - 1;
+	int all_idle = 1, live_cnt = 0;
+	for (int i = 1; i <= hi && all_idle; i++) {
+		if (u->pool[i]) {
+			InterlockedIncrement64(&perf_a64_trim_skip_pool);
+			all_idle = 0;
+			break;
+		}
+		if (!u->th[i])
+			continue;
+		struct ydk_uslot *s = &u->sh->slot[i];
+		if (u->dsusp[i] || s->child_spinning || s->ulock_wait) {
+			InterlockedIncrement64(&perf_a64_trim_skip_ulock);
+			all_idle = 0;
+			break;
+		}
+		if (u->idle[i]) {
+			if (s->state != US_FREE) {
+				InterlockedIncrement64(&perf_a64_trim_skip_state);
+				all_idle = 0;
+			}
+		} else {
+			if (s->state != US_KERNEL) {
+				InterlockedIncrement64(&perf_a64_trim_skip_state);
+				all_idle = 0;
+			} else {
+				live_cnt++;
+			}
+		}
+	}
+	if (!all_idle || __atomic_load_n(&u->async_lane, __ATOMIC_ACQUIRE) != 0)
+		goto out_cs;
+
+	/* 使い回し待ちスレッドを安全終了してスタック + a64_thr を返す (現役スレッドが別にあれば枠 1 のアイドルも解放) */
+	for (int i = live_cnt > 0 ? 1 : 2; i <= hi; i++) {
+		if (u->idle[i] && u->th[i] && u->sh->slot[i].state == US_FREE && !u->dsusp[i]) {
+			if (a64_clean_exit_slot(u, i, 500)) {
+				a64_clear_slot(u, i);
+				InterlockedIncrement64(&perf_a64_trim_idle_thr);
+			} else {
+				goto out_cs;
+			}
+		}
+	}
+
+	/* ydkproc 内部 (JIT/AOT/遅延ビュー/jc2/img) の縮小を mk スレッドへ頼む */
+	if (!u->mk_ev && u->sh->mk_event &&
+	    !DuplicateHandle(u->proc, (HANDLE)(uintptr_t)u->sh->mk_event, GetCurrentProcess(), &u->mk_ev, EVENT_MODIFY_STATE, FALSE, 0))
+		u->mk_ev = NULL;
+	if (u->mk_ev && __atomic_load_n(&u->sh->a64_recycle, __ATOMIC_ACQUIRE) == 0) {
+		InterlockedExchange((volatile LONG *)&u->sh->a64_recycle, 10);
+		SetEvent(u->mk_ev);
+		ULONGLONG w0 = GetTickCount64();
+		for (int w = 0; __atomic_load_n(&u->sh->a64_recycle, __ATOMIC_ACQUIRE) == 10; w++) {
+			if (w % 32 == 31 && WaitForSingleObject(u->proc, 0) != WAIT_TIMEOUT)
+				break;
+			if (GetTickCount64() - w0 > 5000)
+				break;
+			if (w < 200)
+				YieldProcessor();
+			else
+				Sleep(1);
+		}
+		LONG res = InterlockedExchange((volatile LONG *)&u->sh->a64_recycle, 0);
+		if (res == 11)
+			InterlockedIncrement64(&perf_a64_trim_child_ok);
+		else
+			InterlockedIncrement64(&perf_a64_trim_child_skip);
+	}
+
+	/* 共有キャッシュの影ビュー (u->sv) と通常ゲストビュー (u->mapped) を外してページテーブルを返す */
+	if (sv_uv2 && sv_va2 && sv_mv3) {
+		map_lock(u, "hib");
+		if (u->nsv) {
+			AcquireSRWLockExclusive(&u->sv_lock);
+			size_t nhib = 0, ndrop = 0, out = 0, n_unconf = 0;
+			for (size_t i = 0; i < u->nsv; i++) {
+				struct sview e = u->sv[i];
+				uint64_t lo = e.lo, hi_v = e.hi;
+				/* 使い回しで持ち越した未確定かつ 64 KB 境界揃いのビューは休止せず即破棄 (復帰時に張り直す必要もない) */
+				if (!e.confirmed && ((lo | hi_v) & 0xffffull) == 0) {
+					if (!e.hib) {
+						if (sv_uv2(u->proc, (void *)(uintptr_t)lo, 0)) {
+							ndrop++;
+							continue;
+						}
+					} else if (e.hib == 2) {
+						ndrop++;
+						continue;
+					}
+				}
+				if (!e.hib) {
+					if (((lo | hi_v) & 0xffffull) == 0) {
+						if (sv_uv2(u->proc, (void *)(uintptr_t)lo, 0)) {
+							e.hib = 2;
+							nhib++;
+						}
+					} else {
+						if (sv_uv2(u->proc, (void *)(uintptr_t)lo, MEM_PRESERVE_PLACEHOLDER)) {
+							e.hib = 1;
+							nhib++;
+						}
+					}
+				} else {
+					nhib++;
+				}
+				if (!e.confirmed)
+					n_unconf++;
+				u->sv[out++] = e;
+			}
+			u->nsv = out;
+			if (!n_unconf)
+				u->warm_unconfirmed = 0;
+			if (nhib) {
+				u->sv_hibernated = 1;
+				u->a64_hib = 2;
+			} else {
+				u->sv_hibernated = 0;
+				u->a64_hib = 0;
+			}
+			if (nhib + ndrop)
+				InterlockedAdd64(&perf_a64_trim_sv, (LONG64)(nhib + ndrop));
+			ReleaseSRWLockExclusive(&u->sv_lock);
+		}
+		AcquireSRWLockShared(&u->sv_lock);
+		map_hib_locked(u);
+		ReleaseSRWLockShared(&u->sv_lock);
+		LeaveCriticalSection(&u->map_cs);
+	}
+	u->a64_trimmed = 1;
+	InterlockedIncrement64(&perf_a64_trim_n);
+out_cs:
+	LeaveCriticalSection(&u->cs);
+	ReleaseSRWLockExclusive(&u->trim_rw);
+	uproc_read_exit(RD_CPUS - 1, how);
+}
+
+static DWORD WINAPI a64_trim_thread(void *arg)
+{
+	(void)arg;
+	DWORD period = a64_trim_sec < 5 ? 1000 : 5000;
+	for (;;) {
+		Sleep(period);
+		uint32_t now_s = (uint32_t)(GetTickCount64() >> 10);
+		for (int32_t id = 1; id <= MAX_UPROC; id++) {
+			if (up[id].used != UP_READY || !up[id].a64 || up[id].destroying || up[id].a64_trimmed)
+				continue;
+			if ((uint32_t)(now_s - up[id].a64_last_sec) < (uint32_t)a64_trim_sec)
+				continue;
+			a64_trim_one(id, now_s);
+		}
+	}
+	return 0;
+}
+
+static int32_t uproc_run_in(int32_t upid, int32_t *utid, const struct ydk_uregs *regs, int cls)
 {
 	struct uproc *u = get(upid);
 	if (u)
@@ -6759,44 +7395,65 @@ static int32_t uproc_run_in(int32_t upid, int32_t *utid, const struct ydk_uregs 
 			upid > 0 && upid <= MAX_UPROC ? (int)up[upid].used : -1, *utid, (unsigned long long)regs->rip);
 		return -1;
 	}
+	int locked_trim = 0;
+	if (u->a64) {
+		uint32_t now_s = (uint32_t)(GetTickCount64() >> 10);
+		if (u->a64_last_sec != now_s)
+			u->a64_last_sec = now_s;
+		if (u->a64_trimmed)
+			u->a64_trimmed = 0;
+		AcquireSRWLockShared(&u->trim_rw);
+		while (u->a64_hib) {
+			ReleaseSRWLockShared(&u->trim_rw);
+			AcquireSRWLockExclusive(&u->trim_rw);
+			if (u->a64_hib)
+				sv_wake_locked(u);
+			ReleaseSRWLockExclusive(&u->trim_rw);
+			AcquireSRWLockShared(&u->trim_rw);
+		}
+		locked_trim = 1;
+	}
+	int32_t ret = 0;
 	int32_t t = *utid;
 	if (t == 0) {
 		EnterCriticalSection(&u->cs);
-		int32_t r = run_new_thread(u, utid, regs);
+		ret = run_new_thread(u, utid, regs, cls);
 		LeaveCriticalSection(&u->cs);
-		if (r != 0)
+		if (ret != 0)
 			eprintf("ydkd-xnu: urun: ydkproc %d (%s) に新しいスレッドを走らせられない (rip %#llx、終わらせ中 %ld)\n", upid,
 				u->name[0] ? u->name : "?", (unsigned long long)regs->rip, (long)u->destroying);
-		return r;
 	} else {
 		if (t <= 0 || t >= YDK_USLOTS || !u->th[t]) {
 			eprintf("ydkd-xnu: urun: ydkproc %d の枠 %d にスレッドが無い\n", upid, t);
-			return -1;
+			ret = -1;
+		} else {
+			struct ydk_uslot *s = &u->sh->slot[t];
+			if (u->dsusp[t]) {
+				ret = resume_suspended(u, t, regs, 1); /* デバッガーの口のトラップで止めたスレッド */
+			} else if (regs->rflags & YDK_UREGS_ASIS) {
+				eprintf("ydkd-xnu: urun: 枠 %d は止めていないのに「そのまま続ける」を頼まれた\n", t);
+				ret = -1;
+			} else if (s->state == US_STOPPED) {
+				ret = resume_suspended(u, t, regs, 0); /* uproc_stop で止めたスレッド */
+			} else {
+				s->regs = *regs;
+				s->t_run = __rdtsc();
+				/*
+				 * 枠の道で続けるのは、VEH の口のトラップと syscall の速い経路。どちらも ydkproc が TlsSlots[63] に gsbase を
+				 * 書くので、デバッガーの口の覚え (resume_suspended が書いた値) もそれに合わせる
+				 */
+				u->tslot[t] = regs->gsbase;
+				u->tslot_set[t] = 1;
+				InterlockedExchange((volatile LONG *)&s->state, US_USER);
+				/* 相手が空回りで待っていれば、イベントは鳴らさない (ushared.h の YDK_SPIN_US) */
+				if (!s->child_spinning)
+					SetEvent(u->ev[t]);
+			}
 		}
-		struct ydk_uslot *s = &u->sh->slot[t];
-		if (u->dsusp[t])
-			return resume_suspended(u, t, regs, 1); /* デバッガーの口のトラップで止めたスレッド */
-		if (regs->rflags & YDK_UREGS_ASIS) {
-			eprintf("ydkd-xnu: urun: 枠 %d は止めていないのに「そのまま続ける」を頼まれた\n", t);
-			return -1;
-		}
-		if (s->state == US_STOPPED)
-			return resume_suspended(u, t, regs, 0); /* uproc_stop で止めたスレッド */
-		s->regs = *regs;
-		s->t_run = __rdtsc();
-		/*
-		 * 枠の道で続けるのは、VEH の口のトラップと syscall の速い経路。どちらも ydkproc が TlsSlots[63] に gsbase を
-		 * 書くので、デバッガーの口の覚え (resume_suspended が書いた値) もそれに合わせる
-		 */
-		u->tslot[t] = regs->gsbase;
-		u->tslot_set[t] = 1;
-		InterlockedExchange((volatile LONG *)&s->state, US_USER);
-		/* 相手が空回りで待っていれば、イベントは鳴らさない (ushared.h の YDK_SPIN_US) */
-		if (s->child_spinning)
-			return 0;
 	}
-	SetEvent(u->ev[t]);
-	return 0;
+	if (locked_trim)
+		ReleaseSRWLockShared(&u->trim_rw);
+	return ret;
 }
 
 /* デバッガーが書いた番地を覚える (host ops 版 34 の udbg_site。パッチ 0036) */
@@ -6805,6 +7462,32 @@ int32_t uproc_dbg_site(int32_t upid, uint64_t addr, uint64_t len)
 	struct uproc *u = get(upid);
 	if (!u || !len)
 		return -1;
+	if (len & YDK_DBGSITE_A64) {
+		if (!u->a64 || !u->sh)
+			return 0;
+		EnterCriticalSection(&u->cs);
+		/* 捨てるのはページごとなので、まだ済んでいない同じページは 1 つにする (debugserver は 1 か所に、書き込みとキャッシュの掃除の 2 回来る) */
+		const uint32_t n = u->sh->a64_dbg_n;
+		const uint64_t lo = addr & ~0xfffull, sz = ((addr + (len & ~YDK_DBGSITE_A64) + 0xfff) & ~0xfffull) - lo;
+		int dup = 0;
+		for (uint32_t k = __atomic_load_n(&u->sh->a64_dbg_seen, __ATOMIC_ACQUIRE); k != n && n - k <= YDK_A64DBG_N && !dup; k++)
+			dup = u->sh->a64_dbg[k % YDK_A64DBG_N].addr == lo && u->sh->a64_dbg[k % YDK_A64DBG_N].len == sz;
+		if (dup && __atomic_load_n(&u->sh->a64_dbg_seen, __ATOMIC_SEQ_CST) == n)
+			dup = 0; /* 見ている間に済んだ: もう一度頼む */
+		if (!dup) {
+			u->sh->a64_dbg[n % YDK_A64DBG_N].addr = lo;
+			u->sh->a64_dbg[n % YDK_A64DBG_N].len = sz;
+			__atomic_store_n(&u->sh->a64_dbg_n, n + 1, __ATOMIC_SEQ_CST);
+		}
+		/* 変換したコードの途中 (フォルトの答え待ちなど) にいるスレッドも、次の切れ目で一度出てこさせる */
+		for (int i = 1; i <= (int)u->slot_hi && i < YDK_USLOTS; i++)
+			if (u->sh->slot[i].state != US_FREE)
+				InterlockedExchange((volatile LONG *)&u->sh->slot[i].a64_stop, 1);
+		LeaveCriticalSection(&u->cs);
+		return 0;
+	}
+	if (u->a64)
+		return 0;
 	LONG k = InterlockedIncrement(&u->dbgs_n) - 1;
 	int i = (int)(k % UDBGS_N);
 	u->dbgs_hi[i] = 0; /* 書き終えるまでは当たらないように */
@@ -6996,6 +7679,8 @@ static int32_t poll_one(int32_t id, int full, struct ydk_uevent *ev)
 			continue;
 		if (InterlockedCompareExchange((volatile LONG *)&s->state, US_KERNEL, US_PENDING) != US_PENDING)
 			continue;
+		if (hib_fault_try(u, id, t))
+			continue;
 		if (t > u->slot_hi) {
 			static volatile LONG missed;
 			if (InterlockedIncrement(&missed) <= 20)
@@ -7101,6 +7786,14 @@ int32_t uproc_take(int32_t upid, int32_t utid, struct ydk_uevent *ev)
 	if (s->state != US_PENDING ||
 	    InterlockedCompareExchange((volatile LONG *)&s->state, US_KERNEL, US_PENDING) != US_PENDING)
 		return 0;
+	if (hib_fault_try(u, upid, utid)) {
+		if (mailbox) {
+			int32_t seen = uproc_poll_seen;
+			if (mailbox->count == seen + 1)
+				InterlockedCompareExchange((volatile LONG *)&uproc_poll_seen, seen + 1, seen);
+		}
+		return 0;
+	}
 	s->t_pick = __rdtsc();
 	st_nowake++;
 	/*
@@ -7133,35 +7826,24 @@ void uproc_thread_exit(int32_t upid, int32_t utid)
 	int nidle = 0;
 	for (int i = 1; i < YDK_USLOTS; i++)
 		nidle += u->idle[i];
-	if (u->th[utid] && !u->idle[utid] && reuse_ok() && !u->dsusp[utid] && s->state == US_KERNEL && nidle < IDLE_MAX) {
+	if (u->th[utid] && !u->idle[utid] && reuse_ok() && !u->dsusp[utid] && s->state == US_KERNEL && nidle < idle_max_for(u->a64)) {
 		/* 速い経路で答えを待っている (ホストのコードの中): 終わらせずに取っておく (run_new_thread が使い回す) */
 		u->idle[utid] = 1;
 		u->tctx_valid[utid] = 0;
 		InterlockedExchange((volatile LONG *)&s->state, US_FREE);
 	} else if (u->th[utid]) {
-		u->idle[utid] = 0;
-		/* 番号を覚えてから終わらせる (途中だった例外の知らせが後から届く。dbg_exception) */
-		u->dead_tid[(uint32_t)u->dead_n % YDK_USLOTS] = u->tid[utid];
-		InterlockedIncrement(&u->dead_n);
-		TerminateThread(u->th[utid], 0);
-		CloseHandle(u->th[utid]);
-		CloseHandle(u->ev[utid]);
-		u->th[utid] = NULL;
-		u->ev[utid] = NULL;
-		s->child_spinning = 0;
-		s->fresh_fp = 0;
-		s->ulock_wait = 0;
-		s->ulock_abort = 0;
-		s->a64_stop = 0;
-		s->a64_set = 0;
-		s->t_post = 0;
-		s->t_run = 0;
-		s->a64_cpu = 0;
-		s->state = US_FREE;
-		u->gsb[utid] = 0;
-		u->teb[utid] = 0;
-		u->tslot_set[utid] = 0;
-		u->poisoned[utid] = 0;
+		int clean = 0;
+		if (u->a64 && !u->dsusp[utid] && (s->state == US_KERNEL || (u->idle[utid] && s->state == US_FREE)))
+			clean = a64_clean_exit_slot(u, utid, 200);
+		if (!clean) {
+			/* 番号を覚えてから終わらせる (途中だった例外の知らせが後から届く。dbg_exception) */
+			u->dead_tid[(uint32_t)u->dead_n % YDK_USLOTS] = u->tid[utid];
+			InterlockedIncrement(&u->dead_n);
+			TerminateThread(u->th[utid], 0);
+			if (u->a64)
+				InterlockedIncrement64(&perf_a64_thr_term);
+		}
+		a64_clear_slot(u, utid);
 	}
 	LeaveCriticalSection(&u->cs);
 }
@@ -7323,6 +8005,15 @@ void uproc_perf_dump(void)
 			"外したビュー %.0f 枚\n", a64_reuse_ok, a64_reuse_ng, a64_reuse_no, (double)a64_reuse_tsc / t / n, (double)a64_reuse_child_tsc / t / n,
 			(double)a64_reuse_views / n);
 	}
+	if (perf_a64_thr_clean + perf_a64_thr_term)
+		eprintf("ydkd-xnu: perf: arm64 スレッド終了: 安全解放 %lld 本、強制終了 %lld 本\n",
+			(long long)perf_a64_thr_clean, (long long)perf_a64_thr_term);
+	if (perf_a64_trim_n || perf_a64_trim_wake)
+		eprintf("ydkd-xnu: perf: arm64 休止縮小 (YDK_A64_IDLE_TRIM=%d): 縮小 %lld 回 (子 OK %lld / skip %lld)、影ビュー休止 %lld 枚、復帰 %lld 回、余剰スレッド解放 %lld 本、通常ページ休止 %lld 枚 (復帰 %lld 回 / %lld 枚)、見送り (pool %lld / state %lld / ulock %lld)\n",
+			a64_trim_sec, (long long)perf_a64_trim_n, (long long)perf_a64_trim_child_ok, (long long)perf_a64_trim_child_skip,
+			(long long)perf_a64_trim_sv, (long long)perf_a64_trim_wake, (long long)perf_a64_trim_idle_thr,
+			(long long)perf_a64_map_hib_pg, (long long)perf_a64_map_wake_n, (long long)perf_a64_map_wake_pg,
+			(long long)perf_a64_trim_skip_pool, (long long)perf_a64_trim_skip_state, (long long)perf_a64_trim_skip_ulock);
 	eprintf("ydkd-xnu: perf: 作り置きの ydkproc を渡した %lld 回 (YDK_SPARE=%d)、初めのスレッドを作っておいた %lld 個 "
 		"(YDK_SPARE_THREAD=1)\n", (long long)perf_spare_hit, spare_target, (long long)perf_spare_thr);
 	if (proc_reuse_on() || perf_reuse_ok)
@@ -7353,7 +8044,7 @@ void uproc_perf_dump(void)
 		perf_thr_n ? (double)perf_thr_tsc / tpm / (double)perf_thr_n : 0);
 	if (perf_thr_pool_req)
 		eprintf("ydkd-xnu: perf: スレッドの作り置き (YDK_THREAD_POOL=%d): 頼んだ %lld 本、使い回し待ちに入れた %lld 本、作れなかった %lld 本\n",
-			thread_pool_n(), (long long)perf_thr_pool_req, (long long)perf_thr_pool, (long long)perf_thr_pool_fail);
+			thread_pool_n(0), (long long)perf_thr_pool_req, (long long)perf_thr_pool, (long long)perf_thr_pool_fail);
 	if (thr_new_n)
 		eprintf("ydkd-xnu: perf: 新しく Windows のスレッドを作った %lld 回、平均 ms: イベント %.3f、CreateRemoteThread %.3f "
 			"(最大 %.1f)、ResumeThread と SetEvent %.3f。CreateRemoteThread の度数 (ms 以下): 0.1:%lld 1:%lld 10:%lld "

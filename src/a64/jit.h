@@ -34,20 +34,31 @@ struct a64_jthr {
 	struct {
 		uint64_t pc, host;
 	} jc[A64_JC_N];
+	const volatile int32_t *stop0; /* a64_jit_thread の渡した stop。区画を空ける時に、stop を差し替えることがある */
+	uint64_t act;                  /* 0: a64_jit_run の外。ほかは、入った時の jit_epoch (jit.c の「区画」) */
+	int jc_decom;                  /* 1: jc のうち 4 KB 境界に収まる 60 KB ([0x2000, 0x11000)) を MEM_DECOMMIT 中 */
 #ifdef A64_FLAGCHECK
 	uint64_t poison_pc; /* 確かめの版: 最後に poison を読んだゲストの pc */
 #endif
 };
 
+/*
+ * 置き場をいくつの区画に分けるか (jit.c の「区画」)。a64_jit_init の前に書く。1 (既定。先に変換する道具と試験) なら使い回さない。走らせる時は 256 まで
+ */
+extern int a64_jit_segs;
 /* 変換したコードの置き場を取る。hint は置きたい番地 (0 なら任せる)。取れなければ 0 (インタプリタだけで動く) */
 int a64_jit_init(uint64_t hint, size_t size);
 /* スレッドの始まり。j は 0 で埋まっていること (cpu だけは先に書いてよい) */
 void a64_jit_thread(struct a64_jthr *j, const volatile int32_t *stop);
+/* スレッドの終わり: 一覧から外す (状態を解放する前) */
+void a64_jit_thread_del(struct a64_jthr *j);
 /*
  * 止まるまで走る。a64_run と同じ約束 (A64_LIMIT は止める頼みか、ときどきの切れ目)。ホストのスタックを、呼んだ所から最大で 100 KB ほど下まで使う
  * (戻り番地を積む 32 KB を 64 KB の境目のすぐ下に置くため)
  */
 enum a64_stop a64_jit_run(struct a64_jthr *j);
+/* 走っているかもしれないコードの中身が書き換わった (デバッガーのブレークポイント、IC IVAU)。先に変換した物の中の直の分岐からも、古いコードへ入らせない */
+void a64_jit_inval_code(uint64_t va, uint64_t len);
 /*
  * 例外の CONTEXT から j->cpu をそろえる (フォルトを起こした命令の前の状態)。変換したコードの外の例外でもよい。CONTEXT は変えないので、
  * 同じ所から続けられる。1: 変換したコードの中だった
@@ -88,6 +99,12 @@ void a64_jit_mark(void);
  * いたら、変換を 1 つも残さない。1: 前のものを残した、0: 全部捨てた、-1: 消せない
  */
 int a64_jit_rewind(int keep);
+/* 休止時の縮小: 全スレッドが JIT の外で止まっている間に、変換したコード・帳簿・作業領域を Windows に返す (スレッド一覧は残す) */
+void a64_jit_trim(void);
+/* MEM_DECOMMIT 中の jc 60 KB を再コミットする (リサイクル時の memset 前にも呼ぶ) */
+void a64_jc_ensure(struct a64_jthr *j);
+/* 高速 svc フックを登録する (S_svc から S_enter/leave_ を通らず直接往復。返り値 1:即再開 2:A64_LIMITで抜ける 0:従来A64_SVCへ) */
+void a64_jit_set_svc_fast(int (*fn)(struct a64_jthr *));
 
 /* --- AOT (aot.c) --- */
 /* 置き場のファイルを開く (無ければ作る)。ページの中身が同じなら、どのプロセスの、どの番地でも使い回す。1: 使える */
@@ -104,6 +121,8 @@ void a64_aot_warm(void); /* 新しく作った ydkproc で: 先に入れるか�
  * 次のゲストのプロセスに渡せる形に戻す: 前のプロセスの変換を全部消し、一覧に増えたページを足し、戻る所を覚え直す。0: 渡せない (捨てる)
  */
 int a64_aot_recycle(void);
+/* 休止時の縮小: jc2 や遅延マップ済みビューを外してページテーブルとコミットを返す (次に触れば再マップされる) */
+void a64_aot_trim(void);
 /* このプロセスの共有キャッシュの場所 (dyld の聞いた番地)。数えるのと、共有キャッシュの分のファイルを開くのに使う */
 void a64_aot_region(uint64_t va);
 /*

@@ -3,6 +3,7 @@
  * 同じように呼んで時間を比べる。窓も GPU も要らない部分だけ。
  *   webbench js    JavaScript。「初」は 1 回目 (読んで、変換して、走る)、「後」は同じ関数を続けた時の 1 回
  *   webbench new   毎回違うコードを走らせる (新しいページのスクリプトの形)
+ *   webbench churn [回] [スレッド]  コードを作っては捨てるのを続ける (長く開いたページの形。jit.c の「区画」の試験)。回ごとの時間が伸びず、答えが合うこと
  *   webbench cg    ビットマップに描く
  *   webbench mem   大きいコピー
  * libSystem だけに結び、ほかは dlopen する (build-dyn.sh)
@@ -20,6 +21,7 @@ extern void *memcpy(void *, const void *, u64);
 extern void *memset(void *, int, u64);
 extern void *malloc(u64);
 extern int fflush(void *);
+extern int atoi(const char *);
 
 static double now(void) { return (double)clock_gettime_nsec_np(8) / 1e6; } /* CLOCK_UPTIME_RAW、ms */
 
@@ -93,6 +95,69 @@ static void b_new(void)
 		sum += run(b);
 	}
 	printf("webbench: new_scripts_400 %.2f ms (答え %.0f)\n", now() - t, sum);
+}
+
+/* コードを作っては捨てる。答えは C の側でも計算して比べる */
+static int churn_n = 40, churn_thr = 2;
+static volatile int churn_bad;
+static void *churn(void *arg)
+{
+	const long me = (long)arg;
+	char b[1024];
+	P h = dlopen("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore", 2), c = ctx_new(0), g = c;
+	void (*rel)(P) = dlsym(h, "JSGlobalContextRelease");
+	double first = 0;
+	for (int r = 0; r < churn_n; r++) {
+		if (r % 8 == 7) { /* ページを替える */
+			rel(c);
+			c = g = ctx_new(0);
+		}
+		double t = now();
+		for (int i = 0; i < 150; i++) {
+			const long id = me * 1000000 + r * 150 + i;
+			snprintf(b, sizeof b,
+				"(function(){function A%ld(v){this.v=v;this.n=null}A%ld.prototype.add=function(x){var a=new A%ld(x+%ld);a.n=this;return a};"
+				"var s=0;for(var k=0;k<40;k++){var h=new A%ld(0);for(var i=0;i<60;i++)h=h.add(i);s=0;while(h){s+=h.v;h=h.n}}"
+				"var o={k%ld:s};return o.k%ld%%100+%ld*2})()", id, id, id, id, id, id, id, id);
+			P str = str_new(b), exc = 0, v = eval(g, str, 0, 0, 1, &exc);
+			str_free(str);
+			double got = exc || !v ? -1 : to_num(g, v, 0), want = (double)((1770 + 60 * id) % 100 + 2 * id);
+			if (got != want && churn_bad++ < 5)
+				printf("webbench: NG churn %ld: 答え %.0f、本当は %.0f\n", id, got, want);
+		}
+		double ms = now() - t;
+		first = r == 1 ? ms : first; /* 0 回目は、部品の読み込みを含む */
+		if (r % 8 == 1 || r == churn_n - 1) {
+			printf("webbench: churn スレッド %ld 回 %d: %.1f ms (1 回目の %.2f 倍)\n", me, r, ms, ms / first);
+			fflush(0);
+		}
+	}
+	return 0;
+}
+/* 呼び出しをせずに回り続けるスレッド (変換したコードから自分では出ない)。区画を空ける時に外へ出せること */
+static volatile int spin_stop;
+static volatile u64 spin_count;
+static void *spinner(void *arg)
+{
+	while (!spin_stop)
+		spin_count++;
+	return arg;
+}
+static void b_churn(void)
+{
+	int (*pc)(P *, P, void *(*)(void *), void *) = dlsym((P)-2, "pthread_create"), (*pj)(P, P *) = dlsym((P)-2, "pthread_join");
+	P t[8], sp;
+	double t0 = now();
+	pc(&sp, 0, spinner, 0);
+	for (long i = 1; i < churn_thr; i++)
+		pc(&t[i], 0, churn, (void *)i);
+	churn(0);
+	for (long i = 1; i < churn_thr; i++)
+		pj(t[i], 0);
+	spin_stop = 1;
+	pj(sp, 0);
+	printf("webbench: 回り続けたスレッド %lu 回\n", spin_count);
+	printf("webbench: churn %d 回 × %d 本 %.0f ms、NG %d\n", churn_n, churn_thr, now() - t0, churn_bad);
 }
 
 /* --- CoreGraphics --- */
@@ -177,8 +242,11 @@ int main(int argc, char **argv)
 		b_cg();
 	else if (!strcmp(m, "mem"))
 		b_mem();
-	else if (js_open())
-		!strcmp(m, "new") ? b_new() : b_js();
+	else if (js_open()) {
+		churn_n = argc > 2 ? atoi(argv[2]) : churn_n;
+		churn_thr = argc > 3 ? atoi(argv[3]) : churn_thr;
+		!strcmp(m, "churn") ? b_churn() : !strcmp(m, "new") ? b_new() : b_js();
+	}
 	printf("webbench: %s おわり\n", m);
-	return 0;
+	return churn_bad != 0;
 }

@@ -1013,9 +1013,66 @@ static uint32_t ydk_dbgs_next;
 static LCK_SPIN_DECLARE(ydk_dbgs_lck, &ydk_user_lck_grp);
 
 void ydk_vm_write_note(vm_map_t map, mach_vm_address_t addr, mach_vm_size_t size);
+/*
+ * arm64 のプロセスには、大きさを問わず毎回知らせる (2026-12-25): 変換したコードは、書き換わったことを自分では知れない。ブレークポイントを外して
+ * 元の命令に戻すのも、lldb が式を走らせるためにコードを置くのも、同じ道で来る。
+ * まだ 1 命令も走っていないプロセス (止めた形で起動して、デバッガーが先に書く。lldb のふつうの始め方) には ydkproc がまだ無いので、覚えておいて
+ * upid_get が作った時に渡す。覚えたままプロセスが消えて pmap の番地が使い回されても、余分に捨てるだけ
+ */
+#define YDK_DBGP_N 256
+static struct {
+	pmap_t pmap;
+	uint64_t addr, len;
+} ydk_dbgp[YDK_DBGP_N];
+static uint32_t ydk_dbgp_next, ydk_dbgp_live;
+static void
+ydk_a64_dbg_note(pmap_t pmap, int32_t upid, uint64_t addr, uint64_t size)
+{
+	if (ydk_host->udbg_site == NULL) {
+		return;
+	}
+	if (upid > 0) {
+		ydk_host->udbg_site(upid, addr, size | YDK_DBGSITE_A64);
+		return;
+	}
+	lck_spin_lock(&ydk_dbgs_lck);
+	uint32_t k = ydk_dbgp_next++ % YDK_DBGP_N;
+	if (ydk_dbgp[k].pmap == NULL) {
+		ydk_dbgp_live++;
+	}
+	ydk_dbgp[k].pmap = pmap;
+	ydk_dbgp[k].addr = addr;
+	ydk_dbgp[k].len = size;
+	lck_spin_unlock(&ydk_dbgs_lck);
+}
+/* upid_get が ydkproc を作った後 (まだ走らせていない) */
+static void
+ydk_a64_dbg_flush(pmap_t pmap, int32_t upid)
+{
+	if (__atomic_load_n(&ydk_dbgp_live, __ATOMIC_ACQUIRE) == 0) {
+		return;
+	}
+	for (int i = 0; i < YDK_DBGP_N; i++) {
+		uint64_t addr = 0, len = 0;
+		lck_spin_lock(&ydk_dbgs_lck);
+		if (ydk_dbgp[i].pmap == pmap) {
+			addr = ydk_dbgp[i].addr;
+			len = ydk_dbgp[i].len;
+			ydk_dbgp[i].pmap = NULL;
+			ydk_dbgp_live--;
+		}
+		lck_spin_unlock(&ydk_dbgs_lck);
+		if (len != 0) {
+			ydk_host->udbg_site(upid, addr, len | YDK_DBGSITE_A64);
+		}
+	}
+}
 void
 ydk_vm_write_note(vm_map_t map, mach_vm_address_t addr, mach_vm_size_t size)
 {
+	if (size != 0 && ydk_a64_on()) {
+		ydk_a64_dbg_note(vm_map_pmap(map), upid_of(vm_map_pmap(map)), addr, size);
+	}
 	if (size == 0 || size > 16) {
 		return; /* ブレークポイントは 1 バイト。大きな書き込み (メモリの書き換え) は覚えない */
 	}
@@ -1047,6 +1104,21 @@ ydk_vm_write_note(vm_map_t map, mach_vm_address_t addr, mach_vm_size_t size)
 		kprintf("ydk: デバッガーが upid %d の %#llx に %llu バイト書いた (%d 回目)\n", upid, (unsigned long long)addr,
 		    (unsigned long long)size, logged);
 	}
+}
+
+/* vm_machine_attribute(MATTR_CACHE) (パッチ 0069)。頼んだのが arm64 のプロセスなら、変換したコードを捨てて true。自分の範囲でもよい */
+bool ydk_a64_self(void);
+bool ydk_a64_icache_note(vm_map_t map, mach_vm_offset_t start, mach_vm_offset_t end);
+bool
+ydk_a64_icache_note(vm_map_t map, mach_vm_offset_t start, mach_vm_offset_t end)
+{
+	if (!ydk_a64_on() || !ydk_a64_self()) {
+		return false;
+	}
+	if (end > start) {
+		ydk_a64_dbg_note(vm_map_pmap(map), upid_of(vm_map_pmap(map)), start, end - start);
+	}
+	return true;
 }
 
 /* rip (int3 の番地) がデバッガーの書いた所か */
@@ -1718,6 +1790,9 @@ upid_get(pmap_t pmap)
 	__atomic_store_n(&upmap[slot].pmap, pmap, __ATOMIC_RELEASE);
 	user_sync_range(pmap, upid, 0, YDK_USER_MAX, 1); /* 作ったばかりの ydkproc には何も置いていない */
 	ydk_pmap_sync_unlock(pmap);
+	if (a64) {
+		ydk_a64_dbg_flush(pmap, upid);
+	}
 	tl_note('b', 0, 0);
 	if (current_map()->pmap == pmap) {
 		/*
@@ -1897,6 +1972,8 @@ struct ydk_uthread {
 	uint64_t lazy_rip;
 	/* 起動の引数 ydk_unmap_pipe=1: munmap / mach_vm_deallocate / bsdthread_terminate 中の uunmap を非同期化する */
 	uint8_t unmap_async;
+	/* arm64: デバッガーが 1 命令ずつ進めると頼んだ (ARM_DEBUG_STATE64 の MDSCR_EL1.SS)。urun のたびに渡す */
+	uint8_t a64_ss;
 	/* ydk_kslot=1: 見張る枠の state の番地 (host の uslot が返したもの) と、それを引いた時の upid / utid */
 	volatile int32_t *ks_state;
 	int32_t ks_upid, ks_utid;
@@ -1907,6 +1984,7 @@ struct ydk_uthread {
 	uint64_t ks_t_run;
 	uint64_t ks_gap;
 	uint32_t ks_probe;
+	uint64_t ut_acc; /* ydk_utime: 走った時間のうち、まだ recount に足していない分 (ns) */
 };
 
 /*
@@ -4415,6 +4493,185 @@ strace_on(void)
 static struct ydk_uthread uthread[MAX_UTHREAD];
 /* 12-14: uthread[i] は 640B あるため、th だけを詰めた 8B 配列 + 直接マップキャッシュで O(1) 引きにする */
 static thread_t ut_th[MAX_UTHREAD];
+
+/*
+ * プログラム自身の CPU 時間 (起動の引数 ydk_utime。既定 1、0 で切る。--a64 の時だけ)。ゲストのコードはホストのスレッドで走り、その間 XNU の
+ * スレッドは待ちに入っているので、XNU の CPU 時間 (recount) にはカーネルの分しか入らず、getrusage も top も「ユーザー 0 秒」になっていた。
+ * urun から次のトラップまで (ydkproc が枠に書く、走り始めた時刻と渡した時刻の差) を、戻ってきたスレッド自身が足す (ut_fold)。
+ * 計算を続けていて 1 ms 以上戻らないものは、読む側 (パッチ 0070 の recount と thread_read_times) が途中の分を足して見せる
+ * (ydk_utime_inflight)。seen は見せた一番大きい値で、後で足す時にそれより小さくしない (見える時間が戻らないように)。gen は、長い分を
+ * 足す間だけ奇数で、読む側は前後で同じ値になるまで読み直す。測る時間は壁時計なので、Windows がそのスレッドを走らせなかった間も入る
+ */
+static struct ydk_utr {
+	uint64_t run;  /* urun した時刻 (rdtsc)。0 はユーザーのモードにいない */
+	uint64_t seen; /* 途中の分として見せた時間 (ns) */
+	uint32_t gen;
+} __attribute__((aligned(64))) utr[MAX_UTHREAD];
+static task_t ut_task[MAX_UTHREAD]; /* uthread[i].th のタスク (スレッドの構造体を読まずに探すため) */
+#define UTIME_LONG_NS 1000000
+#define UTIME_FLUSH_NS 20000
+static uint64_t ydk_tsc_per_us;
+static inline uint64_t ydk_rdtsc(void);
+static int uthread_hi;
+extern void ydk_recount_user(uint64_t ns); /* パッチ 0070 */
+extern void ydk_recount_skip(uint64_t ns);
+extern void ydk_recount_processor_raw(processor_t pr, uint64_t *user, uint64_t *idle);
+bool ydk_utime_on(void);
+int ydk_utime_mode = -1; /* 1 数える、2 空回りをカーネルの時間から外す、4 XNU の優先度の計算にも見せる */
+uint64_t ydk_utime_inflight(task_t task, thread_t thread, uint64_t *genp);
+void ydk_utime_load(uint64_t *user, uint64_t *idle);
+
+bool
+ydk_utime_on(void)
+{
+	if (__improbable(ydk_utime_mode < 0)) {
+		int v = 7;
+		(void)PE_parse_boot_argn("ydk_utime", &v, sizeof(v));
+		ydk_utime_mode = ydk_a64_on() ? v : 0;
+	}
+	return (ydk_utime_mode & 1) != 0;
+}
+
+static inline uint64_t
+utime_ns(uint64_t tsc)
+{
+	uint64_t f = ydk_tsc_per_us;
+	return f != 0 ? tsc / f * 1000 + tsc % f * 1000 / f : 0;
+}
+
+/* 枠の state の番地 (upid / utid が同じ間は覚えておく。ut_drop_host が忘れさせる) */
+static volatile int32_t *
+ut_slot(struct ydk_uthread *u)
+{
+	if (u->ks_state == NULL || u->ks_upid != u->upid || u->ks_utid != u->utid) {
+		u->ks_state = ydk_host->uslot != NULL ? ydk_host->uslot(u->upid, u->utid) : NULL;
+		u->ks_upid = u->upid;
+		u->ks_utid = u->utid;
+	}
+	return u->ks_state;
+}
+
+/* 自分のスレッドがユーザーのモードから戻った: 走った時間を足す。stopped はホストが途中で止めた時 (枠に渡した時刻が無い) */
+static void
+ut_fold(struct ydk_uthread *u, bool stopped)
+{
+	struct ydk_utr *r = &utr[u - uthread];
+	uint64_t beg = r->run;
+	if (beg == 0) {
+		return;
+	}
+	uint64_t now = ydk_rdtsc(), end = now, all = utime_ns(now - beg);
+	bool longrun = all >= UTIME_LONG_NS;
+	volatile char *st = stopped ? NULL : (volatile char *)ut_slot(u);
+	if (st != NULL) {
+		uint64_t post = *(volatile uint64_t *)(st + YDK_USLOT_T_POST), run = *(volatile uint64_t *)(st + YDK_USLOT_T_RUN);
+		if (post > beg && post < now) {
+			end = post;
+		}
+		if (run > beg && run < end) {
+			beg = run;
+		}
+	}
+	uint64_t ns = utime_ns(end - beg);
+	if (!longrun) {
+		__atomic_store_n(&r->run, 0, __ATOMIC_RELEASE);
+		u->ut_acc += ns;
+		if (u->ut_acc < UTIME_FLUSH_NS) {
+			return;
+		}
+	}
+	boolean_t ints = ml_set_interrupts_enabled(FALSE);
+	if (longrun) {
+		__atomic_fetch_add(&r->gen, 1, __ATOMIC_SEQ_CST);
+		uint64_t seen = __atomic_load_n(&r->seen, __ATOMIC_SEQ_CST);
+		ns = seen > ns ? (seen < all ? seen : all) : ns;
+		u->ut_acc += ns;
+	}
+	ydk_recount_user(u->ut_acc);
+	u->ut_acc = 0;
+	if (longrun) {
+		__atomic_store_n(&r->run, 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&r->seen, 0, __ATOMIC_SEQ_CST);
+		__atomic_fetch_add(&r->gen, 1, __ATOMIC_SEQ_CST);
+	}
+	(void)ml_set_interrupts_enabled(ints);
+}
+
+/*
+ * 今ユーザーのモードで 1 ms 以上走っているスレッドの、まだ足していない時間の合計 (ns)。thread を渡せばそのスレッド、task を渡せばその
+ * タスク、どちらも NULL なら全部。*genp は、読む間に足されたかを見る数
+ */
+uint64_t
+ydk_utime_inflight(task_t task, thread_t thread, uint64_t *genp)
+{
+	uint64_t sum = 0, gens = 0;
+	if (ydk_utime_on()) {
+		int hi = __atomic_load_n(&uthread_hi, __ATOMIC_ACQUIRE);
+		for (int i = 0; i < hi; i++) {
+			if (thread != THREAD_NULL ? __atomic_load_n(&ut_th[i], __ATOMIC_RELAXED) != thread :
+			    task != TASK_NULL ? __atomic_load_n(&ut_task[i], __ATOMIC_RELAXED) != task :
+			    __atomic_load_n(&ut_th[i], __ATOMIC_RELAXED) == THREAD_NULL) {
+				continue;
+			}
+			struct ydk_utr *r = &utr[i];
+			uint32_t g = __atomic_load_n(&r->gen, __ATOMIC_SEQ_CST);
+			for (int n = 0; (g & 1) != 0 && n < 10000; n++) {
+				__builtin_ia32_pause();
+				g = __atomic_load_n(&r->gen, __ATOMIC_SEQ_CST);
+			}
+			gens += g;
+			uint64_t run = __atomic_load_n(&r->run, __ATOMIC_SEQ_CST), now = ydk_rdtsc();
+			uint64_t ns = run != 0 && now > run ? utime_ns(now - run) : 0;
+			if (ns >= UTIME_LONG_NS) {
+				uint64_t s = __atomic_load_n(&r->seen, __ATOMIC_SEQ_CST);
+				while (s < ns && !__atomic_compare_exchange_n(&r->seen, &s, ns, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+				}
+				sum += ns;
+			}
+			if (thread != THREAD_NULL) {
+				break;
+			}
+		}
+	}
+	*genp = gens;
+	return sum;
+}
+
+/*
+ * CPU の忙しさ (host_processor_info、host_statistics)。ゲストのコードが走る間 XNU の CPU は休んでいるので、ユーザーの時間を全部の CPU で合わせ、
+ * 休んでいた時間から引いて、CPU の数で等しく分ける (どの CPU で走ったかは決まっていない)。ホストのスレッドは CPU の数より多く走りうるので、
+ * 休んでいた時間までで止める。出す値はどちらも減らない
+ */
+static LCK_GRP_DECLARE(ydk_utime_grp, "ydk_utime");
+static LCK_SPIN_DECLARE(ydk_utime_lck, &ydk_utime_grp);
+
+void
+ydk_utime_load(uint64_t *user, uint64_t *idle)
+{
+	static uint64_t last, user_in, idle_in, user_out, idle_out;
+	unsigned int n = processor_count;
+	lck_spin_lock(&ydk_utime_lck);
+	uint64_t now = mach_absolute_time();
+	if (now - last > NSEC_PER_MSEC) {
+		uint64_t gen, u = ydk_utime_inflight(TASK_NULL, THREAD_NULL, &gen), i = 0;
+		last = now;
+		for (unsigned int k = 0; k < n; k++) {
+			uint64_t pu = 0, pi = 0;
+			ydk_recount_processor_raw(processor_array[k], &pu, &pi);
+			u += pu;
+			i += pi;
+		}
+		uint64_t du = u > user_in ? u - user_in : 0, di = i > idle_in ? i - idle_in : 0;
+		user_in += du;
+		idle_in += di;
+		du = du < di ? du : di;
+		user_out += du;
+		idle_out += di - du;
+	}
+	*user = user_out / n;
+	*idle = idle_out / n;
+	lck_spin_unlock(&ydk_utime_lck);
+}
 static struct ydk_uthread *ut_hash[UT_HASH_SIZE];
 static int ut_free_hint;
 static int uthread_hi; /* uthread[uthread_hi] から先は一度も使っていない。増えるだけ */
@@ -4521,6 +4778,10 @@ ut_get(thread_t th, boolean_t create)
 		thread_t expected = NULL;
 		if (__atomic_compare_exchange_n(&free->th, &expected, th, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
 			int idx = (int)(free - uthread);
+			__atomic_store_n(&utr[idx].run, 0, __ATOMIC_RELAXED);
+			__atomic_store_n(&utr[idx].seen, 0, __ATOMIC_RELAXED);
+			free->ut_acc = 0;
+			__atomic_store_n(&ut_task[idx], get_threadtask(th), __ATOMIC_RELAXED);
 			__atomic_store_n(&ut_th[idx], th, __ATOMIC_RELEASE);
 			__atomic_store_n(&ut_hash[h], free, __ATOMIC_RELAXED);
 			if (cpu < MAX_CPUS) {
@@ -4531,6 +4792,7 @@ ut_get(thread_t th, boolean_t create)
 			free->pending = 0;
 			free->ev.kind = 0;
 			free->strace_no = free->strace_stat = free->a64m[0] = 0;
+			free->a64_ss = 0;
 			free->sd_path = free->sd_buf = 0;
 			free->sd_have = 0;
 			free->rs_from = free->rs_to = 0;
@@ -4628,6 +4890,7 @@ ut_drop_host(struct ydk_uthread *u)
 		fk_pool_put(u);
 	}
 	fs_leave(u);
+	u->ks_state = NULL;
 	__atomic_store_n(&u->utid, 0, __ATOMIC_SEQ_CST);
 	if (upid && utid) {
 		tl_note('D', (uint64_t)upid, (uint64_t)utid); /* 調べの時系列: ホストのスレッドを捨てる前と後 */
@@ -5033,13 +5296,15 @@ a64_mem_leave(struct ydk_uthread *u, const x86_saved_state64_t *ss)
 #define A64_FL_UNIFIED          1       /* ARM_THREAD_STATE: {flavor, count} と、下のどちらか */
 #define A64_FL_THREAD           6       /* ARM_THREAD_STATE64 */
 #define A64_FL_EXCEPTION        7       /* ARM_EXCEPTION_STATE64 */
+#define A64_FL_DEBUG            15      /* ARM_DEBUG_STATE64 */
 #define A64_FL_NEON             17      /* ARM_NEON_STATE64 */
 #define A64_N_THREAD            68      /* x0〜x28、fp、lr、sp、pc (u64)、cpsr、flags */
 #define A64_N_NEON              132     /* v0〜v31、fpsr、fpcr、詰め物 */
+#define A64_N_DEBUG             130     /* bvr、bcr、wvr、wcr が 16 個ずつ、mdscr_el1 (u64) */
 static bool
 a64_flavor(thread_t th, int flavor, mach_msg_type_number_t count)
 {
-	if (!ydk_a64_on() || (flavor != A64_FL_UNIFIED && flavor != A64_FL_THREAD && flavor != A64_FL_NEON && flavor != A64_FL_EXCEPTION) ||
+	if (!ydk_a64_on() || (flavor != A64_FL_UNIFIED && flavor != A64_FL_THREAD && flavor != A64_FL_NEON && flavor != A64_FL_EXCEPTION && flavor != A64_FL_DEBUG) ||
 	    (th == current_thread() && (flavor != A64_FL_THREAD || count < A64_N_THREAD)) || !ydk_a64_self()) {
 		return false;
 	}
@@ -5110,10 +5375,18 @@ ydk_a64_get_state(thread_t th, int flavor, uint32_t *st, mach_msg_type_number_t 
 	if (!a64_flavor(th, flavor, *count)) {
 		return false;
 	}
-	mach_msg_type_number_t need = flavor == A64_FL_THREAD ? A64_N_THREAD : flavor == A64_FL_NEON ? A64_N_NEON :
+	mach_msg_type_number_t need = flavor == A64_FL_THREAD ? A64_N_THREAD : flavor == A64_FL_NEON ? A64_N_NEON : flavor == A64_FL_DEBUG ? A64_N_DEBUG :
 	    flavor == A64_FL_EXCEPTION ? 4 : 2 + A64_N_THREAD;
 	if (*count < need) {
 		*kr = KERN_INVALID_ARGUMENT;
+		return true;
+	}
+	if (flavor == A64_FL_DEBUG) {
+		struct ydk_uthread *du = ut_get(th, FALSE);
+		bzero(st, A64_N_DEBUG * sizeof(*st));
+		st[128] = du != NULL && du->a64_ss ? 1 : 0;
+		*count = need;
+		*kr = KERN_SUCCESS;
 		return true;
 	}
 	struct ydk_a64_regs r;
@@ -5164,6 +5437,24 @@ ydk_a64_set_state(thread_t th, int flavor, const uint32_t *st, mach_msg_type_num
 		st += 2;
 		count -= 2;
 		flavor = A64_FL_THREAD;
+	}
+	if (flavor == A64_FL_DEBUG) {
+		if (count < A64_N_DEBUG) {
+			return true;
+		}
+		/* ハードウェアのブレークポイントとウォッチポイント (bcr、wcr の E のビット) は無い。黙って受けると、止まらない訳が分からない */
+		for (int i = 0; i < 16; i++) {
+			if ((st[32 + 2 * i] & 1) || (st[96 + 2 * i] & 1)) {
+				*kr = KERN_NOT_SUPPORTED;
+				return true;
+			}
+		}
+		struct ydk_uthread *du = ut_get(th, (st[128] & 1) != 0);
+		if (du != NULL) {
+			du->a64_ss = st[128] & 1;
+		}
+		*kr = KERN_SUCCESS;
+		return true;
 	}
 	if (flavor == A64_FL_EXCEPTION || count < (flavor == A64_FL_NEON ? A64_N_NEON : A64_N_THREAD)) {
 		return true;
@@ -5547,7 +5838,6 @@ extern uint64_t ydk_timer_deadline[MAX_CPUS];
  */
 #define YDK_KSPIN_US 50
 static uint64_t ydk_kspin_ticks = UINT64_MAX; /* rdtsc の数。UINT64_MAX はまだ決めていない */
-static uint64_t ydk_tsc_per_us;
 
 /*
  * 空回り (ydk_user_spin_take) の数え: CPU ごとに、回って届いた (hit)、回って時間切れ (miss)、長いと見て回らなかった (skip、
@@ -5708,7 +5998,11 @@ ydk_user_spin_take(struct ydk_uthread *u)
 	}
 	uint64_t ks0 = ydk_rdtsc();
 	int ks_r = ydk_user_spin_take_wait(u, mb, smp, limit);
-	ks_stat[kc].ticks += ydk_rdtsc() - ks0;
+	ks0 = ydk_rdtsc() - ks0;
+	ks_stat[kc].ticks += ks0;
+	if (ydk_utime_on() && (ydk_utime_mode & 2) != 0) {
+		ydk_recount_skip(utime_ns(ks0)); /* 空回りの間はユーザーの時間として数えるので、カーネルの時間に入れない */
+	}
 	if (ks_r) {
 		ks_stat[kc].hit++;
 	} else {
@@ -5736,12 +6030,7 @@ ydk_user_spin_take_wait(struct ydk_uthread *u, volatile int32_t *mb, bool smp, u
 		ydk_kslot = v;
 	}
 	if (ydk_kslot > 0 && ydk_host->uslot != NULL) {
-		if (u->ks_state == NULL || u->ks_upid != u->upid || u->ks_utid != u->utid) {
-			u->ks_state = ydk_host->uslot(u->upid, u->utid);
-			u->ks_upid = u->upid;
-			u->ks_utid = u->utid;
-		}
-		volatile int32_t *st = u->ks_state;
+		volatile int32_t *st = ut_slot(u);
 		if (st != NULL) {
 			volatile int32_t *watch = (volatile int32_t *)((volatile char *)st + 20); /* ushared.h の kernel_watching */
 			const int32_t us_pending = 2;                                             /* ushared.h の US_PENDING */
@@ -6374,6 +6663,9 @@ urun_retry:;
 		const uint64_t cls = th->sched_mode == TH_MODE_REALTIME ? YDK_CLS_RT : pri >= 37 ? YDK_CLS_UI : pri <= MAXPRI_THROTTLE ? YDK_CLS_BG : YDK_CLS_NORMAL;
 		r.rflags |= cls << YDK_UREGS_CLS_SHIFT;
 	}
+	if (__improbable(u->a64_ss)) {
+		r.rflags |= YDK_UREGS_STEP;
+	}
 	r.gsbase = THREAD_TO_PCB(th)->cthread_self;
 
 	/* 待ちに入ってから走らせる (トラップは割り込みを許すまで受け取らないので、起こし損ねない) */
@@ -6384,7 +6676,12 @@ urun_retry:;
 	 */
 	kt_step(2);
 	tl_note('R', r.rip, 0);
+	struct ydk_utr *utrp = &utr[u - uthread];
+	if (ydk_utime_on()) {
+		__atomic_store_n(&utrp->run, ydk_rdtsc(), __ATOMIC_RELEASE);
+	}
 	if (ydk_host->urun(u->upid, &u->utid, &r) != 0) {
+		__atomic_store_n(&utrp->run, 0, __ATOMIC_RELEASE);
 		/*
 		 * 走らせられない (多くは ydkproc のスレッドの枠 255 個が尽きた。g10m のシステム終了の途中で opendirectoryd)。
 		 * 前は panic で OS ごと止まった。ほかのスレッドが終われば枠は空くので、10 ms ずつ 5 秒まで待ち直す。それでも
@@ -7025,6 +7322,7 @@ ydk_user_continue(void *param, wait_result_t wr)
 		struct ydk_uregs r;
 		int32_t st = ydk_host->ustop(u->upid, u->utid, &r);
 		if (st == 1) {
+			ut_fold(u, true);
 			u->ev.kind = 0; /* 止めた所から続ける (前の syscall の rip と比べない) */
 			regs_to_ss(ss, &r);
 			thread_exception_return();
@@ -7049,11 +7347,13 @@ took:
 	if (u == NULL || !u->pending) {
 		/* ホストのスレッドが無い、または止められない: ホストのスレッドを捨て、AST を処理させる */
 		if (u != NULL && u->utid) {
+			ut_fold(u, true);
 			ut_drop_host(u);
 		}
 		thread_exception_return();
 	}
 	(void)wr;
+	ut_fold(u, false);
 	u->pending = 0;
 	u->rs_from = 0;
 	const struct ydk_uevent *ev = &u->ev;
@@ -7143,7 +7443,11 @@ took:
 			 * arm64 の brk。user_trap は、rip の 1 つ前が int3 でなければ「もう消えた probe」とみてやり直させる (dtrace_user_probe)
 			 * ので通さない。下の %gs の真似も x86 の命令だけのもの
 			 */
-			i386_exception(EXC_BREAKPOINT, EXC_I386_BPT, 0);
+			i386_exception(EXC_BREAKPOINT, 1 /* EXC_ARM_BREAKPOINT */, ev->regs.rip); /* 番号と pc は arm64 の形 (lldb が見る) */
+			break;
+		}
+		if (ev->code == T_DEBUG && ydk_a64_self()) { /* 1 命令進めた (YDK_UREGS_STEP)。本物と同じく、番地は 0 */
+			i386_exception(EXC_BREAKPOINT, 1, 0);
 			break;
 		}
 		if (ev->code == T_INT3 && !ydk_dbg_site(ev->upid, ev->regs.rip - 1) &&
@@ -7352,6 +7656,8 @@ ydk_thread_destroyed(thread_t thread)
 	exit_delay();
 	/* 空きの帳簿は utid が 0 (ut_get が取ってから初めの値を書くまでの間も ut_find が一致しないように) */
 	int idx = (int)(u - uthread);
+	__atomic_store_n(&utr[idx].run, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&ut_task[idx], NULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&ut_th[idx], NULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&u->th, NULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&ut_free_hint, idx, __ATOMIC_RELAXED);

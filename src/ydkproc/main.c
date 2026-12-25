@@ -90,13 +90,21 @@ static void regs_to_ctx(const struct ydk_uregs *r, CONTEXT *c)
  * ゲストのスレッドをホストのスタック (guest_entry が使っていたスタック) の host_wait へ向けて、すぐ戻る。待つのも
  * ゲストへ戻るのも host_wait がする。ゲストのスタックは、渡した後は Windows の側からは触らない
  */
-static CONTEXT hctx[YDK_USLOTS];
+static CONTEXT *hctx[YDK_USLOTS]; /* 使う枠だけ遅延確保 (XSTATE が使えない時の控え) */
 static PCONTEXT hctx_ex[YDK_USLOTS]; /* CONTEXT_XSTATE 付き (YMM0..YMM15 を壊さず復元する) */
+static void *hctx_ex_mem[YDK_USLOTS]; /* hctx_ex[idx] の VirtualAlloc 先頭 (解放用) */
 static uint8_t hctx_has_ex[YDK_USLOTS];
 static uint64_t hstack[YDK_USLOTS];
 static int htrap[YDK_USLOTS]; /* 1: VEH がトラップを枠に書いた (host_wait がカーネルに渡す) */
 static void stack_touch_a64(void);
 static int ha64[YDK_USLOTS];  /* arm64 のプロセス: 1 ならこの枠でインタプリタが走っている (a64run.c) */
+
+static CONTEXT *hctx_fb(int idx)
+{
+	if (!hctx[idx])
+		hctx[idx] = VirtualAlloc(NULL, sizeof(CONTEXT), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+	return hctx[idx];
+}
 
 static void hctx_init_slot(int idx)
 {
@@ -107,10 +115,43 @@ static void hctx_init_slot(int idx)
 		return;
 	PCONTEXT pc = NULL;
 	DWORD len = hctx_ex_len;
-	if (InitializeContext(mem, CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_XSTATE, &pc, &len))
+	if (InitializeContext(mem, CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_XSTATE, &pc, &len)) {
+		hctx_ex_mem[idx] = mem;
 		hctx_ex[idx] = pc;
-	else
+	} else {
 		VirtualFree(mem, 0, MEM_RELEASE);
+	}
+}
+
+void __attribute__((noreturn)) ydk_a64_exit_thread(int idx)
+{
+	ydk_a64_thread_exit(idx);
+	if (idx > 0 && idx < YDK_USLOTS) {
+		if (hctx_ex_mem[idx]) {
+			VirtualFree(hctx_ex_mem[idx], 0, MEM_RELEASE);
+			hctx_ex_mem[idx] = NULL;
+		}
+		hctx_ex[idx] = NULL;
+		hctx_has_ex[idx] = 0;
+		if (hctx[idx]) {
+			VirtualFree(hctx[idx], 0, MEM_RELEASE);
+			hctx[idx] = NULL;
+		}
+		htrap[idx] = 0;
+		ha64[idx] = 0;
+		hstack[idx] = 0;
+		HANDLE ec = (HANDLE)(uintptr_t)sh->slot[idx].ev_child;
+		if (ec) {
+			sh->slot[idx].ev_child = 0;
+			CloseHandle(ec);
+		}
+	}
+	ExitThread(0);
+}
+
+struct ydk_ushared *ydk_shared(void)
+{
+	return sh;
 }
 
 struct ydk_uslot *ydk_slot(int idx)
@@ -167,6 +208,8 @@ void ydk_slot_wait(int idx)
 		s->sum_resume += tsc_now() - s->t_run;
 		s->t_post = 0;
 	}
+	if (sh->a64)
+		s->t_run = tsc_now(); /* 走り始めた時刻 (arch 層の ut_fold がプログラムの CPU 時間に使う。眠りから起きるまでを入れない) */
 }
 
 /* カーネルに渡して待ち、書き戻されたレジスタでゲストへ戻る (ホストのスタックで動く) */
@@ -179,6 +222,10 @@ static void __attribute__((noreturn)) host_wait(int idx)
 		ydk_slot_post(idx);
 	}
 	ydk_slot_wait(idx);
+	if (s->fresh_fp == 2 && sh->a64) {
+		s->fresh_fp = 0;
+		ydk_a64_exit_thread(idx);
+	}
 	if (s->fresh_fp) {
 		s->fresh_fp = 0;
 		hctx_has_ex[idx] = 0;
@@ -189,15 +236,16 @@ static void __attribute__((noreturn)) host_wait(int idx)
 		/* arm64 のプロセス (a64run.c): 初めてならインタプリタを始める。インタプリタの中のフォルトの後なら、例外の所から続けるか、シグナルへ */
 		if (!ha64[idx]) {
 			ha64[idx] = 1;
+			hctx_init_slot(idx);
 			stack_touch_a64();
 			ydk_a64_enter(idx, hstack[idx], 1);
 		}
 		if (!ydk_a64_resume(idx))
 			ydk_a64_enter(idx, hstack[idx], 0);
-		RtlRestoreContext(hctx_has_ex[idx] && hctx_ex[idx] ? hctx_ex[idx] : &hctx[idx], NULL);
+		RtlRestoreContext(hctx_has_ex[idx] && hctx_ex[idx] ? hctx_ex[idx] : hctx_fb(idx), NULL);
 		abort();
 	}
-	CONTEXT *c = (hctx_has_ex[idx] && hctx_ex[idx]) ? hctx_ex[idx] : &hctx[idx];
+	CONTEXT *c = (hctx_has_ex[idx] && hctx_ex[idx]) ? hctx_ex[idx] : hctx_fb(idx);
 	regs_to_ctx(&s->regs, c);
 	/* VEH の口: スレッドの TSD の基点を TEB の TlsSlots[63] に (%gs のトランポリンが読む) */
 	__writegsqword(YDK_TSD_TEB_OFFSET, s->regs.gsbase);
@@ -214,11 +262,17 @@ static void __attribute__((noreturn, used)) a64_recycle_entry(int idx)
 	struct ydk_uslot *s = &sh->slot[idx];
 	_mm_setcsr(0x1f80);
 	htrap[idx] = ha64[idx] = hctx_has_ex[idx] = 0;
-	memset(&hctx[idx], 0, sizeof hctx[idx]);
+	if (hctx[idx])
+		memset(hctx[idx], 0, sizeof *hctx[idx]);
 	int ok = ydk_a64_clean(idx);
-	/* 使っていたスタック (ここより 4 KB 下から)。触ってあるのは YDK_A64_STACK_TOUCH の分 */
-	uint64_t lo = (hstack[idx] - YDK_A64_STACK_TOUCH + 4096) & ~4095ull, hi = ((uint64_t)(uintptr_t)__builtin_frame_address(0) - 4096) & ~4095ull;
-	memset((void *)(uintptr_t)lo, 0, hi - lo);
+	/* 使っていたスタック (コミットされている下端から、ここより 4 KB 下まで) */
+	uint64_t hi = ((uint64_t)(uintptr_t)__builtin_frame_address(0) - 4096) & ~4095ull;
+	MEMORY_BASIC_INFORMATION mbi;
+	if (VirtualQuery((void *)(uintptr_t)hi, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT) {
+		uint64_t lo = (uint64_t)(uintptr_t)mbi.BaseAddress;
+		if (hi > lo)
+			memset((void *)(uintptr_t)lo, 0, hi - lo);
+	}
 	s->fresh_fp = 0;
 	InterlockedExchange((volatile LONG *)&s->state, US_FREE);
 	InterlockedExchange((volatile LONG *)&sh->a64_recycle, ok ? 2 : 3);
@@ -255,9 +309,9 @@ static void trap_to_kernel(int idx, CONTEXT *c, uint32_t kind, uint32_t code, ui
 	if (hctx_ex[idx] &&
 	    CopyContext(hctx_ex[idx], CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_XSTATE, c)) {
 		hctx_has_ex[idx] = 1;
-	} else {
-		hctx[idx] = *c;
-		hctx[idx].ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
+	} else if (hctx[idx]) {
+		*hctx[idx] = *c;
+		hctx[idx]->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
 	}
 	htrap[idx] = 1;
 	/* 関数の入口と同じ形: rsp + 8 が 16 の倍数で、その上に 32 バイトの home の領域 */
@@ -1135,7 +1189,7 @@ static void sys_thread_setup(int idx, uint64_t hstack_top)
 	b->hstack = hstack_top & ~(uint64_t)15;
 	b->spin_ticks = sys_spin_ticks;
 	b->idx = idx;
-	if (!b->xsave) {
+	if (!b->xsave && !sh->a64) {
 		uint8_t *x = VirtualAlloc(NULL, (xsave_size + 4095) & ~4095u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 		if (!x) {
 			fprintf(stderr, "ydkproc: xsave の置き場を取れない\\n");
@@ -1155,13 +1209,32 @@ static __attribute__((noinline)) void stack_touch(void)
 		buf[i] = 0;
 	buf[sizeof buf - 1] = 0;
 }
-/* arm64 のプロセスのスレッド (a64run.h) */
-static __attribute__((noinline)) void stack_touch_a64(void)
+/* arm64 のプロセスのスレッド (a64run.h)。既定では YDK_A64_STACK_GAP + 8 KB までだけ触り、RAS の下は ras_touch に任せる */
+static __attribute__((noinline)) void stack_touch_a64_old(void)
 {
 	volatile uint8_t buf[YDK_A64_STACK_TOUCH];
 	for (size_t i = sizeof buf; i > 0; i -= 4096) /* ガードページを上から 1 枚ずつ下げる */
 		buf[i - 1] = 0;
 	buf[0] = 0;
+}
+static __attribute__((noinline)) void stack_touch_a64_slim(void)
+{
+	volatile uint8_t buf[YDK_A64_STACK_GAP + 8 * 1024];
+	for (size_t i = sizeof buf; i > 0; i -= 4096)
+		buf[i - 1] = 0;
+	buf[0] = 0;
+}
+static void stack_touch_a64(void)
+{
+	static int old = -1;
+	if (old < 0) {
+		const char *e = getenv("YDK_A64_STACK_TOUCH_OLD");
+		old = e && *e == '1';
+	}
+	if (old)
+		stack_touch_a64_old();
+	else
+		stack_touch_a64_slim();
 }
 
 /* デバッガーの口: 新しいスレッドが止まる所 (ydkd-xnu のデバッグのスレッドが止め、ゲストのレジスタで再開する) */
@@ -1183,22 +1256,39 @@ static DWORD WINAPI guest_entry(void *arg)
 	hctx_has_ex[idx] = 0;
 	/* このスタックの、ここから下を host_wait と速い経路が使う (guest_entry には戻らない) */
 	hstack[idx] = (uint64_t)(uintptr_t)__builtin_frame_address(0) - 256;
-	stack_touch();
-	sys_thread_setup(idx, hstack[idx]);
-	hctx_init_slot(idx);
+	if (!sh->a64) {
+		stack_touch();
+		sys_thread_setup(idx, hstack[idx]);
+		hctx_init_slot(idx);
+	}
 	if (idx == 1 && sh->a64) {
+		/*
+		 * プロセスで 1 回だけ (2026-12-25)。最初のスレッドが終わった後に枠 1 のスレッドが作り直されると、ここをもう一度通る。走っている途中で
+		 * a64_aot_warm をやり直すと、共有領域を外した launchd_sim が、もう無いキャッシュの頭を確かめに行って止まらなくなり、a64_jit_mark を
+		 * やり直すと、使い回しの時に戻る所がこのゲストのコードの後ろになる
+		 */
+		static int warmed;
+		hctx_init_slot(idx);
 		stack_touch_a64();
 		ydk_a64_warm(idx);
-		a64_aot_warm();
-		a64_jit_mark();
+		if (!warmed) {
+			warmed = 1;
+			a64_aot_warm();
+			a64_jit_mark();
+		}
 	}
 	if (idx == 1)
 		InterlockedExchange((volatile LONG *)&sh->slot1_ready, 1);
 	if (sh->trap_debug && !((intptr_t)arg & YDK_ENTRY_NOPARK))
 		ydk_park(); /* 戻らない (ydkd-xnu がゲストへ向ける) */
 	hctx_has_ex[idx] = 0;
-	RtlCaptureContext(&hctx[idx]);
-	hctx[idx].ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
+	if (!sh->a64) {
+		CONTEXT *fb = hctx_fb(idx);
+		if (fb) {
+			RtlCaptureContext(fb);
+			fb->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
+		}
+	}
 	host_wait(idx);
 }
 
@@ -1288,13 +1378,15 @@ int main(int argc, char **argv)
 			fprintf(stderr, "ydkproc: 速い経路の準備ができない (xsave %u)\n", xsave_size);
 			return 2;
 		}
-		fresh_xsave = VirtualAlloc(NULL, (xsave_size + 4095) & ~4095u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-		if (!fresh_xsave) {
-			fprintf(stderr, "ydkproc: xsave の置き場を取れない\n");
-			return 2;
+		if (!sh->a64) {
+			fresh_xsave = VirtualAlloc(NULL, (xsave_size + 4095) & ~4095u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+			if (!fresh_xsave) {
+				fprintf(stderr, "ydkproc: xsave の置き場を取れない\n");
+				return 2;
+			}
+			*(uint16_t *)(fresh_xsave + 0) = 0x37f;    /* FCW (XSTATE_BV の x87 が 0 なので使われないが、形のため) */
+			*(uint32_t *)(fresh_xsave + 24) = 0x1f80;  /* MXCSR (xrstor は XSTATE_BV に依らず読む) */
 		}
-		*(uint16_t *)(fresh_xsave + 0) = 0x37f;    /* FCW (XSTATE_BV の x87 が 0 なので使われないが、形のため) */
-		*(uint32_t *)(fresh_xsave + 24) = 0x1f80;  /* MXCSR (xrstor は XSTATE_BV に依らず読む) */
 		if (sh->spin_ticks) {
 			sys_spin_ticks = sh->spin_ticks; /* ydkd-xnu が測ったもの (起動ごとに 1 ms 測らない) */
 		} else {
@@ -1358,6 +1450,10 @@ int main(int argc, char **argv)
 				InterlockedExchange((volatile LONG *)&sh->mk[t].ready, h ? 1 : 2);
 			}
 			InterlockedIncrement((volatile LONG *)&sh->mk_tail);
+		}
+		if (sh->a64 && __atomic_load_n(&sh->a64_recycle, __ATOMIC_ACQUIRE) == 10) {
+			int ok = ydk_a64_trim();
+			InterlockedExchange((volatile LONG *)&sh->a64_recycle, ok ? 11 : 12);
 		}
 	}
 }

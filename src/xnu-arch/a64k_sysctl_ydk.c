@@ -110,9 +110,24 @@ ydk_a64k_mac_policy_register(struct mac_policy_conf *mpc, mac_policy_handle_t *h
 	return mac_policy_register(mpc, handlep, xd);
 }
 
+/* 調べるため: プログラムの CPU 時間の数え方 (user_ydk.c の ydk_utime) を、起こしたまま切り替える。起動の引数 ydk_utime_dev=1 の時だけ置く */
+extern int ydk_utime_mode;
+static int
+sysctl_ydk_utime SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	return sysctl_handle_int(oidp, &ydk_utime_mode, 0, req);
+}
+SYSCTL_PROC(_kern, OID_AUTO, ydk_utime, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_NOAUTO, 0, 0,
+    sysctl_ydk_utime, "I", "yadokari-xnu: user time accounting mode");
+
 static void
 ydk_a64k_sysctl_init(void)
 {
+	int dev = 0;
+	if (ydk_a64_on() && PE_parse_boot_argn("ydk_utime_dev", &dev, sizeof(dev)) && dev != 0) {
+		sysctl_register_oid_early(&sysctl__kern_ydk_utime);
+	}
 	if (ydk_a64_on()) {
 		sysctl_register_oid_early(&sysctl__kern_ydk_a64k_unload);
 		sysctl_register_oid_early(&sysctl__kern_ydk_a64k_stat);

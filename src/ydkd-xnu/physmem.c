@@ -51,10 +51,18 @@ static uint64_t phys_size;
  *   番地かを覚える (触ると例外になり、ydkd-xnu が 1 命令を真似る。physmem_mmio_lookup)。ydkproc には写せない
  */
 #define MAX_DEVS 8
-static struct {
+#define DEV_CHUNK_SHIFT 21 /* 2 MB 単位で自動コミット */
+#define DEV_CHUNK (1ull << DEV_CHUNK_SHIFT)
+#define DEV_MAX_CHUNKS 1024 /* 最大 2 GiB */
+static struct dev_region {
 	uint64_t pa, size;
 	HANDLE sec; /* NULL なら mmio */
+	uint8_t *at;
+	int auto_commit;
+	volatile LONG commit_bits[DEV_MAX_CHUNKS / 32];
+	volatile LONG64 committed, faults;
 } devs[MAX_DEVS];
+static SRWLOCK dev_commit_lock = SRWLOCK_INIT;
 static int ndevs;
 /* カーネルの窓に写した mmio の範囲 (仮想番地 → 物理番地) */
 #define MAX_MMIO_MAPS 64
@@ -63,10 +71,53 @@ static struct {
 } mmio_maps[MAX_MMIO_MAPS];
 static SRWLOCK mmio_lock = SRWLOCK_INIT;
 
+static int dev_commit(struct dev_region *d, uint64_t off, uint64_t len)
+{
+	if (!d->auto_commit || !len)
+		return 1;
+	if (off >= d->size)
+		return 0;
+	if (len > d->size - off)
+		len = d->size - off;
+	uint64_t c0 = off >> DEV_CHUNK_SHIFT;
+	uint64_t c1 = (off + len - 1) >> DEV_CHUNK_SHIFT;
+	for (uint64_t c = c0; c <= c1; c++) {
+		if (_bittest((const LONG *)&d->commit_bits[c >> 5], (LONG)(c & 31)))
+			continue;
+		AcquireSRWLockExclusive(&dev_commit_lock);
+		int ok = 1;
+		if (!_bittest((const LONG *)&d->commit_bits[c >> 5], (LONG)(c & 31))) {
+			uint64_t co = c << DEV_CHUNK_SHIFT;
+			uint64_t clen = d->size - co < DEV_CHUNK ? d->size - co : DEV_CHUNK;
+			if (!VirtualAlloc(d->at + co, (SIZE_T)clen, MEM_COMMIT, PAGE_READWRITE)) {
+				ok = 0;
+			} else {
+				_interlockedbittestandset(&d->commit_bits[c >> 5], (LONG)(c & 31));
+				InterlockedAdd64(&d->committed, (LONG64)clen);
+			}
+		}
+		ReleaseSRWLockExclusive(&dev_commit_lock);
+		if (!ok)
+			return 0;
+	}
+	return 1;
+}
+
+static int pa_commit_range(uint64_t pa, uint64_t size)
+{
+	if (pa < phys_size)
+		return 1;
+	for (int i = 0; i < ndevs; i++) {
+		if (pa >= devs[i].pa && pa + size <= devs[i].pa + devs[i].size)
+			return devs[i].auto_commit ? dev_commit(&devs[i], pa - devs[i].pa, size) : 1;
+	}
+	return 1;
+}
+
 /* pa の 4KB の裏付け: 1 = セクション (*sec と *off)、2 = mmio、0 = 無い */
 static DWORD WINAPI ram_touch_thread(void *p); /* YDK_RAM_TOUCH=2 */
 
-static int pa_backing(uint64_t pa, HANDLE *sec, uint64_t *off)
+static int pa_backing_ex(uint64_t pa, HANDLE *sec, uint64_t *off, int do_commit)
 {
 	if (pa < phys_size) {
 		*sec = sections[pa / sec_size];
@@ -77,10 +128,17 @@ static int pa_backing(uint64_t pa, HANDLE *sec, uint64_t *off)
 		if (pa >= devs[i].pa && pa < devs[i].pa + devs[i].size) {
 			*sec = devs[i].sec;
 			*off = pa - devs[i].pa;
+			if (do_commit && devs[i].sec && devs[i].auto_commit && !dev_commit(&devs[i], *off, PG))
+				return 0;
 			return devs[i].sec ? 1 : 2;
 		}
 	}
 	return 0;
+}
+
+static int pa_backing(uint64_t pa, HANDLE *sec, uint64_t *off)
+{
+	return pa_backing_ex(pa, sec, off, 1);
 }
 
 /* [pa, pa + size) が RAM か 1 つの装置の範囲に収まるか */
@@ -106,12 +164,14 @@ static int dev_overlaps(uint64_t pa, uint64_t size)
 	return 0;
 }
 
-void *physmem_add_device(uint64_t pa, uint64_t size)
+void *physmem_add_device(uint64_t pa, uint64_t size, int reserve)
 {
 	if ((pa | size) & 0xffff || !size || ndevs == MAX_DEVS || dev_overlaps(pa, size))
 		return NULL;
-	HANDLE s = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE | SEC_COMMIT, (DWORD)(size >> 32),
-				      (DWORD)size, NULL);
+	if (reserve == 2 && ((size + DEV_CHUNK - 1) >> DEV_CHUNK_SHIFT) > DEV_MAX_CHUNKS)
+		reserve = 0;
+	HANDLE s = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE | (reserve ? SEC_RESERVE : SEC_COMMIT),
+				      (DWORD)(size >> 32), (DWORD)size, NULL);
 	if (!s) {
 		eprintf("ydkd-xnu: 装置の範囲 %#llx (%llu MB) のセクションを作れない (err=%lu)\n", (unsigned long long)pa,
 			(unsigned long long)(size >> 20), GetLastError());
@@ -124,11 +184,71 @@ void *physmem_add_device(uint64_t pa, uint64_t size)
 		CloseHandle(s);
 		return NULL;
 	}
+	memset(&devs[ndevs], 0, sizeof devs[ndevs]);
 	devs[ndevs].pa = pa;
 	devs[ndevs].size = size;
 	devs[ndevs].sec = s;
+	devs[ndevs].at = at;
+	devs[ndevs].auto_commit = reserve == 2;
 	ndevs++;
 	return at;
+}
+
+int physmem_dev_precommit(uint64_t pa, uint64_t off, uint64_t len)
+{
+	for (int i = 0; i < ndevs; i++) {
+		if (devs[i].pa == pa && devs[i].auto_commit)
+			return dev_commit(&devs[i], off, len);
+	}
+	return 1;
+}
+
+static int kps_lookup_pa(uint64_t va, uint64_t *pa_out);
+
+int physmem_dev_fault(uint64_t addr)
+{
+	for (int i = 0; i < ndevs; i++) {
+		struct dev_region *d = &devs[i];
+		if (!d->auto_commit || !d->at)
+			continue;
+		uint64_t lo = (uint64_t)(uintptr_t)d->at;
+		if (addr >= lo && addr < lo + d->size) {
+			if (dev_commit(d, addr - lo, 1)) {
+				InterlockedIncrement64(&d->faults);
+				return 1;
+			}
+			return 0;
+		}
+	}
+	/* カーネルの窓 (physmem_kmap) に写した BAR 2 の未コミット領域への初回アクセス */
+	if (addr >= YDK_KERNEL_WINDOW_BASE && addr < YDK_KERNEL_WINDOW_BASE + YDK_KERNEL_WINDOW_SIZE) {
+		uint64_t pa = 0;
+		if (kps_lookup_pa(addr & ~(PG - 1), &pa)) {
+			for (int i = 0; i < ndevs; i++) {
+				struct dev_region *d = &devs[i];
+				if (d->auto_commit && pa >= d->pa && pa < d->pa + d->size) {
+					if (dev_commit(d, pa - d->pa, PG)) {
+						InterlockedIncrement64(&d->faults);
+						return 1;
+					}
+					return 0;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+void physmem_dev_report(void)
+{
+	for (int i = 0; i < ndevs; i++) {
+		struct dev_region *d = &devs[i];
+		if (!d->auto_commit)
+			continue;
+		eprintf("ydkd-xnu: 装置の範囲 %#llx: コミット %llu / %llu MB (VEH フォルト %lld 回)\n",
+			(unsigned long long)d->pa, (unsigned long long)(d->committed >> 20),
+			(unsigned long long)(d->size >> 20), (long long)d->faults);
+	}
 }
 
 int physmem_ram_ranges(struct physmem_range *out, int max)
@@ -470,7 +590,7 @@ int32_t physmem_map_in_ph(HANDLE p, uint64_t va, uint64_t pa, uint32_t prot)
 		return -1;
 	uint64_t qoff = 0;
 	HANDLE qs = NULL;
-	if (pa_backing(pa, &qs, &qoff) != 1)
+	if (pa_backing_ex(pa, &qs, &qoff, p != GetCurrentProcess()) != 1)
 		return -2;
 	uint8_t *a = (uint8_t *)(uintptr_t)va;
 	{
@@ -501,7 +621,7 @@ int32_t physmem_map_big(HANDLE p, uint64_t va, uint64_t pa, uint64_t size, uint3
 	uint64_t qoff = 0, qoff2 = 0;
 	HANDLE qs = NULL, qs2 = NULL;
 	if (pa_backing(pa, &qs, &qoff) != 1 || pa_backing(pa + size - PG, &qs2, &qoff2) != 1 || qs2 != qs ||
-	    qoff2 != qoff + size - PG)
+	    qoff2 != qoff + size - PG || !pa_commit_range(pa, size))
 		return -2;
 	uint8_t *a = (uint8_t *)(uintptr_t)va;
 	MEMORY_BASIC_INFORMATION mbi;
@@ -555,7 +675,7 @@ int32_t physmem_map_big_ph(HANDLE p, uint64_t va, uint64_t pa, uint64_t size, ui
 	uint64_t qoff = 0, qoff2 = 0;
 	HANDLE qs = NULL, qs2 = NULL;
 	if (pa_backing(pa, &qs, &qoff) != 1 || pa_backing(pa + size - PG, &qs2, &qoff2) != 1 || qs2 != qs ||
-	    qoff2 != qoff + size - PG)
+	    qoff2 != qoff + size - PG || !pa_commit_range(pa, size))
 		return -2;
 	uint8_t *a = (uint8_t *)(uintptr_t)va;
 	PF_T0();
@@ -607,7 +727,7 @@ int32_t physmem_map_big_new(HANDLE p, uint64_t va, uint64_t pa, uint64_t size, u
 	uint64_t qoff = 0, qoff2 = 0;
 	HANDLE qs = NULL, qs2 = NULL;
 	if (pa_backing(pa, &qs, &qoff) != 1 || pa_backing(pa + size - PG, &qs2, &qoff2) != 1 || qs2 != qs ||
-	    qoff2 != qoff + size - PG)
+	    qoff2 != qoff + size - PG || !pa_commit_range(pa, size))
 		return -2;
 	uint8_t *a = (uint8_t *)(uintptr_t)va;
 	{
@@ -671,7 +791,7 @@ int32_t physmem_map(HANDLE p, uint64_t va, uint64_t pa, uint64_t size, uint32_t 
 		PF_T0();
 		uint64_t q = pa + o, qoff = 0;
 		HANDLE qs = NULL;
-		int kind = pa_backing(q, &qs, &qoff);
+		int kind = pa_backing_ex(q, &qs, &qoff, p != GetCurrentProcess());
 		if (kind == 2) {
 			/* mmio: カーネルの窓だけ。placeholder のまま残して覚える (触ると例外 → ydkd-xnu が真似る) */
 			if (ph < 0 || p != GetCurrentProcess() || mmio_note(va + o, q) != 0)
@@ -716,7 +836,7 @@ int32_t physmem_map_known(HANDLE p, uint64_t va, uint64_t pa, uint32_t prot, int
 		return -1;
 	uint64_t qoff = 0;
 	HANDLE qs = NULL;
-	if (pa_backing(pa, &qs, &qoff) != 1)
+	if (pa_backing_ex(pa, &qs, &qoff, p != GetCurrentProcess()) != 1)
 		return -2;
 	uint8_t *a = (uint8_t *)(uintptr_t)va;
 	uint64_t w0 = __rdtsc();
@@ -824,6 +944,21 @@ static SRWLOCK kps_lock = SRWLOCK_INIT;
 static int kps_on = -1;
 static volatile LONG64 kps_same;
 #define KPH64_KNOWN 0x10000ull
+
+static int kps_lookup_pa(uint64_t va, uint64_t *pa_out)
+{
+	if (kps_on <= 0)
+		return 0;
+	int hit = 0;
+	AcquireSRWLockShared(&kps_lock);
+	size_t ki = ps_find(&kps, va);
+	if (ki != SIZE_MAX && kps.val[ki]) {
+		*pa_out = kps.val[ki] & ~(PG - 1);
+		hit = 1;
+	}
+	ReleaseSRWLockShared(&kps_lock);
+	return hit;
+}
 
 int32_t physmem_kmap(uint64_t va, uint64_t pa, uint64_t size, uint32_t prot)
 {

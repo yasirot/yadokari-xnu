@@ -73,6 +73,7 @@ _Static_assert(sizeof(struct g_arm_mc) == 816 && offsetof(struct g_arm_mc, v) ==
 #define SIGREC_N 64
 struct a64_thr {
 	struct a64_jthr j;  /* j.cpu: いつも「今戻るならここから」の状態 (JIT のコードの中では、例外の時に揃える) */
+	int idx;            /* スロット番号 (S_svcfast からの O(1) 参照用) */
 	volatile int busy;  /* 1: a64_run の外 (この中のフォルトでシグナルが来たら、途中で捨てずに pend に積む) */
 	int npend;
 	struct ydk_uregs pend[PEND_N];
@@ -279,6 +280,10 @@ static struct ydk_uregs trip(int idx, const struct ydk_uregs *r, uint32_t kind, 
 		st_count(kind == YDK_UEV_SYSCALL ? (uint32_t)r->gpr[RAX] : 0, t0);
 	}
 	ydk_a64_recycle(idx);
+	if (s->fresh_fp == 2) {
+		s->fresh_fp = 0;
+		ydk_a64_exit_thread(idx);
+	}
 	if (s->fresh_fp) { /* このスレッドは終わり (bsdthread_terminate など)、器を新しいスレッドが使う */
 		s->fresh_fp = 0;
 		ydk_a64_enter(idx, ydk_hstack(idx), 1);
@@ -675,8 +680,9 @@ static void leaving(void)
 			QueryPerformanceCounter(&q);
 		while ((uint64_t)q.QuadPart - q0 < (uint64_t)f.QuadPart / 5000);
 		double ms = (double)(__rdtsc() - c0) / 0.2;
-		static char line[8192]; /* 1 文字ずつ書くと、1 プロセスに 300 ms かかった */
-		setvbuf(stderr, line, _IOFBF, sizeof line);
+		char *line = malloc(8192); /* 1 文字ずつ書くと、1 プロセスに 300 ms かかった */
+		if (line)
+			setvbuf(stderr, line, _IOFBF, 8192);
 		fprintf(stderr, "a64life: 一生 %.2f ms、システムコール %lld 回 %.2f ms、フォルト %lld 回 %.2f ms\n", (double)(c0 - st_born) / ms, st_sys_n, (double)st_sys_tsc / ms,
 			st_fault_n, (double)st_fault_tsc / ms);
 		a64_jit_print(stderr);
@@ -695,6 +701,7 @@ static void leaving(void)
 				fprintf(stderr, " %x.%u:%u/%.0f", st_nr[k].nr >> 24, st_nr[k].nr & 0xffffff, st_nr[k].n, (double)st_nr[k].tsc * 1000 / ms);
 		fprintf(stderr, " (番号:回数/µs)\n");
 		setvbuf(stderr, NULL, _IONBF, 0);
+		free(line);
 	}
 }
 /* 番地の中身が入れ替わりうる呼び出しの後: そこのコードの変換を捨てる (IC IVAU は出ない) */
@@ -860,12 +867,12 @@ static void exec_img(const struct a64_cpu *c)
 		a64_img_note(mh);
 }
 
-/* mmap の後: 共有キャッシュの外の Mach-O (tbfile.h) の __TEXT なら直す。x は頼んだ引数、c->x[0] が置いた所 */
-static void tb_mapped(int idx, struct a64_cpu *c, const uint64_t *x)
+/* mmap の後: 共有キャッシュの外の Mach-O (tbfile.h) の __TEXT なら直して 1 (先に変換した物は、直す前の命令から作ってあるので使わない)。x は頼んだ引数、c->x[0] が置いた所 */
+static int tb_mapped(int idx, struct a64_cpu *c, const uint64_t *x)
 {
 	size_t k = 0;
 	if (!(x[2] & 4) || (x[3] & 0x1000)) /* PROT_EXEC で、MAP_ANON でないもの */
-		return;
+		return 0;
 	if (x[1] == TB_SIM_TEXT && tb_enabled()) { /* iOS シミュレーターの共有キャッシュ (dyld_sim が置く) */
 		const uint64_t at = c->x[0];
 		uint8_t head[0x68];
@@ -874,31 +881,32 @@ static void tb_mapped(int idx, struct a64_cpu *c, const uint64_t *x)
 			tb_apply(idx, c, tb_fixes_sim27, sizeof tb_fixes_sim27 / sizeof *tb_fixes_sim27, at - TB_SIM_VA);
 		if (jit_on && !memcmp(head, "dyld_v1   arm64", 16) && at == TB_SIM_VA) /* 先に変換した物があれば、初めて走らせる時に写す */
 			a64_sim_note(at, x[1], head + 0x58);
-		return;
+		return 0;
 	}
 	while (k < sizeof tb_files / sizeof *tb_files && tb_files[k].text != x[1])
 		k++;
 	if (k == sizeof tb_files / sizeof *tb_files || !tb_enabled())
-		return;
+		return 0;
 	const uint64_t base = c->x[0];
 	const uint8_t *h = (const uint8_t *)(uintptr_t)base; /* ゲストのメモリ (フォルトすれば XNU が置く) */
 	uint32_t w[8];
 	memcpy(w, h, sizeof w); /* mach_header_64: magic、cputype、…、ncmds、sizeofcmds */
 	if (w[0] != 0xfeedfacfu || w[1] != 0x100000cu || w[5] > 16384 - 32)
-		return;
+		return 0;
 	for (uint32_t i = 0, o = 32; i < w[4] && o + 24 <= 32 + w[5]; i++) {
 		uint32_t lc[2];
 		memcpy(lc, h + o, sizeof lc);
 		if (lc[0] == 0x1b) { /* LC_UUID */
 			for (k = 0; k < sizeof tb_files / sizeof *tb_files; k++)
 				if (tb_files[k].text == x[1] && !memcmp(tb_files[k].uuid, h + o + 8, 16))
-					tb_apply(idx, c, tb_files[k].fx, tb_files[k].n, base);
-			return;
+					return tb_apply(idx, c, tb_files[k].fx, tb_files[k].n, base), 1;
+			return 0;
 		}
 		if (lc[1] < 8)
-			return;
+			return 0;
 		o += lc[1];
 	}
+	return 0;
 }
 
 static int jc_keep_on(void)
@@ -909,6 +917,144 @@ static int jc_keep_on(void)
 		v = e && *e && strcmp(e, "0") != 0 ? 1 : 0;
 	}
 	return v;
+}
+
+/* 副作用フック不要な頻出 syscall か (1: 引数 <= 6 でスタック書込み不要, 2: 引数 7〜8 で x6〜x8 をスタック渡し, 0: 従来経路) */
+static int is_fast_svc_nr(int64_t n)
+{
+	switch (n) {
+	/* BSD (引数 <= 6) */
+	case 3: case 4: case 5: case 6: case 7: case 10: case 12: case 15: case 16:
+	case 20: case 23: case 24: case 25: case 33: case 37: case 39: case 41: case 42: case 43:
+	case 46: case 47: case 48: case 54: case 58: case 60: case 75: case 90: case 92: case 93: case 95:
+	case 97: case 98: case 104: case 105: case 106: case 117: case 118: case 120: case 121:
+	case 128: case 131: case 132: case 133: case 135: case 136: case 137: case 153: case 154:
+	case 169: case 170: case 188: case 189: case 190: case 194: case 195: case 199: case 200: case 201: case 202:
+	case 220: case 221: case 226: case 228: case 234: case 235: case 236: case 238: case 240:
+	case 266: case 274: case 286: case 327: case 328: case 329: case 330: case 331: case 334:
+	case 336: case 338: case 339: case 340: case 344: case 345: case 346: case 349: case 350:
+	case 360: case 362: case 367: case 368: case 372:
+	case 396: case 397: case 398: case 399: case 400: case 401: case 402: case 403: case 404:
+	case 406: case 407: case 414: case 415: case 423: case 428: case 430: case 431:
+	case 463: case 464: case 466: case 469: case 470: case 472: case 473: case 483:
+	case 521: case 522: case 524: case 530:
+	/* Mach traps (引数 <= 6。remapped 対象の -10/-12/-15 は除く) */
+	case -16: case -17: case -18: case -19: case -20: case -21: case -22:
+	case -23: case -24: case -25: case -26: case -27: case -28: case -29:
+	case -33: case -34: case -35: case -36: case -37: case -38: case -39:
+	case -43: case -59: case -60: case -61: case -70: case -72: case -76: case -77:
+	case -89: case -90: case -91: case -92: case -93: case -94: case -95:
+		return 1;
+	/* 引数 7〜8 の頻出 Mach IPC / 同期 / kevent 系 */
+	case -31: case -32: case -47:
+	case 301: case 302: case 303: case 304: case 305: case 306: case 307: case 308:
+	case 369: case 374: case 375: case 461: case 478:
+		return 2;
+	default:
+		return 0;
+	}
+}
+
+/* S_svcfast から呼ばれる高速 syscall 往復 (1:即再開 2:完了済みだが A64_LIMIT で抜ける 0:従来 A64_SVC へ) */
+static int ydk_a64_svc_fast(struct a64_jthr *j)
+{
+	struct a64_thr *t = (struct a64_thr *)j;
+	int idx = t->idx;
+	struct ydk_ushared *sh = ydk_shared();
+	struct ydk_uslot *s = ydk_slot(idx);
+	if (__builtin_expect(stat_on || t->npend || sh->a64_ss[idx] ||
+			     sh->a64_dbg_n != __atomic_load_n(&sh->a64_dbg_seen, __ATOMIC_ACQUIRE), 0))
+		return 0;
+	struct a64_cpu *c = &j->cpu;
+	int64_t n = (int32_t)c->x[16];
+	/* ローカル完結の超高速トラップ */
+	if (n == -3) {
+		c->x[0] = abs_time();
+		return 1;
+	}
+	if (n == -4) {
+		c->x[0] = abs_time() + *(const volatile uint64_t *)(COMM_X86 + 0xc0);
+		return 1;
+	}
+	if (n == 116 && time_of_day(c->x[0], c->x[1], c->x[2])) {
+		sys_result(c, 0, 0, 0, 0);
+		return 1;
+	}
+	int fk = is_fast_svc_nr(n);
+	if (!fk)
+		return 0;
+	uint64_t next = c->pc;
+	int mach = n < 0;
+	uint64_t nr = mach ? (0x1000000u | (uint32_t)-n) : (0x2000000u | (uint32_t)n);
+	uint64_t sp = c->sp;
+	if (fk == 2) {
+		sp = (sp - 128 - 32) & ~15ull;
+		uint64_t more[4] = {0, c->x[6], c->x[7], c->x[8]};
+		memcpy((void *)(uintptr_t)sp, more, sizeof more);
+	}
+	uint64_t gs = s->regs.gsbase;
+	s->regs.gpr[RAX] = nr;
+	s->regs.gpr[RDI] = c->x[0];
+	s->regs.gpr[RSI] = c->x[1];
+	s->regs.gpr[RDX] = c->x[2];
+	s->regs.gpr[R10] = c->x[3];
+	s->regs.gpr[R8] = c->x[4];
+	s->regs.gpr[R9] = c->x[5];
+	s->regs.gpr[RSP] = sp;
+	s->regs.gpr[RBP] = c->x[29];
+	s->regs.gpr[RCX] = next;
+	s->regs.gpr[R11] = 0x202;
+	s->regs.rip = next;
+	s->regs.rflags = 0x202;
+	s->regs.gsbase = gs;
+	s->kind = YDK_UEV_SYSCALL;
+	s->code = 0;
+	s->addr = s->err = 0;
+	t->busy = 1;
+	__atomic_signal_fence(__ATOMIC_SEQ_CST);
+	ydk_slot_post(idx);
+	ydk_slot_wait(idx);
+	/* 使い回し・スレッド終了・状態書換え・a64_stop が来た場合は安全に処理 */
+	ydk_a64_recycle(idx);
+	if (s->fresh_fp == 2) {
+		s->fresh_fp = 0;
+		ydk_a64_exit_thread(idx);
+	}
+	if (s->fresh_fp) {
+		s->fresh_fp = 0;
+		ydk_a64_enter(idx, ydk_hstack(idx), 1);
+	}
+	if (s->a64_set) {
+		take_set(idx);
+		ydk_a64_enter(idx, ydk_hstack(idx), 0);
+	}
+	const struct ydk_uregs r = s->regs;
+	if (__builtin_expect(r.gpr[RSP] == sp && r.rip == next, 1)) {
+		sys_result(c, mach, r.gpr[RAX], r.gpr[RDX], r.rflags);
+		if (__builtin_expect(s->a64_stop || sh->a64_ss[idx] ||
+				     sh->a64_dbg_n != __atomic_load_n(&sh->a64_dbg_seen, __ATOMIC_ACQUIRE), 0))
+			return 2;
+		t->busy = 0;
+		__atomic_signal_fence(__ATOMIC_SEQ_CST);
+		return 1;
+	}
+	/* やり直し・シグナル・別状態開始は処理して A64_LIMIT で a64_loop へ戻る */
+	if (r.gpr[RSP] == sp && r.rip == next - 2) {
+		c->pc = next - 4;
+	} else if (!is_signal(&r)) {
+		start_state(c, &r);
+		if (jit_on)
+			a64_dmap_bin_probe(c->pc);
+		exec_img(c);
+	} else {
+		const struct g_x86_mc *xm = (const struct g_x86_mc *)(uintptr_t)((const struct g_uctx *)(uintptr_t)r.gpr[R8])->mcontext;
+		if (xm->rip == next - 2)
+			c->pc = next - 4;
+		else
+			sys_result(c, mach, xm->rax, xm->rdx, xm->rflags);
+		signal_frame(idx, &r);
+	}
+	return 2;
 }
 
 static void svc(int idx, struct a64_cpu *c)
@@ -997,8 +1143,7 @@ static void svc(int idx, struct a64_cpu *c)
 		if (jit_on)
 			remapped(n, x, c);
 		if (n == 197 && !(c->nzcv & A64_C)) {
-			tb_mapped(idx, c, x);
-			if (jit_on && (x[2] & 4) && !(x[3] & 0x1000) && x[1] >= 16384) /* 実行できるファイル: 先に変換した物があれば使う */
+			if (!tb_mapped(idx, c, x) && jit_on && (x[2] & 4) && !(x[3] & 0x1000) && x[1] >= 16384) /* 実行できるファイル: 先に変換した物があれば使う */
 				a64_img_note(c->x[0]);
 		}
 		/* shared_region_check_np: 共有キャッシュの頭の番地が返る (dyld は、ページインの時のつなぎ込みを終える合図に -1 も渡す) */
@@ -1030,16 +1175,45 @@ static void svc(int idx, struct a64_cpu *c)
 	}
 }
 
+/* ほかのプロセス (デバッガー) が書いた所の、変換したコードを捨てる。変換したコードへ入る前に、全部のスレッドが見る。終わるまで、ほかのスレッドも待つ */
+static void __attribute__((noinline, cold)) dbg_drain(struct ydk_ushared *sh)
+{
+	static SRWLOCK lk = SRWLOCK_INIT;
+	AcquireSRWLockExclusive(&lk);
+	for (;;) {
+		const uint32_t n = __atomic_load_n(&sh->a64_dbg_n, __ATOMIC_ACQUIRE);
+		if (n == sh->a64_dbg_seen)
+			break;
+		if (n - sh->a64_dbg_seen > YDK_A64DBG_N) {
+			fprintf(stderr, "ydkproc: デバッガーの書いた所が %u 個溜まり、古い %u 個は分からない\n", n - sh->a64_dbg_seen, n - sh->a64_dbg_seen - YDK_A64DBG_N);
+			if (jit_on)
+				a64_jit_inval(0x100000000ull, (1ull << 47) - 0x100000000ull);
+			sh->a64_dbg_seen = n - YDK_A64DBG_N;
+		}
+		for (uint32_t k = sh->a64_dbg_seen; k != n; k++) {
+			const uint64_t at = sh->a64_dbg[k % YDK_A64DBG_N].addr, len = sh->a64_dbg[k % YDK_A64DBG_N].len;
+			if (jit_on && at < 1ull << 47 && len <= 1ull << 40)
+				a64_jit_inval_code(at, len);
+		}
+		__atomic_store_n(&sh->a64_dbg_seen, n, __ATOMIC_RELEASE);
+	}
+	ReleaseSRWLockExclusive(&lk);
+}
+
 static void __attribute__((noreturn)) a64_loop(int idx)
 {
+	struct ydk_ushared *sh = ydk_shared();
 	struct a64_thr *t = thr[idx];
 	struct a64_cpu *c = &t->j.cpu;
 	struct ydk_uslot *s = ydk_slot(idx);
 	for (;;) {
 		drain(idx);
+		if (__builtin_expect(sh->a64_dbg_n != __atomic_load_n(&sh->a64_dbg_seen, __ATOMIC_ACQUIRE), 0))
+			dbg_drain(sh);
+		const int ss = sh->a64_ss[idx]; /* デバッガーが 1 命令ずつ進めている */
 		t->busy = 0;
 		__atomic_signal_fence(__ATOMIC_SEQ_CST);
-		enum a64_stop st = jit_on ? a64_jit_run(&t->j) : a64_run(c, A64_CHUNK);
+		enum a64_stop st = __builtin_expect(ss, 0) ? a64_run(c, 1) : jit_on ? a64_jit_run(&t->j) : a64_run(c, A64_CHUNK);
 		__atomic_signal_fence(__ATOMIC_SEQ_CST);
 		t->busy = 1;
 		if (t->j.pad && t->j.pad != t->poison_seen) { /* 確かめの版 (jit.c の A64_FLAGCHECK) だけ: 毒を読んだ。シグナルで終わるプロセスでも分かるよう、その時に出す */
@@ -1068,6 +1242,11 @@ static void __attribute__((noreturn)) a64_loop(int idx)
 			(void)after(idx, &r, c->pc); /* 向きが変わらなければ、同じ命令をもう一度 (本物と同じ) */
 			break;
 		}
+		}
+		if (__builtin_expect(ss, 0) && sh->a64_ss[idx] && (st == A64_LIMIT || st == A64_SVC)) { /* 1 命令済んだ */
+			struct ydk_uregs q = {.gpr = {[RSP] = c->sp}, .rip = c->pc}, r = trip(idx, &q, YDK_UEV_EXCEPTION, 1 /* T_DEBUG */);
+			(void)after(idx, &r, c->pc);
+			continue;
 		}
 		if (s->a64_stop && InterlockedExchange((volatile LONG *)&s->a64_stop, 0)) {
 			struct ydk_uregs q = {.gpr = {[RSP] = c->sp}, .rip = c->pc}, r = trip(idx, &q, YDK_UEV_STOP, 0);
@@ -1150,12 +1329,17 @@ void ydk_a64_warm(int idx)
 		fprintf(stderr, "ydkproc: arm64: 状態の置き場を取れない\n");
 		TerminateProcess(GetCurrentProcess(), 3);
 	}
+	thr[idx]->idx = idx;
 	if (jit_on < 0) { /* 最初のスレッド */
 		/* コンソール無しで起こされると stderr の FILE がどこにもつながっていない (fd 2 は main.c が ydkd-xnu の stderr の写しにしてある) */
 		if (_fileno(stderr) < 0 && freopen("NUL", "w", stderr))
 			_dup2(2, _fileno(stderr)), setvbuf(stderr, NULL, _IONBF, 0);
 		const char *e = getenv("YDK_A64_JIT");
-		int on = e && *e == '0' ? 0 : a64_jit_init(JIT_AT, JIT_SIZE);
+		/* 置き場の大きさ (MB) と区画の数を変える (試験と比べるため。区画 1 は、使い回さなかった前の動き) */
+		const char *mb = getenv("YDK_A64_JIT_MB"), *sg = getenv("YDK_A64_JIT_SEG");
+		const size_t jsz = mb && atoi(mb) >= 16 && atoi(mb) <= 1024 ? (size_t)atoi(mb) << 20 : JIT_SIZE;
+		a64_jit_segs = sg && *sg ? atoi(sg) : (int)(jsz >> 22);
+		int on = e && *e == '0' ? 0 : a64_jit_init(JIT_AT, jsz);
 		if (!on && !(e && *e == '0')) {
 			fprintf(stderr, "ydkproc: arm64: JIT を始められない (%lu)。インタプリタで走る\n", GetLastError());
 			fflush(stderr);
@@ -1163,8 +1347,12 @@ void ydk_a64_warm(int idx)
 		e = getenv("YDK_A64_STAT");
 		stat_on = e && *e && *e != '0';
 		a64_jit_count = stat_on && *e == '2';
-		if (on)
+		if (on) {
+			const char *fs = getenv("YDK_A64_FAST_SVC");
+			if (!(fs && *fs == '0'))
+				a64_jit_set_svc_fast(ydk_a64_svc_fast);
 			prof_start();
+		}
 		e = getenv("YDK_A64_BISECT");
 		if (e && strchr(e, '-')) {
 			a64_jit_lo = (uint32_t)strtoul(e, NULL, 0);
@@ -1207,11 +1395,47 @@ int ydk_a64_clean(int idx)
 		return 0;
 	dsc_base = 0;
 	dsc_gone = 0;
+	a64_jc_ensure(&thr[idx]->j);
 	memset(thr[idx], 0, sizeof *thr[idx]); /* スレッドの一覧は a64_jit_rewind が空にした */
+	thr[idx]->idx = idx;
 	st_born = st_fault_at[idx] = 0;
 	st_fault_n = st_fault_tsc = st_sys_n = st_sys_tsc = 0;
 	if (stat_on)
 		memset(st_nr, 0, sizeof st_nr);
+	return 1;
+}
+
+void ydk_a64_thread_exit(int idx)
+{
+	if (idx <= 0 || idx >= YDK_USLOTS)
+		return;
+	struct a64_thr *t = thr[idx];
+	if (t) {
+		if (jit_on > 0)
+			a64_jit_thread_del(&t->j);
+		ydk_slot(idx)->a64_cpu = 0;
+		thr[idx] = NULL;
+		VirtualFree(t, 0, MEM_RELEASE);
+	}
+	if (prof_th[idx]) {
+		CloseHandle(prof_th[idx]);
+		prof_th[idx] = NULL;
+	}
+}
+
+int ydk_a64_trim(void)
+{
+	if (jit_on <= 0)
+		return 0;
+	for (int i = 1; i < YDK_USLOTS; i++) {
+		struct a64_thr *t = thr[i];
+		if (!t)
+			continue;
+		if (t->j.in_jit || __atomic_load_n(&t->j.act, __ATOMIC_ACQUIRE) || !t->busy || t->npend)
+			return 0;
+	}
+	a64_aot_trim();
+	a64_jit_trim();
 	return 1;
 }
 

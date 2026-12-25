@@ -1,0 +1,283 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0070] recount: count the user time of programs that run on host threads
+
+While a program runs its own code, it runs on a thread of the host and the XNU
+thread waits. XNU never sees it on a CPU, so getrusage(), proc_pid_rusage(),
+top, Activity Monitor and the CPU load of the host all showed 0 user time.
+
+The arch layer measures the time and adds it when the thread comes back
+(ydk_recount_user). Readers add what a thread has not brought back yet
+(ydk_utime_inflight). The time a CPU spins for the next system call of its own
+thread is user time, so it is taken out of the system time (ydk_recount_skip).
+The load of the CPUs takes the user time out of the idle time (ydk_utime_load).
+
+Only with the boot argument ydk_a64; ydk_utime=0 turns it off. Builds without
+YDK_XNU_USER are unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-25.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/osfmk/kern/recount.c
++++ b/osfmk/kern/recount.c
+@@ -186,6 +186,32 @@
+ 
+ STARTUP(PERCPU, STARTUP_RANK_LAST, recount_startup);
+ 
++#if defined(YDK_XNU_USER) && !defined(__arm64__)
++/*
++ * yadokari-xnu (patch 0070): user code runs on a host thread while the XNU thread waits, so XNU never sees it on a CPU.
++ * The arch layer adds the time (ydk_recount_user) when the thread comes back, and tells readers what is still running.
++ */
++extern bool ydk_utime_on(void);
++extern int ydk_utime_mode;
++extern uint64_t ydk_utime_inflight(task_t task, thread_t thread, uint64_t *gen);
++extern void ydk_utime_load(uint64_t *user, uint64_t *idle);
++void ydk_recount_user(uint64_t ns);
++void ydk_recount_skip(uint64_t ns);
++void ydk_recount_processor_raw(processor_t processor, uint64_t *user, uint64_t *idle);
++#define YDK_INFLIGHT_BEGIN(task, thread) \
++	uint64_t ydk_ns = 0, ydk_g0 = 0, ydk_g1 = 0; \
++	int ydk_try = 0; \
++	do { \
++	        ydk_ns = ydk_utime_inflight(task, thread, &ydk_g0)
++#define YDK_INFLIGHT_END(task, thread) \
++	        (void)ydk_utime_inflight(task, thread, &ydk_g1); \
++	} while (ydk_g0 != ydk_g1 && ++ydk_try < 8)
++#else
++#define ydk_ns 0
++#define YDK_INFLIGHT_BEGIN(task, thread) do { } while (0)
++#define YDK_INFLIGHT_END(task, thread) do { } while (0)
++#endif
++
+ #pragma mark - tracks
+ 
+ RECOUNT_PLAN_DEFINE(recount_thread_plan, RCT_TOPO_CPU_KIND);
+@@ -638,9 +664,13 @@
+ recount_thread_perf_level_usage(struct thread *thread,
+     struct recount_usage *usage_levels)
+ {
++	size_t topo_count = recount_topo_count(RCT_TOPO_CPU_KIND);
++	YDK_INFLIGHT_BEGIN(TASK_NULL, thread);
++	memset(usage_levels, 0, topo_count * sizeof(usage_levels[0]));
+ 	recount_rollup(&recount_thread_plan, thread->th_recount.rth_lifetime,
+ 	    RCT_TOPO_CPU_KIND, usage_levels);
+-	size_t topo_count = recount_topo_count(RCT_TOPO_CPU_KIND);
++	YDK_INFLIGHT_END(TASK_NULL, thread);
++	usage_levels[0].ru_metrics[RCT_LVL_USER].rm_time_mach += ydk_ns;
+ 	for (size_t i = 0; i < topo_count; i++) {
+ 		_fix_time_precision(&usage_levels[i]);
+ 	}
+@@ -736,6 +766,11 @@
+ recount_thread_time_mach(struct thread *thread)
+ {
+ 	struct recount_times_mach times = recount_thread_times(thread);
++#if defined(YDK_XNU_USER) && !defined(__arm64__)
++	if ((ydk_utime_mode & 4) == 0) {
++		return times.rtm_system; /* yadokari-xnu (patch 0070): keep the user time away from the scheduler */
++	}
++#endif
+ 	return times.rtm_user + times.rtm_system;
+ }
+ 
+@@ -823,9 +858,7 @@
+ recount_current_task_usage(struct recount_usage *usage)
+ {
+ 	task_t task = current_task();
+-	struct recount_track *tracks = task->tk_recount.rtk_lifetime;
+-	recount_sum(&recount_task_plan, tracks, usage);
+-	_fix_time_precision(usage);
++	recount_task_usage(task, usage);
+ }
+ 
+ void
+@@ -906,6 +939,10 @@
+ 	const recount_topo_t topo = recount_task_plan.rpl_topo;
+ 	const size_t topo_count = recount_topo_count(topo);
+ 	struct recount_track *tracks = task->tk_recount.rtk_lifetime;
++	const struct recount_times_mach sum0 = *sum, perf0 = *sum_perf_only;
++	YDK_INFLIGHT_BEGIN(task, THREAD_NULL);
++	*sum = sum0;
++	*sum_perf_only = perf0;
+ 	for (size_t i = 0; i < topo_count; i++) {
+ 		struct recount_usage *usage = &tracks[i].rt_usage;
+ 		_times_add_usage(sum, usage);
+@@ -913,6 +950,9 @@
+ 			_times_add_usage(sum_perf_only, usage);
+ 		}
+ 	}
++	YDK_INFLIGHT_END(task, THREAD_NULL);
++	sum->rtm_user += ydk_ns;
++	sum_perf_only->rtm_user += ydk_ns;
+ }
+ 
+ void
+@@ -958,8 +998,15 @@
+ 	struct recount_usage *usage_perf,
+ 	struct recount_usage *usage_mp)
+ {
++	const struct recount_usage all0 = *usage_all, perf0 = *usage_perf;
++	YDK_INFLIGHT_BEGIN(task, THREAD_NULL);
++	*usage_all = all0;
++	*usage_perf = perf0;
+ 	recount_sum_and_isolate_cpu_kinds(&recount_task_plan,
+ 	    task->tk_recount.rtk_lifetime, usage_all, usage_perf, usage_mp);
++	YDK_INFLIGHT_END(task, THREAD_NULL);
++	usage_all->ru_metrics[RCT_LVL_USER].rm_time_mach += ydk_ns;
++	usage_perf->ru_metrics[RCT_LVL_USER].rm_time_mach += ydk_ns;
+ 	_fix_time_precision(usage_all);
+ 	_fix_time_precision(usage_perf);
+ #if HAS_MCORE
+@@ -972,7 +1019,12 @@
+ void
+ recount_task_usage(task_t task, struct recount_usage *usage)
+ {
++	const struct recount_usage usage0 = *usage;
++	YDK_INFLIGHT_BEGIN(task, THREAD_NULL);
++	*usage = usage0;
+ 	recount_sum(&recount_task_plan, task->tk_recount.rtk_lifetime, usage);
++	YDK_INFLIGHT_END(task, THREAD_NULL);
++	usage->ru_metrics[RCT_LVL_USER].rm_time_mach += ydk_ns;
+ 	_fix_time_precision(usage);
+ }
+ 
+@@ -981,9 +1033,13 @@
+ {
+ 	size_t topo_count = recount_topo_count(recount_task_plan.rpl_topo);
+ 	struct recount_times_mach times = { 0 };
++	YDK_INFLIGHT_BEGIN(task, THREAD_NULL);
++	times = (struct recount_times_mach){ 0 };
+ 	for (size_t i = 0; i < topo_count; i++) {
+ 		_times_add_usage(&times, &task->tk_recount.rtk_lifetime[i].rt_usage);
+ 	}
++	YDK_INFLIGHT_END(task, THREAD_NULL);
++	times.rtm_user += ydk_ns;
+ 	return times;
+ }
+ 
+@@ -1412,7 +1468,57 @@
+ 		idle_time += mach_absolute_time() - _state_time(idle_stamp);
+ 	}
+ 	*idle_time_out = idle_time;
++#if defined(YDK_XNU_USER) && !defined(__arm64__)
++	if (ydk_utime_on()) {
++		/* yadokari-xnu (patch 0070): the CPUs idle while user code runs on host threads */
++		ydk_utime_load(&usage->ru_metrics[RCT_LVL_USER].rm_time_mach, idle_time_out);
++	}
++#endif
++}
++
++#if defined(YDK_XNU_USER) && !defined(__arm64__)
++/* yadokari-xnu (patch 0070): what this CPU recorded itself; called with ydk_utime_lck held */
++void
++ydk_recount_processor_raw(processor_t processor, uint64_t *user, uint64_t *idle)
++{
++	struct recount_processor *pr = &processor->pr_recount;
++	struct recount_usage usage = { 0 };
++	recount_sum(&recount_processor_plan, &pr->rpr_active, &usage);
++	*user = usage.ru_metrics[RCT_LVL_USER].rm_time_mach;
++	uint64_t idle_time = pr->rpr_idle_time_mach;
++	uint64_t stamp = os_atomic_load_wide(&pr->rpr_state_last_abs_time, relaxed);
++	if ((stamp & RCT_PR_IDLING) == RCT_PR_IDLING) {
++		idle_time += mach_absolute_time() - _state_time(stamp);
++	}
++	*idle = idle_time;
++}
++
++/* The current thread ran user code for ns; called with interrupts disabled. */
++void
++ydk_recount_user(uint64_t ns)
++{
++	if (__improbable(!_recount_started)) {
++		return;
++	}
++	thread_t thread = current_thread();
++	struct recount_snap snap = { .rsn_time_mach = ns };
++	recount_absorb_snap(&snap, thread, get_threadtask(thread), current_processor(), RCT_LVL_USER);
++}
++
++/* The current thread spun for ns waiting for its own user code: not system time. Called with interrupts disabled. */
++void
++ydk_recount_skip(uint64_t ns)
++{
++	if (__improbable(!_recount_started)) {
++		return;
++	}
++	struct recount_snap *last = recount_get_snap(current_processor());
++	const uint64_t now = mach_absolute_time();
++	if (now > last->rsn_time_mach) {
++		last->rsn_time_mach += MIN(ns, now - last->rsn_time_mach);
++	}
+ }
++#endif
+ 
+ uint64_t
+ recount_current_processor_interrupt_duration_mach(void)
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -1960,6 +1960,11 @@
+ 	return kernel_thread_start_priority(continuation, parameter, -1, new_thread);
+ }
+ 
++#if defined(YDK_XNU_USER) && !defined(__arm64__)
++/* yadokari-xnu (patch 0070): user time of a thread that is running user code on a host thread */
++extern uint64_t ydk_utime_inflight(task_t task, thread_t thread, uint64_t *gen);
++#endif
++
+ /* Separated into helper function so it can be used by THREAD_BASIC_INFO and THREAD_EXTENDED_INFO */
+ /* it is assumed that the thread is locked by the caller */
+ static void
+@@ -1995,6 +2000,15 @@
+ 	}
+ #endif
+ 
++#if defined(YDK_XNU_USER) && !defined(__arm64__)
++	{
++		/* yadokari-xnu (patch 0070): cpu_usage ages while the thread runs user code; it has been busy all that time */
++		uint64_t ydk_gen;
++		if (ydk_utime_inflight(TASK_NULL, thread, &ydk_gen) >= NSEC_PER_SEC) {
++			basic_info->cpu_usage = TH_USAGE_SCALE;
++		}
++	}
++#endif
+ 	if (basic_info->cpu_usage > TH_USAGE_SCALE) {
+ 		basic_info->cpu_usage = TH_USAGE_SCALE;
+ 	}
+@@ -2245,6 +2259,17 @@
+ {
+ 	if (user_time && system_time) {
+ 		struct recount_times_mach times = recount_thread_times(thread);
++#if defined(YDK_XNU_USER) && !defined(__arm64__)
++		/* yadokari-xnu (patch 0070): add the user time that is not folded in yet; retry if it was while we read */
++		uint64_t ydk_ns, ydk_g0, ydk_g1;
++		int ydk_try = 0;
++		do {
++			ydk_ns = ydk_utime_inflight(TASK_NULL, thread, &ydk_g0);
++			times = recount_thread_times(thread);
++			(void)ydk_utime_inflight(TASK_NULL, thread, &ydk_g1);
++		} while (ydk_g0 != ydk_g1 && ++ydk_try < 8);
++		times.rtm_user += ydk_ns;
++#endif
+ 		_convert_mach_to_time_value(times.rtm_user, user_time);
+ 		_convert_mach_to_time_value(times.rtm_system, system_time);
+ 	}

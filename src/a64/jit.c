@@ -11,7 +11,7 @@
  * - BL と RET は call と ret にする (CPU の戻り先の予測が効く)。call の前にゲストの戻り番地を積み、RET で比べ、違えば表を引く。
  *   積みすぎたら全部捨てる (ゲストの戻り先は x30 にあるので、捨てても正しい)
  * - 変換しない命令は、レジスタを全部 cpu に書いてインタプリタ (a64_step) に渡す。浮動小数点で NaN が出た時もそうする
- * - コードの置き場は使い回さない。使い切ったら、新しいコードはインタプリタで走る
+ * - コードの置き場は区画に分けて使い回す (下の「区画」)。区画が 1 つ (先に変換する道具) なら使い回さず、使い切ったら、新しいコードはインタプリタで走る
  */
 #include "jit_int.h"
 #include <stddef.h>
@@ -30,7 +30,7 @@
 #define RAS_BYTES (1 << RAS_BIT)
 
 SRWLOCK jit_lock = SRWLOCK_INIT;
-u8 *jit_base, *jit_ptr, *jit_end, *jit_stubs_end, *jit_linkcall;
+u8 *jit_base, *jit_ptr, *jit_end, *jit_stubs_end, *jit_aux, *jit_linkcall;
 /* 基点 (jit.h の a64_jit_bbase)。変換したコードは、スレッドの状態にある写し (a64_jthr.bbase) を読む */
 u64 jit_bbase, jit_bbase_bin;
 int jit_bemit;
@@ -79,8 +79,16 @@ void a64_jit_bbase_bin(u64 base)
 	jit_bbase_bin = base;
 	for (struct a64_jthr *j = threads; j; j = j->next) {
 		j->bbase_bin = base;
-		if (changed)
-			memset(j->jc, 0, sizeof j->jc);
+		if (changed) {
+			if (j->jc_decom) {
+				for (int k = 0; k < 182; k++)
+					j->jc[k].pc = 0;
+				for (int k = 4023; k < A64_JC_N; k++)
+					j->jc[k].pc = 0;
+			} else {
+				memset(j->jc, 0, sizeof j->jc);
+			}
+		}
 	}
 	ReleaseSRWLockExclusive(&jit_lock);
 }
@@ -91,7 +99,8 @@ void a64_jit_bbase_bin(u64 base)
 #define FEAT_CLMUL 8
 
 /* 共通の部分 (置き場の頭) の中の番地 */
-static u8 *S_enter, *S_interp, *S_interpf, *S_link, *S_miss, *S_retmiss, *S_retmiss30, *S_stop, *S_stopk, *S_svc, *S_tbi, *S_callmiss;
+static u8 *S_enter, *S_interp, *S_interpf, *S_link, *S_miss, *S_retmiss, *S_retmiss30, *S_stop, *S_stopk, *S_svc, *S_tbi, *S_callmiss, *S_svcfast;
+static int (*svc_fast_cb)(struct a64_jthr *);
 static void stubs_set(struct a64_jthr *j)
 {
 	j->stubs[JS_INTERP] = (u64)(uintptr_t)S_interp;
@@ -116,31 +125,113 @@ int jit_stub_id(const u8 *target)
 }
 
 /* --- 帳簿 --- */
+/*
+ * 区画 (2026-12-25)。コードの置き場、帳簿の置き場、ブロックの一覧を同じ数に分け、1 つずつ前から詰めて使う。前は 1 つだけで、捨てた変換の場所を使い直さなかった
+ * ので、コードを書き換え続けるプログラム (Safari の JavaScript) は 1 GB を使い切り、その後の新しいコードはずっとインタプリタで走った。
+ *
+ * - ブロックのコード、帳簿 (jblk、jent、jlink、map など)、別の区画の遠くへつなぐ中継 (link_to_host) は、どれもそのブロックの区画の中。ページの帳簿
+ *   (jpage) と表だけは、消えない置き場 (perm) に
+ * - 区画を替える時に、ほとんど死んだ区画と、空きが少なければ生きているコードの一番少ない区画を「引退」させる: 残りのブロックを捨てる (要れば、また変換する)
+ * - 引退した区画のコードを、まだ走っているスレッドや、戻り番地を積んでいるスレッドがいるかもしれない。どちらも a64_jit_run の中だけなので、引退の時に数
+ *   jit_epoch を進め、どのスレッドも a64_jit_run の外にいるか、進めた後に入った (a64_jthr.act) と分かってから使い直す。中に居続けるスレッドは、
+ *   止める印 (stop) を差し替えて、次の切れ目で一度外へ出す
+ * - 錠なしで引くもの (blk_at。フォルトの時) は、そのスレッドが a64_jit_run の中にいて、その区画は使い直されないので正しい
+ */
+#define SEG_MAX 256
 #define META_RESERVE ((size_t)1 << 30)
-static u8 *meta_base, *meta_ptr, *meta_commit, *meta_keep;
-void *jit_meta(size_t n)
+#define PERM_RESERVE ((size_t)64 << 20)
+#define BLK_MAX ((size_t)4 << 20)
+int a64_jit_segs = 1;
+enum { SEG_FREE, SEG_USED, SEG_RETIRED };
+static struct jseg {
+	u8 *code, *cptr, *ccommit, *cend; /* コード。code は使い直す時の頭 (前もって入れたものの後ろ) */
+	u8 *tbase, *tptr, *tcommit, *tend; /* 遠くへの中継 (cend の後ろ) */
+	u8 *mbase, *meta, *mptr, *mcommit, *mend; /* 帳簿。mbase は区画の頭、meta は使い直す時の頭 */
+	size_t b0, bn0, nb, bcommit; /* ブロックの一覧: 頭、使い直す時に残す数、今の数、コミットしたバイト */
+	u64 epoch, live;             /* 引退した時の数、生きているブロックのコードの大きさ */
+	int state;
+} *seg;
+static int nseg = 1, seg_cur, seg_hi;
+static size_t seg_code, seg_blk, seg_sm, seg_tail;
+static u8 *seg_base, *seg_meta0;
+static volatile LONG64 jit_epoch = 1;
+static u8 *jit_lim, *meta_lim; /* 今の区画の終わり (jit_end は置き場の全部の終わり) */
+static u8 *perm_ptr, *perm_commit, *perm_end, *perm_keep;
+static u8 *meta_ptr, *meta_commit;
+static int seg_ensure(int i)
+{
+	if (i < seg_hi)
+		return 1;
+	if (i < 0 || i >= nseg)
+		return 0;
+	for (int k = seg_hi; k <= i; k++) {
+		if (!VirtualAlloc(&seg[k], sizeof seg[k], MEM_COMMIT, PAGE_READWRITE))
+			return 0;
+		struct jseg *g = &seg[k];
+		g->code = g->cptr = g->ccommit = seg_base + seg_code * (size_t)k;
+		g->cend = g->tbase = g->tptr = g->tcommit = g->code + seg_code - seg_tail;
+		g->tend = g->cend + seg_tail;
+		g->mbase = g->meta = g->mptr = g->mcommit = seg_meta0 + seg_sm * (size_t)k;
+		g->mend = g->meta + seg_sm;
+		g->b0 = seg_blk * (size_t)k;
+		g->state = SEG_FREE;
+	}
+	seg_hi = i + 1;
+	return 1;
+}
+static struct jseg *seg_of(const u8 *host)
+{
+	return &seg[(size_t)(host - jit_base) / seg_code];
+}
+/* 置き場・帳簿のコミット単位 (既定 64 KB。YDK_A64_JIT_CHUNK_KB=256 で前の形) */
+static size_t jit_chunk_mask(void)
+{
+	static size_t m;
+	if (!m) {
+		const char *e = getenv("YDK_A64_JIT_CHUNK_KB");
+		size_t kb = e && *e ? (size_t)strtoull(e, NULL, 10) : 64;
+		if (kb < 4 || kb > 1024 || (kb & (kb - 1)))
+			kb = 64;
+		m = (kb << 10) - 1;
+	}
+	return m;
+}
+static void *bump(size_t n, u8 **ptr, u8 **commit, u8 *end)
 {
 	n = (n + 15) & ~(size_t)15;
-	if (meta_ptr + n > meta_base + META_RESERVE)
+	if (*ptr + n > end)
 		return NULL;
-	if (meta_ptr + n > meta_commit) {
-		size_t k = ((size_t)(meta_ptr + n - meta_commit) + 0x3ffff) & ~(size_t)0x3ffff;
-		if (!VirtualAlloc(meta_commit, k, MEM_COMMIT, PAGE_READWRITE))
+	if (*ptr + n > *commit) {
+		const size_t mask = jit_chunk_mask();
+		size_t k = ((size_t)(*ptr + n - *commit) + mask) & ~mask;
+		if (k > (size_t)(end - *commit))
+			k = (size_t)(end - *commit);
+		if (!VirtualAlloc(*commit, k, MEM_COMMIT, PAGE_READWRITE))
 			return NULL;
-		meta_commit += k;
+		*commit += k;
 	}
-	void *r = meta_ptr;
-	meta_ptr += n;
+	void *r = *ptr;
+	*ptr += n;
 	return r;
+}
+void *jit_meta(size_t n)
+{
+	return bump(n, &meta_ptr, &meta_commit, meta_lim);
+}
+/* 区画が替わっても消えないもの (ページの帳簿と表) */
+static void *perm(size_t n)
+{
+	return nseg > 1 ? bump(n, &perm_ptr, &perm_commit, perm_end) : jit_meta(n);
 }
 int jit_room(size_t n)
 {
-	if (jit_ptr + n > jit_end)
+	if (jit_ptr + n > jit_lim)
 		return 0;
 	if (jit_ptr + n > jit_commit) {
-		size_t k = ((size_t)(jit_ptr + n - jit_commit) + 0x3ffff) & ~(size_t)0x3ffff;
-		if (jit_commit + k > jit_end)
-			k = (size_t)(jit_end - jit_commit);
+		const size_t mask = jit_chunk_mask();
+		size_t k = ((size_t)(jit_ptr + n - jit_commit) + mask) & ~mask;
+		if (jit_commit + k > jit_lim)
+			k = (size_t)(jit_lim - jit_commit);
 		if (!VirtualAlloc(jit_commit, k, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
 			return 0;
 		jit_commit += k;
@@ -148,10 +239,21 @@ int jit_room(size_t n)
 	return 1;
 }
 
-#define ENT_N (1u << 16)
+/*
+ * 入口の表 (pc → コード)。桶の数は ent_n0 (既定 4,096 = 32 KB。YDK_A64_ENT_BITS=16 または YDK_A64_ENTGROW=0 で 65,536) から始めて、
+ * 入口がそれを超えたら倍にする (ENT_MAX まで)。錠 (jit_lock) の中でだけ引くので、排他で持って広げればよい
+ */
+#define ENT_BITS_DEF 12
+#define ENT_MAX (1u << 22)
 #define PG_N (1u << 12)
 /* x86_64 のプロセスの ydkproc を太らせないように、大きい表は JIT を始める時に取る */
 static struct jent **ents;
+static u32 ent_bits0 = ENT_BITS_DEF, ent_n0 = 1u << ENT_BITS_DEF;
+static u32 ent_n = 1u << ENT_BITS_DEF, ent_sh = 64 - ENT_BITS_DEF;
+static size_t ent_cnt;
+static struct {
+	u64 n, tsc, tmax;
+} entst;
 static struct jpage **pgs;
 struct tr;
 static struct tr *trp;
@@ -161,7 +263,7 @@ static struct note {
 } *note;
 static inline u32 hent(u64 pc)
 {
-	return (u32)((pc >> 2) * 0x9e3779b97f4a7c15ull >> 48);
+	return (u32)((pc >> 2) * 0x9e3779b97f4a7c15ull >> ent_sh);
 }
 static struct jent *ent_find(u64 pc)
 {
@@ -170,15 +272,80 @@ static struct jent *ent_find(u64 pc)
 			return e;
 	return NULL;
 }
-/* 変換したページのある 2 MB の印 (番地の下の方だけで引く。消さない)。mmap や munmap のたびに全部のページを見ないために */
+/*
+ * 桶を倍にする。桶 i の中身は 2i と 2i + 1 に分かれるので、後ろから順に、その場で移せる。連なりの順 (新しいものが前) は変えない (a64_jit_rewind の約束)
+ */
+static __attribute__((noinline, cold)) void ents_grow(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *e = getenv("YDK_A64_ENTGROW");
+		on = !(e && *e == '0');
+	}
+	if (!on || !VirtualAlloc(ents + ent_n, ent_n * sizeof *ents, MEM_COMMIT, PAGE_READWRITE))
+		return;
+	const u64 t0 = __rdtsc();
+	ent_sh--;
+	for (u32 i = ent_n; i-- > 0;) {
+		struct jent *e = ents[i], *half[2] = {NULL, NULL}, **tail[2] = {&half[0], &half[1]};
+		for (; e; e = e->next) {
+			const u32 k = hent(e->pc) & 1;
+			*tail[k] = e;
+			tail[k] = &e->next;
+		}
+		*tail[0] = *tail[1] = NULL;
+		ents[2 * i] = half[0];
+		ents[2 * i + 1] = half[1];
+	}
+	ent_n *= 2;
+	const u64 dt = __rdtsc() - t0;
+	entst.n++;
+	entst.tsc += dt;
+	entst.tmax = dt > entst.tmax ? dt : entst.tmax;
+}
+/* 桶の数を初めに戻す (使い回す時。中身は残す) */
+static void ents_shrink(void)
+{
+	if (ent_n == ent_n0)
+		return;
+	const u32 k = 64 - ent_bits0 - ent_sh;
+	for (u32 i = 0; i < ent_n; i++) {
+		struct jent *e = ents[i], *nx;
+		ents[i] = NULL;
+		for (; e; e = nx) {
+			nx = e->next;
+			e->next = ents[i >> k];
+			ents[i >> k] = e;
+		}
+	}
+	VirtualFree(ents + ent_n0, (ent_n - ent_n0) * sizeof *ents, MEM_DECOMMIT);
+	ent_n = ent_n0;
+	ent_sh = 64 - ent_bits0;
+}
+/* 変換したページのある 2 MB の印 (ビット配列 8 KB。番地の下の方だけで引く)。mmap や munmap のたびに全部のページを見ないために */
 #define REG_N 65536
-static volatile u8 regs[REG_N];
+static volatile u64 regs[REG_N / 64];
+static inline int reg_has(u64 r)
+{
+	const u64 i = r & (REG_N - 1);
+	return (int)((regs[i >> 6] >> (i & 63)) & 1);
+}
+static inline void reg_set(u64 base)
+{
+	const u64 i = (base >> 21) & (REG_N - 1);
+	regs[i >> 6] |= 1ull << (i & 63);
+}
+static inline void reg_clr(u64 base)
+{
+	const u64 i = (base >> 21) & (REG_N - 1);
+	regs[i >> 6] &= ~(1ull << (i & 63));
+}
 static int reg_maybe(u64 lo, u64 hi)
 {
 	if ((hi - lo) >> 21 >= REG_N)
 		return 1;
 	for (u64 r = lo >> 21; r <= (hi - 1) >> 21; r++)
-		if (regs[r & (REG_N - 1)])
+		if (reg_has(r))
 			return 1;
 	return 0;
 }
@@ -188,30 +355,32 @@ struct jpage *jit_page(u64 base, int make)
 	for (struct jpage *p = *h; p; p = p->next)
 		if (p->base == base)
 			return p;
-	struct jpage *p = make ? jit_meta(sizeof *p) : NULL;
+	struct jpage *p = make ? perm(sizeof *p) : NULL;
 	if (!p)
 		return NULL;
 	*p = (struct jpage){.base = base, .next = *h, .all = jit_pages};
 	*h = jit_pages = p;
-	regs[base >> 21 & (REG_N - 1)] = 1;
+	reg_set(base);
 	return p;
 }
 
-/* ブロックの一覧 (コードの番地の順)。フォルトの時は錠なしで引く */
-#define BLK_MAX ((size_t)4 << 20)
+/* ブロックの一覧 (区画ごとに、コードの番地の順)。フォルトの時は錠なしで引く */
 static struct jblk **blks;
-static size_t nblk, blk_commit;
 static struct jblk *blk_at(const u8 *host)
 {
-	size_t lo = 0, hi = __atomic_load_n(&nblk, __ATOMIC_ACQUIRE);
+	if (host < jit_base || host >= jit_end)
+		return NULL;
+	const struct jseg *s = seg_of(host);
+	struct jblk *const *v = blks + s->b0;
+	size_t lo = 0, hi = __atomic_load_n(&s->nb, __ATOMIC_ACQUIRE);
 	while (lo < hi) {
 		size_t m = (lo + hi) / 2;
-		if (blks[m]->host <= host)
+		if (v[m]->host <= host)
 			lo = m + 1;
 		else
 			hi = m;
 	}
-	struct jblk *b = lo ? blks[lo - 1] : NULL;
+	struct jblk *b = lo ? v[lo - 1] : NULL;
 	return b && host < b->host + b->size ? b : NULL;
 }
 
@@ -225,15 +394,28 @@ static void link_to_host(struct jlink *l, u8 *host, struct jblk *to)
 	u8 *site = l->from->host + l->site;
 	i64 diff = (i64)(host - (site + 4));
 	if (diff != (i32)diff) {
-		if (!jit_room(32))
-			return;
-		u8 *tr = (u8 *)(((uintptr_t)jit_ptr + 15) & ~(uintptr_t)15);
+		u8 *tr;
+		if (nseg > 1) { /* つなぐ元のブロックと一緒に消えるように、その区画に置く。尽きたら、つながない (毎回引く) */
+			struct jseg *s = seg_of(l->from->host);
+			tr = s->tptr;
+			if (tr + 16 > s->tend)
+				return;
+			if (tr + 16 > s->tcommit) {
+				if (!VirtualAlloc(s->tcommit, 0x4000, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
+					return;
+				s->tcommit += 0x4000;
+			}
+		} else {
+			if (!jit_room(32))
+				return;
+			tr = (u8 *)(((uintptr_t)jit_ptr + 15) & ~(uintptr_t)15);
+		}
 		tr[0] = 0xff;
 		tr[1] = 0x25;
 		memset(tr + 2, 0, 4);
 		u64 addr = (u64)(uintptr_t)host;
 		memcpy(tr + 6, &addr, 8);
-		jit_ptr = tr + 14;
+		*(nseg > 1 ? &seg_of(l->from->host)->tptr : &jit_ptr) = tr + (nseg > 1 ? 16 : 14);
 		diff = (i64)(tr - (site + 4));
 		if (diff != (i32)diff)
 			return;
@@ -279,6 +461,8 @@ void jit_pristine(const struct jblk *b, u8 *out)
 void jit_publish(struct jblk *b)
 {
 	struct jeit it = {0};
+	if (ent_cnt >= ent_n && ent_n < ENT_MAX)
+		ents_grow();
 	for (u32 idx, off; jent_next(b, &it, &idx, &off);) {
 		u64 pc = b->pc + 4ull * idx;
 		if (ent_find(pc))
@@ -289,13 +473,16 @@ void jit_publish(struct jblk *b)
 		struct jent **h = &ents[hent(pc)];
 		*e = (struct jent){.pc = pc, .host = b->host + off, .b = b, .next = *h};
 		*h = e;
+		ent_cnt++;
 	}
-	if ((nblk + 1) * sizeof *blks > blk_commit) {
-		VirtualAlloc((u8 *)blks + blk_commit, 0x10000, MEM_COMMIT, PAGE_READWRITE);
-		blk_commit += 0x10000;
+	struct jseg *s = &seg[seg_cur];
+	if ((s->nb + 1) * sizeof *blks > s->bcommit) {
+		VirtualAlloc((u8 *)(blks + s->b0) + s->bcommit, 0x10000, MEM_COMMIT, PAGE_READWRITE);
+		s->bcommit += 0x10000;
 	}
-	blks[nblk] = b;
-	__atomic_store_n(&nblk, nblk + 1, __ATOMIC_RELEASE);
+	blks[s->b0 + s->nb] = b;
+	__atomic_store_n(&s->nb, s->nb + 1, __ATOMIC_RELEASE);
+	s->live += b->size;
 	struct jpage *pg = jit_page(b->pc & ~0xfffull, 1);
 	if (pg) {
 		b->page_next = pg->first;
@@ -333,11 +520,42 @@ int jit_has(u64 pc)
 	return ent_find(pc) != NULL;
 }
 
+#define JC_DECOM_OFF 0x2000u
+#define JC_DECOM_LEN 0xf000u
+#define JC_PRE_N 182
+#define JC_POST_I 4023
+_Static_assert(offsetof(struct a64_jthr, jc) + JC_PRE_N * sizeof(((struct a64_jthr *)0)->jc[0]) <= JC_DECOM_OFF &&
+		       offsetof(struct a64_jthr, jc) + JC_POST_I * sizeof(((struct a64_jthr *)0)->jc[0]) >= JC_DECOM_OFF + JC_DECOM_LEN,
+	       "jc_decom bounds");
+
+void a64_jc_ensure(struct a64_jthr *j)
+{
+	if (__builtin_expect(!j->jc_decom, 1))
+		return;
+	AcquireSRWLockExclusive(&jit_lock);
+	if (j->jc_decom) {
+		if (VirtualAlloc((u8 *)j + JC_DECOM_OFF, JC_DECOM_LEN, MEM_COMMIT, PAGE_READWRITE)) {
+			j->jc[JC_PRE_N].pc = 1;
+			j->jc[JC_POST_I - 1].pc = 1;
+			j->jc_decom = 0;
+		}
+	}
+	ReleaseSRWLockExclusive(&jit_lock);
+}
+
 static void thr_flush(void)
 {
-	for (struct a64_jthr *j = threads; j; j = j->next)
+	for (struct a64_jthr *j = threads; j; j = j->next) {
+		if (j->jc_decom) {
+			for (int k = 0; k < JC_PRE_N; k++)
+				__atomic_store_n(&j->jc[k].pc, 1, __ATOMIC_RELAXED);
+			for (int k = JC_POST_I; k < A64_JC_N; k++)
+				__atomic_store_n(&j->jc[k].pc, 1, __ATOMIC_RELAXED);
+			continue;
+		}
 		for (int k = 0; k < A64_JC_N; k++)
 			__atomic_store_n(&j->jc[k].pc, 1, __ATOMIC_RELAXED);
+	}
 }
 /* b の入口だけを、飛び先の控えから消す */
 static void thr_forget(const struct jblk *b)
@@ -345,8 +563,11 @@ static void thr_forget(const struct jblk *b)
 	for (struct a64_jthr *j = threads; j; j = j->next)
 		for (u32 k = 0; k < b->n; k++) {
 			u64 pc = b->pc + 4ull * k;
-			if ((b->ent[k >> 3] >> (k & 7) & 1) && __atomic_load_n(&j->jc[pc >> 2 & (A64_JC_N - 1)].pc, __ATOMIC_RELAXED) == pc)
-				__atomic_store_n(&j->jc[pc >> 2 & (A64_JC_N - 1)].pc, 1, __ATOMIC_RELAXED);
+			u32 idx = (u32)(pc >> 2) & (A64_JC_N - 1);
+			if (j->jc_decom && idx >= JC_PRE_N && idx < JC_POST_I)
+				continue;
+			if ((b->ent[k >> 3] >> (k & 7) & 1) && __atomic_load_n(&j->jc[idx].pc, __ATOMIC_RELAXED) == pc)
+				__atomic_store_n(&j->jc[idx].pc, 1, __ATOMIC_RELAXED);
 		}
 }
 /*
@@ -354,17 +575,30 @@ static void thr_forget(const struct jblk *b)
  * (共有キャッシュの変換だけ)。前の分を消すか変えるかしたら broken を立て、戻る時に全部捨てる
  */
 static struct {
-	u8 *code, *meta;
-	size_t nblk;
+	u8 *code, *meta, *perm;
+	size_t nblk; /* 区画 seg の中の数 */
+	size_t nent;
+	int seg;
+	u64 live; /* その分のコードの大きさ */
 	struct a64_jstat st;
 	int broken;
 } keep0;
+/* 戻る所より後に作ったページの帳簿か */
+static int page_newer(const struct jpage *p)
+{
+	return (const u8 *)p >= (nseg > 1 ? keep0.perm : keep0.meta);
+}
 static u32 find_since; /* find: 前に AOT に書いた時の数 */
 
 static void blk_kill(struct jblk *b)
 {
 	b->dead = 1;
-	keep0.broken |= b->host < keep0.code;
+	seg_of(b->host)->live -= b->size;
+	if (b->host < keep0.code) {
+		keep0.broken = 1;
+		if (seg_of(b->host) == &seg[keep0.seg])
+			keep0.live -= b->size;
+	}
 	for (u32 k = 0; k < b->n; k++) {
 		u64 pc = b->pc + 4ull * k;
 		if (!(b->ent[k >> 3] >> (k & 7) & 1))
@@ -372,6 +606,7 @@ static void blk_kill(struct jblk *b)
 		for (struct jent **h = &ents[hent(pc)]; *h; h = &(*h)->next)
 			if ((*h)->pc == pc && (*h)->b == b) {
 				*h = (*h)->next;
+				ent_cnt--;
 				break;
 			}
 	}
@@ -403,13 +638,173 @@ static void blk_kill(struct jblk *b)
 			__atomic_store_n(b->host + end - 1, JLAND_DEAD, __ATOMIC_SEQ_CST);
 	}
 }
+/* ページの変換を全部捨てる */
+static void page_drop(struct jpage *p)
+{
+	for (struct jblk *b = p->first; b; b = b->page_next)
+		blk_kill(b);
+	p->first = NULL;
+	p->nblk = p->fresh = 0;
+	p->aot_tried = p->aot_tried == 2 ? 2 : 0;
+	p->bytes = NULL;
+	p->khash = 0;
+	p->hot = p->dsc = 0;
+}
+
+/* --- 区画の入れ替え (どれも jit_lock を排他で持って) --- */
+static struct {
+	u64 switches, retired, reused, killed, wait, tsc, tmax;
+} segst;
+/* 止める印の差し替え (a64_jthr.stop): 次の切れ目で a64_jit_run の外へ出る。入り直す時に戻す */
+static const volatile int32_t seg_kick = 1;
+static void seg_open(int i)
+{
+	struct jseg *s = &seg[i];
+	s->state = SEG_USED;
+	s->live = i == keep0.seg ? keep0.live : 0;
+	seg_cur = i;
+	jit_ptr = s->code;
+	jit_commit = s->ccommit;
+	jit_lim = s->cend;
+	meta_ptr = s->meta;
+	meta_commit = s->mcommit;
+	meta_lim = s->mend;
+}
+static void seg_close(void)
+{
+	struct jseg *s = &seg[seg_cur];
+	s->cptr = jit_ptr;
+	s->ccommit = jit_commit;
+	s->mptr = meta_ptr;
+	s->mcommit = meta_commit;
+}
+static void seg_retire(int i)
+{
+	struct jseg *s = &seg[i];
+	for (size_t k = s->bn0; k < s->nb; k++) {
+		struct jblk *b = blks[s->b0 + k];
+		if (b->dead)
+			continue;
+		segst.killed++;
+		struct jpage *p = jit_page(b->pc & ~0xfffull, 0);
+		if (p && p->aot_tried != 2) { /* 取り置きのあるページは、丸ごと (また入れる時に、全部入るように) */
+			page_drop(p);
+		} else if (p) {
+			for (struct jblk **h = &p->first; *h; h = &(*h)->page_next)
+				if (*h == b) {
+					*h = b->page_next;
+					p->nblk--;
+					p->fresh -= !b->from_aot;
+					break;
+				}
+		}
+		if (!b->dead)
+			blk_kill(b);
+	}
+	/* 中身の写しがこの区画の帳簿にあるページは、ハッシュだけを残す (a64_aot_same) */
+	for (struct jpage *p = jit_pages; p; p = p->all)
+		if (p->bytes >= s->meta && p->bytes < s->mend) {
+			p->khash = a64_page_hash(p->bytes);
+			p->bytes = NULL;
+		}
+	thr_flush();
+	s->state = SEG_RETIRED;
+	s->epoch = (u64)InterlockedIncrement64(&jit_epoch);
+	for (struct a64_jthr *j = threads; j; j = j->next) {
+		const u64 act = __atomic_load_n(&j->act, __ATOMIC_SEQ_CST);
+		if (act && act < s->epoch)
+			__atomic_store_n(&j->stop, &seg_kick, __ATOMIC_RELEASE);
+	}
+	segst.retired++;
+}
+/* 引退した区画のうち、もう誰も中にいないものを空ける。空いている区画の数 */
+static int seg_reap(void)
+{
+	u64 oldest = ~0ull;
+	int n = 0;
+	for (const struct a64_jthr *j = threads; j; j = j->next) {
+		const u64 act = __atomic_load_n(&j->act, __ATOMIC_SEQ_CST);
+		if (act && act < oldest)
+			oldest = act;
+	}
+	for (int i = 0; i < seg_hi; i++) {
+		struct jseg *s = &seg[i];
+		if (s->state == SEG_RETIRED && s->epoch <= oldest) {
+			__atomic_store_n(&s->nb, s->bn0, __ATOMIC_RELEASE);
+			s->tptr = s->tbase;
+			s->state = SEG_FREE;
+			segst.reused++;
+		}
+		n += s->state == SEG_FREE;
+	}
+	return n + (nseg - seg_hi);
+}
+static int seg_switch(void)
+{
+	const u64 t0 = __rdtsc();
+	const int low = nseg / 8 > 2 ? nseg / 8 : 2;
+	seg_close();
+	int nfree = seg_reap(), away = 0;
+	for (int i = 0; i < seg_hi; i++) {
+		away += seg[i].state == SEG_RETIRED;
+		if (seg[i].state == SEG_USED && i != seg_cur && i >= keep0.seg && seg[i].live < seg_code / 8) {
+			seg_retire(i);
+			away++;
+		}
+	}
+	for (int n = 0; n < 2 && nfree + away < low; n++) {
+		int best = -1;
+		for (int i = keep0.seg; i < seg_hi; i++)
+			if (seg[i].state == SEG_USED && i != seg_cur && (best < 0 || seg[i].live < seg[best].live))
+				best = i;
+		if (best < 0)
+			break;
+		seg_retire(best);
+		away++;
+	}
+	int f = -1;
+	for (int i = 0; i < seg_hi && f < 0; i++)
+		if (seg[i].state == SEG_FREE)
+			f = i;
+	if (f < 0 && seg_hi < nseg && seg_ensure(seg_hi))
+		f = seg_hi - 1;
+	if (f >= 0)
+		seg_open(f);
+	else
+		segst.wait++;
+	const u64 dt = __rdtsc() - t0;
+	segst.switches++;
+	segst.tsc += dt;
+	segst.tmax = dt > segst.tmax ? dt : segst.tmax;
+	return f >= 0;
+}
+/* コード code バイト、帳簿 meta バイト、ブロック n 個が、今の区画に入るようにする (入らなければ区画を替える)。無理なら 0 */
+int jit_space(size_t code, size_t meta, size_t n)
+{
+	for (int k = 0; k < 2; k++) {
+		if (seg[seg_cur].nb + n <= seg_blk && jit_ptr + code <= jit_lim && (nseg == 1 || meta_ptr + meta <= meta_lim))
+			return jit_room(code);
+		if (nseg == 1 || k || !seg_switch())
+			return 0;
+	}
+	return 0;
+}
+static void jit_inval(u64 va, u64 len, int code);
 void a64_jit_inval(u64 va, u64 len)
+{
+	jit_inval(va, len, 0);
+}
+void a64_jit_inval_code(u64 va, u64 len)
+{
+	jit_inval(va, len, 1);
+}
+static void jit_inval(u64 va, u64 len, int code)
 {
 	if (!jit_base || !len)
 		return;
 	u64 lo = va & ~0xfffull, hi = (va + len + 0xfff) & ~0xfffull;
 	int any = 0, excl = 0;
-	if (a64_dmap_inval(lo, hi)) {
+	if (code ? a64_dmap_patch(lo, hi) : a64_dmap_inval(lo, hi)) {
 		AcquireSRWLockExclusive(&jit_lock);
 		thr_flush();
 		a64_jstat.invals++;
@@ -450,14 +845,7 @@ again:
 			}
 			if (!p || p->base - lo >= hi - lo || !(p->first || p->aot_tried))
 				continue;
-			for (struct jblk *b = p->first; b; b = b->page_next)
-				blk_kill(b);
-			p->first = NULL;
-			p->nblk = p->fresh = 0;
-			p->aot_tried = p->aot_tried == 2 ? 2 : 0;
-			p->bytes = NULL;
-			p->khash = 0;
-			p->hot = p->dsc = 0;
+			page_drop(p);
 		}
 		thr_flush();
 		a64_jstat.invals++;
@@ -508,7 +896,7 @@ static void on_ic_ivau(struct a64_cpu *c, u64 va)
 	va &= ~63ull;
 	if (inval_line(va))
 		return;
-	a64_jit_inval(va, 64);
+	a64_jit_inval_code(va, 64);
 	/* 自分でコードを書くプログラム (JavaScriptCore など) のページは、AOT に取っておかない */
 	AcquireSRWLockExclusive(&jit_lock);
 	struct jpage *p = jit_page(va & ~0xfffull, 1);
@@ -553,6 +941,15 @@ static int loop_promo_on(void)
 	}
 	return v;
 }
+static int reg_alloc_on(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("YDK_A64_REG_ALLOC");
+		v = e && *e ? (strcmp(e, "0") != 0 ? 1 : 0) : 1;
+	}
+	return v;
+}
 static const signed char vmap[32] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1, -1, -1, -1, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 #define SP 32 /* 命令の 31 番のうち、SP を指すもの */
 
@@ -566,12 +963,13 @@ enum {
 };
 
 #define MAXCOLD 1024
-#define MAX_LOOPS 16
+#define MAX_LOOPS 64
 struct loop_plan {
 	u32 l0, l1;
 	u16 lo_off, hi_off;
 	u8 *body_ptr;
 	u8 n, active;
+	u8 ro_mask, wf_mask;
 	u8 orig[JPROMO_MAX], hot[JPROMO_MAX];
 };
 enum {
@@ -1083,19 +1481,21 @@ static void x_link(struct tr *t, int cc, u64 target)
 	}
 	link_site(t, target);
 }
-static void promo_enter(struct as *a, const struct loop_plan *lp)
+static void promo_enter(struct as *a, const struct loop_plan *lp, int full)
 {
 	for (u32 m = 0; m < lp->n; m++) {
 		int h = gmap[lp->orig[m]];
 		x_store(a, W1, Mem(RBP, OFF_X(lp->orig[m])), h);
-		x_mov(a, W1, h, Mem(RBP, OFF_X(lp->hot[m])));
+		if (full || !(lp->wf_mask & (1u << m)))
+			x_mov(a, W1, h, Mem(RBP, OFF_X(lp->hot[m])));
 	}
 }
-static void promo_leave(struct as *a, const struct loop_plan *lp)
+static void promo_leave(struct as *a, const struct loop_plan *lp, int full)
 {
 	for (u32 m = 0; m < lp->n; m++) {
 		int h = gmap[lp->orig[m]];
-		x_store(a, W1, Mem(RBP, OFF_X(lp->hot[m])), h);
+		if (full || !(lp->ro_mask & (1u << m)))
+			x_store(a, W1, Mem(RBP, OFF_X(lp->hot[m])), h);
 		x_mov(a, W1, h, Mem(RBP, OFF_X(lp->orig[m])));
 	}
 }
@@ -1155,7 +1555,7 @@ static void exit_to(struct tr *t, u64 target)
 			e32(a, (u32)(lp->body_ptr - (a->p + 4)));
 			return;
 		}
-		promo_leave(a, lp);
+		promo_leave(a, lp, 0);
 	}
 	if (target <= pc_of(t, t->k)) {
 		int c = cold(t, COLD_STOP);
@@ -1407,7 +1807,9 @@ static int dp_imm(struct tr *t, u32 i)
 			x_alui(a, W1, sub ? A_SUB : A_ADD, G(rd), imm);
 		} else {
 			int d = dreg(rd, RAX);
-			x_mov(a, w, d, G(n));
+			struct opd o = G(n);
+			if (o.reg != d)
+				x_mov(a, w, d, o);
 			x_alui(a, w, sub ? A_SUB : A_ADD, R(d), imm);
 			dput(t, rd, W1, d);
 		}
@@ -1452,7 +1854,8 @@ static int dp_imm(struct tr *t, u32 i)
 			if (!fits)
 				x_movi(a, RCX, m);
 			struct opd s = gopd(t, rn, RAX);
-			x_mov(a, w, d, s);
+			if (s.reg != d)
+				x_mov(a, w, d, s);
 			if (fits)
 				x_alui(a, w, op, R(d), (i32)m);
 			else
@@ -1667,8 +2070,11 @@ static void alu3(struct tr *t, int w, int op, unsigned rd, unsigned rn, struct o
 	}
 	if (rn == 31)
 		x_movi(a, d, 0);
-	else
-		x_mov(a, w, d, G(rn));
+	else {
+		struct opd o = G(rn);
+		if (o.reg != d)
+			x_mov(a, w, d, o);
+	}
 	x_alu(a, w, op, d, b);
 	dput(t, rd, W1, d);
 }
@@ -2985,22 +3391,52 @@ static void calc_live(struct tr *t, u64 pc, u32 n, u8 *live)
 		live[k] = (u8)l;
 	}
 }
-/* ループ領域レジスタ昇格用: 命令 i が触る GPR (0..30) を *used と cnt[] へ集める。0 なら未対応/禁止命令 */
-static int insn_gprs(u32 i, u32 *used, u8 cnt[32])
+/* 領域レジスタ昇格用: 命令 i が読み書きする GPR (0..30) を集める。0 なら未対応/禁止命令。
+ * wf_cand (非 NULL 時): フォルトせず、rd を読まずに全面上書きするレジスタのビット (領域先頭命令の初期ロード省略用) */
+static int insn_gprs(u32 i, u32 *used, u8 cnt[32], u32 *wr_mask, u32 *wf_cand)
 {
-#define UREG(r) do { unsigned _r = (r); if (_r < 31) { *used |= 1u << _r; if (cnt[_r] < 255) cnt[_r]++; } } while (0)
+#define RREG(r) do { unsigned _r = (r); if (_r < 31) { *used |= 1u << _r; if (cnt[_r] < 255) cnt[_r]++; } } while (0)
+#define WREG(r) do { unsigned _r = (r); if (_r < 31) { *used |= 1u << _r; *wr_mask |= 1u << _r; if (cnt[_r] < 255) cnt[_r]++; } } while (0)
+	if (wf_cand)
+		*wf_cand = 0;
 	switch (BITS(i, 28, 25)) {
 	case 8: case 9: { /* dp_imm */
 		unsigned rd = BITS(i, 4, 0), rn = BITS(i, 9, 5);
 		switch (BITS(i, 25, 23)) {
-		case 0: case 1: UREG(rd); return 1;
-		case 2: case 4: case 6: UREG(rn); UREG(rd); return 1;
-		case 5:
-			UREG(rd);
-			if (BITS(i, 30, 29) == 3)
-				UREG(rd);
+		case 0: case 1:
+			WREG(rd);
+			if (wf_cand && rd < 31)
+				*wf_cand = 1u << rd;
 			return 1;
-		case 7: UREG(rn); UREG(BITS(i, 20, 16)); UREG(rd); return 1;
+		case 2: case 4:
+			RREG(rn); WREG(rd);
+			if (wf_cand && rd < 31 && rn != rd)
+				*wf_cand = 1u << rd;
+			return 1;
+		case 5:
+			if (BITS(i, 30, 29) == 3) {
+				RREG(rd); WREG(rd);
+			} else {
+				WREG(rd);
+				if (wf_cand && rd < 31)
+					*wf_cand = 1u << rd;
+			}
+			return 1;
+		case 6:
+			RREG(rn);
+			if (BITS(i, 30, 29) == 1)
+				RREG(rd);
+			WREG(rd);
+			if (wf_cand && BITS(i, 30, 29) != 1 && rd < 31 && rn != rd)
+				*wf_cand = 1u << rd;
+			return 1;
+		case 7: {
+			unsigned rm = BITS(i, 20, 16);
+			RREG(rn); RREG(rm); WREG(rd);
+			if (wf_cand && rd < 31 && rn != rd && rm != rd)
+				*wf_cand = 1u << rd;
+			return 1;
+		}
 		default: return 0;
 		}
 	}
@@ -3008,7 +3444,7 @@ static int insn_gprs(u32 i, u32 *used, u8 cnt[32])
 		if (BITS(i, 30, 26) == 5)
 			return BIT(i, 31) ? 0 : 1; /* B のみ許可、BL は不可 */
 		if (BITS(i, 30, 25) == 0x1a || BITS(i, 30, 25) == 0x1b) {
-			UREG(BITS(i, 4, 0));
+			RREG(BITS(i, 4, 0));
 			return 1;
 		}
 		if ((i >> 24) == 0x54 && !BIT(i, 4))
@@ -3017,46 +3453,110 @@ static int insn_gprs(u32 i, u32 *used, u8 cnt[32])
 			return 1;
 		if ((i >> 24) == 0xd5 && BITS(i, 23, 22) == 0 && BITS(i, 20, 19) == 3 && BIT(i, 21) &&
 		    BITS(i, 18, 16) == 3 && BITS(i, 15, 12) == 13 && BITS(i, 11, 8) == 0 && (BITS(i, 7, 5) == 2 || BITS(i, 7, 5) == 3)) {
-			UREG(BITS(i, 4, 0));
+			unsigned rt = BITS(i, 4, 0);
+			WREG(rt);
+			if (wf_cand && rt < 31)
+				*wf_cand = 1u << rt;
 			return 1;
 		}
 		return 0;
 	}
-	case 4: case 6: case 12: case 14: { /* ldst */
+	case 4: case 6: case 12: case 14: { /* ldst (メモリ命令なので wf_cand は立てない) */
+		unsigned rn = BITS(i, 9, 5), rt = BITS(i, 4, 0);
 		switch (BITS(i, 29, 27)) {
 		case 5: /* ldst_pair */
-			UREG(BITS(i, 9, 5));
+			RREG(rn);
 			if (BITS(i, 24, 23) & 1)
-				UREG(BITS(i, 9, 5));
+				WREG(rn);
 			if (!BIT(i, 26)) {
-				UREG(BITS(i, 4, 0));
-				UREG(BITS(i, 14, 10));
+				unsigned rt2 = BITS(i, 14, 10);
+				if (BIT(i, 22)) {
+					WREG(rt); WREG(rt2);
+				} else {
+					RREG(rt); RREG(rt2);
+				}
 			}
 			return 1;
-		case 7: /* ldst_reg */
-			UREG(BITS(i, 9, 5));
-			if (!BIT(i, 26))
-				UREG(BITS(i, 4, 0));
+		case 7: { /* ldst_reg */
+			unsigned opc = BITS(i, 23, 22), sz = BITS(i, 31, 30);
+			int v = (int)BIT(i, 26);
+			RREG(rn);
 			if (!BIT(i, 24) && BIT(i, 21)) {
-				if (BITS(i, 11, 10) == 2 || BITS(i, 11, 10) == 0)
-					UREG(BITS(i, 20, 16));
+				if (BITS(i, 11, 10) == 0) { /* atomic_op */
+					if (v)
+						return 0;
+					RREG(BITS(i, 20, 16));
+					WREG(rt);
+					return 1;
+				}
+				if (BIT(i, 10)) { /* LDRAA / LDRAB */
+					if (v)
+						return 0;
+					WREG(rt);
+					if (BIT(i, 11))
+						WREG(rn);
+					return 1;
+				}
+				RREG(BITS(i, 20, 16));
 			} else if (!BIT(i, 24) && (BITS(i, 11, 10) == 1 || BITS(i, 11, 10) == 3)) {
-				UREG(BITS(i, 9, 5)); /* pre/post-index writeback */
+				WREG(rn); /* pre/post-index writeback */
+			}
+			if (!v) {
+				if (opc == 0)
+					RREG(rt);
+				else if (!(sz == 3 && opc == 2)) /* PRFM 以外 */
+					WREG(rt);
 			}
 			return 1;
+		}
 		case 3: /* ldst_lit / LDAPUR / STLUR */
-			if (BIT(i, 24))
-				UREG(BITS(i, 9, 5));
-			if (!BIT(i, 26))
-				UREG(BITS(i, 4, 0));
+			if (BIT(i, 24)) {
+				RREG(rn);
+				if (!BIT(i, 26)) {
+					if (BITS(i, 23, 22) == 0)
+						RREG(rt);
+					else
+						WREG(rt);
+				}
+			} else if (!BIT(i, 26) && BITS(i, 31, 30) != 3) {
+				WREG(rt);
+			}
 			return 1;
-		case 1: /* ldst_struct (LD1/ST1) */
-			if (!BIT(i, 26))
-				return 0;
-			UREG(BITS(i, 9, 5));
+		case 1:
+			if (!BIT(i, 26)) { /* ldst_excl: CAS / LDAR / STLR / LDXR / STXR */
+				if (BIT(i, 24))
+					return 0;
+				int o2 = (int)BIT(i, 23), load = (int)BIT(i, 22), o1 = (int)BIT(i, 21);
+				unsigned rs = BITS(i, 20, 16);
+				if (o2 && !o1) { /* LDAR / STLR */
+					RREG(rn);
+					if (load)
+						WREG(rt);
+					else
+						RREG(rt);
+					return 1;
+				}
+				if (o2 && o1) { /* CAS */
+					if (BITS(i, 14, 10) != 31)
+						return 0;
+					RREG(rn); RREG(rt); RREG(rs); WREG(rs);
+					return 1;
+				}
+				if (o1)
+					return 0;
+				RREG(rn);
+				if (load)
+					WREG(rt);
+				else {
+					RREG(rt); WREG(rs);
+				}
+				return 1;
+			}
+			/* ldst_struct (LD1/ST1) */
+			RREG(rn);
 			if (BIT(i, 23)) {
-				UREG(BITS(i, 9, 5));
-				UREG(BITS(i, 20, 16));
+				WREG(rn);
+				RREG(BITS(i, 20, 16));
 			}
 			return 1;
 		default:
@@ -3067,16 +3567,44 @@ static int insn_gprs(u32 i, u32 *used, u8 cnt[32])
 		unsigned rd = BITS(i, 4, 0), rn = BITS(i, 9, 5), rm = BITS(i, 20, 16);
 		switch (BITS(i, 28, 24)) {
 		case 0x0a: case 0x0b:
-			UREG(rn); UREG(rm); UREG(rd);
+			RREG(rn); RREG(rm); WREG(rd);
+			if (wf_cand && rd < 31 && rn != rd && rm != rd)
+				*wf_cand = 1u << rd;
 			return 1;
-		case 0x1b:
-			UREG(rn); UREG(rm); UREG(BITS(i, 14, 10)); UREG(rd);
+		case 0x1b: {
+			unsigned ra = BITS(i, 14, 10);
+			RREG(rn); RREG(rm); RREG(ra); WREG(rd);
+			if (wf_cand && rd < 31 && rn != rd && rm != rd && ra != rd)
+				*wf_cand = 1u << rd;
 			return 1;
+		}
 		case 0x1a:
 			switch (BITS(i, 23, 21)) {
-			case 0: case 4: UREG(rn); UREG(rm); UREG(rd); return 1;
-			case 2: UREG(rn); if (!BIT(i, 11)) UREG(rm); return 1;
-			case 6: UREG(rn); UREG(rd); if (!BIT(i, 30)) UREG(rm); return 1;
+			case 0: case 4:
+				RREG(rn); RREG(rm); WREG(rd);
+				if (wf_cand && rd < 31 && rn != rd && rm != rd)
+					*wf_cand = 1u << rd;
+				return 1;
+			case 2:
+				RREG(rn);
+				if (!BIT(i, 11))
+					RREG(rm);
+				return 1;
+			case 6:
+				if (BIT(i, 30)) { /* dp_1src */
+					if (BITS(i, 20, 16) == 1) {
+						RREG(rd); WREG(rd);
+					} else {
+						RREG(rn); WREG(rd);
+						if (wf_cand && rd < 31 && rn != rd)
+							*wf_cand = 1u << rd;
+					}
+				} else { /* dp_2src */
+					RREG(rn); RREG(rm); WREG(rd);
+					if (wf_cand && rd < 31 && rn != rd && rm != rd)
+						*wf_cand = 1u << rd;
+				}
+				return 1;
 			default: return 0;
 			}
 		default:
@@ -3085,16 +3613,29 @@ static int insn_gprs(u32 i, u32 *used, u8 cnt[32])
 	}
 	case 7: case 15: { /* simd / fp */
 		unsigned g = BITS(i, 28, 24);
-		if (g == 0x1e && BIT(i, 21) && BITS(i, 15, 10) == 0) {
-			/* FP<->GPR move / convert */
-			UREG(BITS(i, 4, 0));
-			UREG(BITS(i, 9, 5));
-			return 1;
+		if (g == 0x1e && !BIT(i, 24)) {
+			if (!BIT(i, 21)) { /* fixed-point SCVTF/UCVTF/FCVTZS/FCVTZU */
+				if (BITS(i, 20, 19) == 3)
+					WREG(BITS(i, 4, 0));
+				else
+					RREG(BITS(i, 9, 5));
+				return 1;
+			}
+			if (BITS(i, 15, 10) == 0) {
+				unsigned op = BITS(i, 18, 16);
+				if (op == 2 || op == 3 || op == 7)
+					RREG(BITS(i, 9, 5));
+				else
+					WREG(BITS(i, 4, 0));
+				return 1;
+			}
 		}
-		if (g == 0x0e && !BIT(i, 21) && BIT(i, 10)) {
-			/* AdvSIMD copy (DUP/INS/UMOV/SMOV) */
-			UREG(BITS(i, 4, 0));
-			UREG(BITS(i, 9, 5));
+		if (g == 0x0e && !BIT(i, 21) && BIT(i, 10) && !BIT(i, 29)) {
+			unsigned imm4 = BITS(i, 14, 11);
+			if (imm4 == 1 || imm4 == 3)
+				RREG(BITS(i, 9, 5));
+			else if (imm4 == 5 || imm4 == 7)
+				WREG(BITS(i, 4, 0));
 			return 1;
 		}
 		return 1;
@@ -3102,15 +3643,39 @@ static int insn_gprs(u32 i, u32 *used, u8 cnt[32])
 	default:
 		return 0;
 	}
-#undef UREG
+#undef RREG
+#undef WREG
+}
+static int is_uncond_term(u32 i)
+{
+	if (ends_block(i))
+		return 1;
+	if ((i & 0xff00001e) == 0x5400000e) /* B.AL / B.NV */
+		return 1;
+	if ((i & 0x7d00001f) == 0x3400001f) /* CBZ / TBZ xzr */
+		return 1;
+	return 0;
+}
+static int adrp_ldr_pair(const struct tr *t, u32 k, u32 lim)
+{
+	if (k + 1 > lim)
+		return 0;
+	u32 i = t->code[k], j = t->code[k + 1];
+	if ((i & 0x9f000000) != 0x90000000)
+		return 0;
+	unsigned rd = BITS(i, 4, 0);
+	return ((j & 0xffc00000) == 0xf9400000 || (j & 0xffc00000) == 0xb9400000) && BITS(j, 4, 0) == rd && BITS(j, 9, 5) == rd;
 }
 static void scan_loops(struct tr *t)
 {
 	static const u8 free_ord[10] = {16, 17, 29, 30, 19, 20, 9, 8, 1, 0};
+	static const u32 res_mask = (1u << 0) | (1u << 1) | (1u << 8) | (1u << 9) | (1u << 16) | (1u << 17) | (1u << 19) | (1u << 20) | (1u << 29) | (1u << 30);
 	t->nloops = 0;
 	if (!loop_promo_on() || t->n < 2)
 		return;
-	/* 先に後ろ向き分岐だけを探す: 95% 以上の通常ブロックはここで即戻る (翻訳コスト 0) */
+	const int ra = reg_alloc_on();
+	const u32 max_loop_len = ra ? 192 : 64;
+	/* 先に後ろ向き分岐だけを探す */
 	struct {
 		u32 l0, l1;
 	} cand[MAX_LOOPS * 4];
@@ -3124,15 +3689,15 @@ static void scan_loops(struct tr *t)
 		if (to < t->pc0 || to > pc1 || ((to - t->pc0) & 3))
 			continue;
 		u32 l0 = (u32)((to - t->pc0) / 4);
-		if (l1 - l0 + 1 > 64 || (t->has_loop_bad && t->loop_bad[l0]))
+		if (l1 - l0 + 1 > max_loop_len || (t->has_loop_bad && t->loop_bad[l0]))
 			continue;
 		cand[ncand].l0 = l0;
 		cand[ncand].l1 = l1;
 		ncand++;
 	}
-	if (!ncand)
+	if (!ncand && (!ra || t->n < 3))
 		return;
-	/* ブロック内 (pm 時はページ全体) の直接分岐の飛び元範囲を集め、ループ外からの飛び込みだけを弾く */
+	/* ブロック内 (pm 時はページ全体) の直接分岐の飛び元範囲を集め、領域外からの飛び込みだけを弾く */
 	u8 btarget[JIT_MAXP], bext[JIT_MAXP];
 	u16 bmin[JIT_MAXP], bmax[JIT_MAXP];
 	memset(btarget, 0, t->n);
@@ -3173,6 +3738,9 @@ static void scan_loops(struct tr *t)
 				cand[b].l1 = t1;
 			}
 	const u8 bad_ek = (u8)(EK_SKIP | EK_CALL | EK_EXT | (t->pm && !a64_jit_cut_ext ? EK_ENT : 0));
+	u8 cov[JIT_MAXP];
+	if (ra)
+		memset(cov, 0, t->n);
 	for (u32 ci = 0; ci < ncand && t->nloops < MAX_LOOPS; ci++) {
 		u32 l0 = cand[ci].l0, l1 = cand[ci].l1;
 		u64 to = pc_of(t, l0), pc1 = pc_of(t, l1);
@@ -3186,7 +3754,7 @@ static void scan_loops(struct tr *t)
 		if (ov)
 			continue;
 		/* 内側単一入口・リーフ・全命令対応の確認 (ループ内の前向き条件分岐は許可) */
-		u32 used = 0;
+		u32 used = 0, wr_mask = 0, wf_cand = 0;
 		u8 cnt[32] = {0};
 		int ok = !(t->ek[l0] & EK_SKIP);
 		for (u32 k = l0; ok && k <= l1; k++) {
@@ -3195,7 +3763,7 @@ static void scan_loops(struct tr *t)
 				break;
 			}
 			u32 ik = t->code[k];
-			if (k < l1 && ends_block(ik)) {
+			if (k < l1 && is_uncond_term(ik)) {
 				ok = 0;
 				break;
 			}
@@ -3206,13 +3774,15 @@ static void scan_loops(struct tr *t)
 					break;
 				}
 			}
-			if (!insn_gprs(ik, &used, cnt)) {
+			if (!insn_gprs(ik, &used, cnt, &wr_mask, k == l0 ? &wf_cand : NULL)) {
 				ok = 0;
 				break;
 			}
 		}
 		if (!ok)
 			continue;
+		if (wf_cand && adrp_ldr_pair(t, l0, l1))
+			wf_cand = 0;
 		/* 空き常駐レジスタとホット非常駐レジスタを組む */
 		u8 fregs[10];
 		u32 nf = 0;
@@ -3253,7 +3823,13 @@ static void scan_loops(struct tr *t)
 		for (u32 m = 0; m < np; m++) {
 			lp->orig[m] = fregs[m];
 			lp->hot[m] = hregs[m];
+			if (!(wr_mask & (1u << hregs[m])))
+				lp->ro_mask |= (u8)(1u << m);
+			if (wf_cand & (1u << hregs[m]))
+				lp->wf_mask |= (u8)(1u << m);
 		}
+		if (ra)
+			memset(cov + l0, 1, l1 - l0 + 1);
 		/* ループ内の前向き条件分岐の合流点に印を付け、フラグ整合と命令融合の境界にする */
 		for (u32 k = l0; k < l1; k++) {
 			u32 ik = t->code[k];
@@ -3263,6 +3839,229 @@ static void scan_loops(struct tr *t)
 					t->ek[(bt - t->pc0) / 4] |= EK_LOOPJOIN;
 			}
 		}
+	}
+	/* Pass 2: 非ループ単一入口領域レジスタ割当 (YDK_A64_REG_ALLOC=1) */
+	if (!ra || t->n < 3)
+		return;
+	for (u32 s0 = 0; s0 + 2 < t->n && t->nloops < MAX_LOOPS;) {
+		if (cov[s0] || (t->ek[s0] & EK_SKIP) || (t->has_loop_bad && t->loop_bad[s0])) {
+			s0++;
+			continue;
+		}
+		u32 u0 = 0, wr0 = 0, wf0 = 0;
+		u8 c0[32] = {0};
+		if (!insn_gprs(t->code[s0], &u0, c0, &wr0, &wf0) || !(u0 & ~res_mask) || is_uncond_term(t->code[s0])) {
+			s0++;
+			continue;
+		}
+		/* s0 から単一入口・空き常駐レジスタが残る範囲で最長領域 [s0, s1] を伸ばす */
+		u32 used = u0, s1 = s0;
+		u32 lim = s0 + 96 < t->n ? s0 + 96 : t->n;
+		u8 dummy_cnt[32] = {0};
+		u32 dummy_wr = 0;
+		for (u32 k = s0 + 1; k < lim; k++) {
+			if (cov[k] || (t->ek[k] & bad_ek) || bext[k] || (btarget[k] && bmin[k] < s0))
+				break;
+			u32 ik = t->code[k];
+			if (is_cond_branch(ik) && !is_uncond_term(ik)) {
+				u64 bt = branch_target(ik, pc_of(t, k));
+				if (bt >= pc_of(t, s0) && bt <= pc_of(t, k))
+					break;
+			}
+			u32 uk = 0;
+			if (!insn_gprs(ik, &uk, dummy_cnt, &dummy_wr, NULL))
+				break;
+			if (is_uncond_term(ik)) {
+				/* 末尾の無条件分岐: 自分先頭へ戻る形 (ループ) は Pass 1 担当なので除く */
+				if (((ik & 0xfc000000) == 0x14000000 || is_cond_branch(ik)) && branch_target(ik, pc_of(t, k)) == pc_of(t, s0))
+					break;
+				if (((used | uk) & res_mask) != res_mask) {
+					used |= uk;
+					s1 = k;
+				}
+				break;
+			}
+			if (((used | uk) & res_mask) == res_mask)
+				break;
+			used |= uk;
+			s1 = k;
+		}
+		/* 領域外 (s1 より後ろ) からの飛び込みがある合流点を弾いて単一入口を保証 */
+		for (;;) {
+			u32 cut = s1 + 1;
+			for (u32 k = s0 + 1; k <= s1; k++)
+				if (btarget[k] && bmax[k] > s1) {
+					cut = k;
+					break;
+				}
+			if (cut > s1)
+				break;
+			s1 = cut - 1;
+		}
+		if (s1 < s0 + 2) {
+			s0++;
+			continue;
+		}
+		/* 確定した [s0, s1] で正確な使用回数・書込・外部出口数を集計 */
+		used = 0;
+		u32 wr_mask = 0, wf_cand = 0, nexits = 0;
+		u8 cnt[32] = {0};
+		for (u32 k = s0; k <= s1; k++) {
+			u32 ik = t->code[k];
+			insn_gprs(ik, &used, cnt, &wr_mask, k == s0 ? &wf_cand : NULL);
+			if (is_cond_branch(ik)) {
+				u64 bt = branch_target(ik, pc_of(t, k));
+				if (bt <= pc_of(t, k) || bt > pc_of(t, s1))
+					nexits++;
+			}
+		}
+		if (nexits > 4) {
+			/* 外部出口が多すぎると COLD_EXIT が膨らむので 4 個目の出口の手前までに縮める */
+			u32 ex = 0;
+			for (u32 k = s0; k <= s1; k++) {
+				u32 ik = t->code[k];
+				if (is_cond_branch(ik)) {
+					u64 bt = branch_target(ik, pc_of(t, k));
+					if (bt <= pc_of(t, k) || bt > pc_of(t, s1)) {
+						if (++ex > 4) {
+							s1 = k - 1;
+							break;
+						}
+					}
+				}
+			}
+			for (;;) {
+				u32 cut = s1 + 1;
+				for (u32 k = s0 + 1; k <= s1; k++)
+					if (btarget[k] && bmax[k] > s1) {
+						cut = k;
+						break;
+					}
+				if (cut > s1)
+					break;
+				s1 = cut - 1;
+			}
+			if (s1 < s0 + 2) {
+				s0++;
+				continue;
+			}
+			used = 0;
+			wr_mask = 0;
+			wf_cand = 0;
+			memset(cnt, 0, sizeof cnt);
+			for (u32 k = s0; k <= s1; k++)
+				insn_gprs(t->code[k], &used, cnt, &wr_mask, k == s0 ? &wf_cand : NULL);
+		}
+		if (wf_cand && adrp_ldr_pair(t, s0, s1))
+			wf_cand = 0;
+		u8 fregs[10];
+		u32 nf = 0;
+		for (u32 j = 0; j < 10; j++) {
+			u8 r = free_ord[j];
+			if (gmap[r] >= 0 && !(used & (1u << r)))
+				fregs[nf++] = r;
+		}
+		if (!nf) {
+			s0++;
+			continue;
+		}
+		/* 非ループ領域は 1 回通過でも元が取れる本数のみ昇格: RO/WF は cnt >= 4、RW は cnt >= 5 */
+		u8 hregs[32];
+		u32 nh = 0;
+		for (u32 r = 0; r < 31; r++) {
+			if (gmap[r] >= 0 || cnt[r] < 4)
+				continue;
+			u32 ro = !(wr_mask & (1u << r));
+			u32 wf = !!(wf_cand & (1u << r));
+			u32 need = 3u + !ro + !wf;
+			if (cnt[r] >= need)
+				hregs[nh++] = (u8)r;
+		}
+		if (!nh) {
+			s0++;
+			continue;
+		}
+		for (u32 a = 0; a < nh; a++)
+			for (u32 b = a + 1; b < nh; b++)
+				if (cnt[hregs[b]] > cnt[hregs[a]]) {
+					u8 tmp = hregs[a];
+					hregs[a] = hregs[b];
+					hregs[b] = tmp;
+				}
+		u32 np = nf < nh ? nf : nh;
+		if (np > JPROMO_MAX)
+			np = JPROMO_MAX;
+		/* 先頭命令 s0 が選んだ昇格レジスタを 1 本も触らなければ、最初の使用命令まで先送る (無駄な promo_enter 防止) */
+		u32 hot_mask = 0;
+		for (u32 m = 0; m < np; m++)
+			hot_mask |= 1u << hregs[m];
+		if (!(u0 & hot_mask)) {
+			s0++;
+			continue;
+		}
+		u32 last_use = s0;
+		for (u32 k = s0; k <= s1; k++) {
+			u32 uk = 0, wrk = 0;
+			u8 ck[32] = {0};
+			insn_gprs(t->code[k], &uk, ck, &wrk, NULL);
+			if (uk & hot_mask)
+				last_use = k;
+		}
+		if (last_use < s1) {
+			/* 内部前向き分岐の行き先が last_use より後ろにある場合は縮めすぎない */
+			for (u32 k = s0; k <= last_use; k++) {
+				u32 ik = t->code[k];
+				if (is_cond_branch(ik)) {
+					u64 bt = branch_target(ik, pc_of(t, k));
+					if (bt > pc_of(t, k) && bt <= pc_of(t, s1)) {
+						u32 dk = (u32)((bt - t->pc0) / 4);
+						if (dk > last_use && dk <= s1)
+							last_use = dk;
+					}
+				}
+			}
+			s1 = last_use;
+			/* 縮めた結果さらに単一入口を確認 */
+			for (;;) {
+				u32 cut = s1 + 1;
+				for (u32 k = s0 + 1; k <= s1; k++)
+					if (btarget[k] && bmax[k] > s1) {
+						cut = k;
+						break;
+					}
+				if (cut > s1)
+					break;
+				s1 = cut - 1;
+			}
+			if (s1 < s0 + 2) {
+				s0++;
+				continue;
+			}
+		}
+		struct loop_plan *lp = &t->loops[t->nloops++];
+		memset(lp, 0, sizeof *lp);
+		lp->l0 = s0;
+		lp->l1 = s1;
+		lp->n = (u8)np;
+		for (u32 m = 0; m < np; m++) {
+			lp->orig[m] = fregs[m];
+			lp->hot[m] = hregs[m];
+			if (!(wr_mask & (1u << hregs[m])))
+				lp->ro_mask |= (u8)(1u << m);
+			if (wf_cand & (1u << hregs[m]))
+				lp->wf_mask |= (u8)(1u << m);
+		}
+		memset(cov + s0, 1, s1 - s0 + 1);
+		u64 pc1 = pc_of(t, s1);
+		for (u32 k = s0; k < s1; k++) {
+			u32 ik = t->code[k];
+			if (is_cond_branch(ik)) {
+				u64 bt = branch_target(ik, pc_of(t, k));
+				if (bt > pc_of(t, k) && bt <= pc1)
+					t->ek[(bt - t->pc0) / 4] |= EK_LOOPJOIN;
+			}
+		}
+		s0 = s1 + 1;
 	}
 }
 #define TBI_PC_N 64
@@ -3408,18 +4207,23 @@ static void scan_tbi(struct tr *t)
 struct jblk *jit_translate(u64 pc, const u32 *page)
 {
 	struct tr *t = trp; /* jit_lock の中 */
+	if (!t) {
+		_Static_assert(sizeof *trp <= (256u << 10), "struct tr が JIT_AUX_TRP を超えた");
+		t = trp = VirtualAlloc(jit_aux + JIT_AUX_TRP, sizeof *trp, MEM_COMMIT, PAGE_READWRITE);
+		if (!t)
+			return NULL;
+	}
 	u64 t0 = __rdtsc();
 	/* 先に変換する道具 (aottool.c) は、ほかの入口で切らずに、ページの終わりまでを 1 つのブロックにまとめる (JIT_MAXP) */
 	const int pm = a64_jit_cut != NULL;
-	if (nblk >= BLK_MAX || !jit_room((pm ? 512 : 128) * 1024)) {
+	if (!jit_space((pm ? 512 : 128) * 1024, 32 * 1024, 1)) {
 		a64_jstat.full++;
 		return NULL;
 	}
 	u32 first = (u32)(pc & 0xfff) / 4, max = !pm ? JIT_MAXI : a64_jit_pmax && a64_jit_pmax < JIT_MAXP ? a64_jit_pmax : JIT_MAXP;
 	t->has_loop_bad = 0;
 retry:
-	if (t->has_loop_bad)
-		memcpy(cur_gmap, gmap, sizeof cur_gmap);
+	memcpy(cur_gmap, gmap, sizeof cur_gmap);
 	cur_promo_on = 0;
 	t->cur_loop = -1;
 	t->nloops = 0;
@@ -3535,7 +4339,7 @@ retry:
 			ras_check(&t->a);
 		if (enter_lp >= 0) {
 			struct loop_plan *lp = &t->loops[enter_lp];
-			promo_enter(&t->a, lp);
+			promo_enter(&t->a, lp, 0);
 			lp->lo_off = (u16)(t->a.p - t->a.start);
 			lp->body_ptr = t->a.p;
 			lp->active = 1;
@@ -3601,7 +4405,7 @@ retry:
 			struct loop_plan *lp = &t->loops[t->cur_loop];
 			lp->hi_off = (u16)(t->a.p - t->a.start);
 			if (r >= 0)
-				promo_leave(&t->a, lp);
+				promo_leave(&t->a, lp, 0);
 			memcpy(cur_gmap, gmap, sizeof cur_gmap);
 			cur_promo_on = 0;
 			t->cur_loop = -1;
@@ -3646,20 +4450,20 @@ retry:
 		switch (t->cold[c].kind) {
 		case COLD_INTERP:
 			if (t->cold[c].loop >= 0)
-				promo_leave(a, &t->loops[t->cold[c].loop]);
+				promo_leave(a, &t->loops[t->cold[c].loop], 1);
 			if (a->dmap)
 				x_movpc_bb(a, RAX, t->cold[c].pc, 1);
 			else
 				x_movpc(a, RAX, t->cold[c].pc);
 			x_calls(a, t->cls[t->cold[c].k] ? S_interpf : S_interp); /* フラグも書く命令 (FJCVTZS) */
 			if (t->cold[c].loop >= 0)
-				promo_enter(a, &t->loops[t->cold[c].loop]);
+				promo_enter(a, &t->loops[t->cold[c].loop], 1);
 			e8(a, 0xe9);
 			e32(a, (u32)(t->cold[c].back - (a->p + 4)));
 			break;
 		case COLD_STOP:
 			if (t->cold[c].loop >= 0)
-				promo_leave(a, &t->loops[t->cold[c].loop]);
+				promo_leave(a, &t->loops[t->cold[c].loop], 0);
 			/* 9 バイト: call と、止まった後に続ける pc (ブロックの頭からの命令の数)。jit_stopk が帳簿のブロックの pc から戻す */
 			x_calls(a, S_stopk);
 			e32(a, (u32)(i32)(((i64)t->cold[c].pc - (i64)t->pc0) / 4));
@@ -3674,7 +4478,7 @@ retry:
 			x_jmps(a, S_miss);
 			break;
 		case COLD_EXIT: {
-			promo_leave(a, &t->loops[t->cold[c].loop]);
+			promo_leave(a, &t->loops[t->cold[c].loop], 0);
 			t->k = t->cold[c].k;
 			if (t->cold[c].pc <= pc_of(t, t->k)) {
 				int sc = cold(t, COLD_STOP);
@@ -3879,6 +4683,32 @@ static __attribute__((used)) u32 jit_stepf(struct a64_jthr *j)
 	j->jf = to_jf(j->cpu.nzcv);
 	return r;
 }
+/* S_svcfast から: S_enter / leave_ を通らずに単純 syscall を往復する (1:即再開 2:A64_LIMIT 0:従来A64_SVC) */
+static __attribute__((used)) int jit_svc_fast_entry(struct a64_jthr *j)
+{
+	if (!svc_fast_cb)
+		return 0;
+	j->cpu.nzcv = to_nzcv(j->jf);
+	u64 ep0 = __atomic_load_n(&jit_epoch, __ATOMIC_ACQUIRE);
+	j->in_jit = 0;
+	__atomic_store_n(&j->act, 0, __ATOMIC_RELEASE);
+	int r = svc_fast_cb(j);
+	if (r == 1) {
+		u64 ep1 = __atomic_load_n(&jit_epoch, __ATOMIC_ACQUIRE);
+		if (ep1 != ep0 || j->jc_decom || j->stop != j->stop0) {
+			a64_jc_ensure(j);
+			j->jf = to_jf(j->cpu.nzcv);
+			return 2;
+		}
+		__atomic_exchange_n(&j->act, ep1, __ATOMIC_SEQ_CST);
+		j->in_jit = 1;
+		j->jf = to_jf(j->cpu.nzcv);
+		return 1;
+	}
+	if (r == 2)
+		j->jf = to_jf(j->cpu.nzcv);
+	return r;
+}
 
 /* pc のコードを見つけるか作る。無理なら NULL。ゲストのメモリを読むのは錠の外 */
 static u8 *find(struct a64_jthr *j, u64 pc, struct jlink *l)
@@ -3930,7 +4760,7 @@ static u8 *find(struct a64_jthr *j, u64 pc, struct jlink *l)
 			pg->bytes = NULL;
 			pg->khash = 0;
 			pg->aot_tried = 2;
-			keep0.broken |= (u8 *)pg < keep0.meta;
+			keep0.broken |= !page_newer(pg);
 		}
 		if (pg && !pg->aot_tried && a64_aot_on()) {
 			pg->aot_tried = 1;
@@ -3940,7 +4770,7 @@ static u8 *find(struct a64_jthr *j, u64 pc, struct jlink *l)
 			if (a64_aot_load(pg, (const u8 *)page))
 				e = ent_find(pc);
 		}
-		if (!e && jit_translate(pc, (const u32 *)(const void *)page)) {
+		if (!e && pg && jit_translate(pc, (const u32 *)(const void *)page)) { /* ページの帳簿が無ければ、捨てる時に見つけられない */
 			e = ent_find(pc);
 			a64_jstat.dsc_added += pg && pg->dsc;
 		}
@@ -4045,6 +4875,7 @@ static __attribute__((used)) void jit_stopk(struct a64_jthr *j, const u8 *data)
 void a64_jit_abandon(struct a64_jthr *j)
 {
 	j->in_jit = 0;
+	__atomic_store_n(&j->act, 0, __ATOMIC_RELEASE);
 	if (j->host_mxcsr)
 		_mm_setcsr(j->host_mxcsr);
 }
@@ -4058,12 +4889,12 @@ static __attribute__((noinline)) void ras_touch(struct a64_jthr *j, u64 from, u6
 		(void)*(volatile u8 *)(uintptr_t)p;
 	j->ras_touched = lo;
 }
-enum a64_stop a64_jit_run(struct a64_jthr *j)
+static inline __attribute__((always_inline)) enum a64_stop jit_run(struct a64_jthr *j)
 {
 	struct a64_cpu *c = &j->cpu;
 	typedef u32 (*enter_fn)(struct a64_jthr *, u8 *);
-	/* S_enter が rsp をそろえる所は、ここの枠より 4 KB 下の境目か、それより上 */
-	const u64 fp = (u64)(uintptr_t)__builtin_frame_address(0), lo = ((fp - 4096) & ~(u64)(2 * RAS_BYTES - 1)) - RAS_BYTES - 4096;
+	/* S_enter が rsp をそろえる所は、ここの枠より 4 KB 下の境目か、それより上。RAS の下に VEH 用の 16 KB 余白まで触っておく */
+	const u64 fp = (u64)(uintptr_t)__builtin_frame_address(0), lo = ((fp - 4096) & ~(u64)(2 * RAS_BYTES - 1)) - RAS_BYTES - 16384;
 	if (lo < j->ras_touched || !j->ras_touched)
 		ras_touch(j, fp, lo);
 	if (c->pc & 3)
@@ -4085,6 +4916,21 @@ enum a64_stop a64_jit_run(struct a64_jthr *j)
 	__atomic_signal_fence(__ATOMIC_SEQ_CST);
 	j->in_jit = 0;
 	return r == A64_OK ? A64_LIMIT : (enum a64_stop)r;
+}
+enum a64_stop a64_jit_run(struct a64_jthr *j)
+{
+	if (__builtin_expect(j->jc_decom, 0))
+		a64_jc_ensure(j);
+	/*
+	 * 区画の使い直し (seg_retire) との約束: 止める印を戻してから、入った時の数を書く (書き終わるまで、控えも表も読まない)。引退させる側は、控えを消し、
+	 * 数を進めてから act を見る。なので、act が 0 か新しければ、このスレッドは古い区画のコードを知らない
+	 */
+	if (j->stop != j->stop0)
+		__atomic_store_n(&j->stop, j->stop0, __ATOMIC_RELEASE);
+	__atomic_exchange_n(&j->act, (u64)__atomic_load_n(&jit_epoch, __ATOMIC_ACQUIRE), __ATOMIC_SEQ_CST);
+	const enum a64_stop r = jit_run(j);
+	__atomic_store_n(&j->act, 0, __ATOMIC_RELEASE);
+	return r;
 }
 
 int a64_jit_fault(struct a64_jthr *j, const void *context)
@@ -4182,8 +5028,23 @@ int a64_jit_priv(struct a64_jthr *j, void *context)
 		a64_jstat.traps++;
 		return 1;
 	}
-	if (!JMAP_ISCALL(form) || off != end - 1)
+	if (!JMAP_ISCALL(form) || off != end - 1) {
+		/* 4. 書き換わった direct map のページの入口 (aot.c の dm_kill)。入口なので、レジスタとフラグは飛んでくる時の形。その pc を S_miss へ */
+		if (!loc.ent)
+			return 0;
+		mp = (struct jmit){(u8 *)(uintptr_t)loc.map, 0};
+		u32 at = 0;
+		for (k = 0; k < loc.n && at <= off; k++) {
+			if (at == off && (loc.ent[k >> 3] >> (k & 7) & 1)) {
+				x->Rax = loc.pc + 4ull * k;
+				x->Rip = (u64)(uintptr_t)S_miss;
+				a64_jstat.dead_ret++;
+				return 1;
+			}
+			at += jmap_get(&mp, &form);
+		}
 		return 0;
+	}
 	/* pop の代わりに積んだ戻り番地を捨て、次の命令の pc を rax に入れて S_miss へ (続きを探して、新しいコードで走る) */
 	x->Rsp += 8;
 	x->Rax = loc.pc + 4ull * (k + 1);
@@ -4406,9 +5267,57 @@ static void make_stubs(void)
 	e_srel(a, bad, 0);
 	x_movi(a, RDX, 0);
 	x_jmps(a, go2);
+	/* 高速 svc スタブ (jit_stamp の対象スタブの後ろに置くので JIT_ABI 不変) */
+	a->p = (u8 *)(((uintptr_t)a->p + 15) & ~(uintptr_t)15);
+	S_svcfast = a->p;
+	x_store(a, W1, Mem(RBP, JO(cpu.pc)), RAX);
+	spill(a, 0);
+	x_store(a, W1, Mem(RBP, JO(save[0])), RSP);
+	x_mov(a, W1, RSP, Mem(RBP, JO(host_rsp)));
+	x_lea(a, W1, RSP, Mem(RSP, -32));
+	call_c(a, (const void *)jit_svc_fast_entry);
+	x_lea(a, W1, RSP, Mem(RSP, 32));
+	x_mov(a, W1, RSP, Mem(RBP, JO(save[0])));
+	x_alui(a, 0, A_CMP, R(RAX), 1);
+	u8 *sf_slow = x_jshort(a, CC_NE);
+	/* 高速復帰: callee-saved GPR (RBX,R12..R15,RDI,RSI) と XMM6..11 は C 側が保存済み。戻り値 x0(RDI)/x1(R8) と caller-saved GPR/XMM0..5 のみ復元 */
+	static const u8 rf_gpr[] = {0, 1, 9, 17, 29};
+	for (size_t k = 0; k < sizeof rf_gpr; k++)
+		x_op(a, W1, 0x8b, gmap[rf_gpr[k]], Mem(RBP, OFF_X(rf_gpr[k])), 0);
+	for (int r = 0; r < 6; r++)
+		v_op(a, 0, 0, 0x0110, vmap[r], 0, Mem(RBP, OFF_V(r)), 0);
+	x_mov(a, W1, RAX, Mem(RBP, JO(cpu.pc)));
+	x_jcidx(a);
+	x_alu(a, W1, A_CMP, RAX, jc_opd(JC_PC));
+	u8 *sf_miss = x_jshort(a, CC_NE);
+	x_op(a, 0, 0xff, 4, jc_opd(JC_HOST), 0);
+	x_here(a, sf_miss);
+	x_jmps(a, S_miss);
+	x_here(a, sf_slow);
+	x_alui(a, 0, A_CMP, R(RAX), 2);
+	u8 *sf_lim = x_jshort(a, CC_E);
+	x_op(a, 0, 0xc7, 0, Mem(RBP, JO(status)), 4);
+	e32(a, A64_SVC);
+	x_jmps(a, leave_);
+	x_here(a, sf_lim);
+	x_op(a, 0, 0xc7, 0, Mem(RBP, JO(status)), 4);
+	e32(a, A64_LIMIT);
+	x_jmps(a, leave_);
 	if (a->over == 2)
 		abort();
 	jit_stubs_end = jit_ptr = (u8 *)(((uintptr_t)a->p + 63) & ~(uintptr_t)63);
+}
+void a64_jit_set_svc_fast(int (*fn)(struct a64_jthr *))
+{
+	if (!jit_base || !S_svc || !S_svcfast)
+		return;
+	svc_fast_cb = fn;
+	if (fn) {
+		i32 rel = (i32)(S_svcfast - (S_svc + 5));
+		S_svc[0] = 0xe9;
+		memcpy(S_svc + 1, &rel, 4);
+		FlushInstructionCache(GetCurrentProcess(), S_svc, 5);
+	}
 }
 void jit_island_emit(u8 *out)
 {
@@ -4439,38 +5348,70 @@ int a64_jit_init(u64 hint, size_t size)
 	feat |= (r[2] >> 8 & 1 ? FEAT_GFNI : 0) | (r[1] >> 29 & 1 ? FEAT_SHA : 0);
 	jit_feat = feat;
 	jit_f16c = f16c;
-	/* コード、帳簿、ブロックの一覧を続けて 1 つの予約に (ほかの割り当てと混ざると、ゲストの番地とぶつかりうる) */
-	size_t all = size + META_RESERVE + BLK_MAX * sizeof *blks;
+	/* コード、帳簿、消えない帳簿、ブロックの一覧、入口の表、補助領域を続けて 1 つの予約に (ほかの割り当てと混ざると、ゲストの番地や使い回しの busy とぶつかりうる) */
+	nseg = a64_jit_segs < 1 ? 1 : a64_jit_segs > SEG_MAX ? SEG_MAX : a64_jit_segs;
+	const size_t msize = nseg > 1 ? size : META_RESERVE, psize = nseg > 1 ? PERM_RESERVE : 0;
+	const size_t aux_off = size + msize + psize + (BLK_MAX + ENT_MAX) * sizeof(void *);
+	size_t all = aux_off + JIT_AUX_SIZE;
 	u8 *p = hint ? VirtualAlloc((void *)(uintptr_t)hint, all, MEM_RESERVE, PAGE_NOACCESS) : NULL;
 	if (!p)
 		p = VirtualAlloc(NULL, all, MEM_RESERVE, PAGE_NOACCESS);
 	if (!p)
 		return 0;
-	meta_base = meta_ptr = meta_commit = p + size;
-	blks = (struct jblk **)(void *)(p + size + META_RESERVE);
-	ents = jit_meta(ENT_N * sizeof *ents);
-	pgs = jit_meta(PG_N * sizeof *pgs);
-	trp = jit_meta(sizeof *trp);
-	note = jit_meta(4096 * sizeof *note);
-	meta_keep = meta_ptr;
-	if (!ents || !pgs || !trp || !note)
+	_Static_assert(SEG_MAX * sizeof *seg <= (64u << 10), "seg が JIT_AUX_SEG を超えた");
+	jit_aux = p + aux_off;
+	seg = (struct jseg *)(void *)(jit_aux + JIT_AUX_SEG);
+	seg_base = p;
+	seg_meta0 = p + size;
+	seg_code = size / (size_t)nseg;
+	seg_blk = BLK_MAX / (size_t)nseg;
+	seg_sm = msize / (size_t)nseg;
+	seg_tail = nseg > 1 ? (seg_code / 64 + 0xffff) & ~(size_t)0xffff : 0;
+	seg_hi = 0;
+	if (!seg_ensure(0)) {
+		seg = NULL;
+		jit_aux = NULL;
+		VirtualFree(p, 0, MEM_RELEASE);
 		return 0;
-	jit_ptr = jit_commit = p;
+	}
+	perm_ptr = perm_commit = p + size + msize;
+	perm_end = perm_ptr + psize;
+	blks = (struct jblk **)(void *)(p + size + msize + psize);
 	jit_end = p + size;
-	if (!jit_room(0x10000))
+	seg_open(0);
+	ents = (struct jent **)(void *)(blks + BLK_MAX); /* 広げられるように、続きを空けておく */
+	{
+		const char *eb = getenv("YDK_A64_ENT_BITS"), *eg = getenv("YDK_A64_ENTGROW");
+		u32 bits = eb && *eb ? (u32)atoi(eb) : (eg && *eg == '0' ? 16u : ENT_BITS_DEF);
+		if (bits < 10 || bits > 22)
+			bits = ENT_BITS_DEF;
+		ent_bits0 = bits;
+		ent_n0 = ent_n = 1u << bits;
+		ent_sh = 64 - bits;
+	}
+	pgs = perm(PG_N * sizeof *pgs);
+	seg[0].mbase = seg[0].meta = meta_ptr; /* 区画が 1 つなら、表の後ろから */
+	perm_keep = perm_ptr;
+	if (!VirtualAlloc(ents, ent_n0 * sizeof *ents, MEM_COMMIT, PAGE_READWRITE) || !pgs || !jit_room(0x10000))
 		return 0;
 	jit_base = p;
 	memcpy(cur_gmap, gmap, sizeof cur_gmap);
 	make_stubs();
+	seg[0].code = jit_stubs_end;
 	return 1;
 }
 void a64_jit_thread(struct a64_jthr *j, const volatile int32_t *stop)
 {
 	static const volatile int32_t never;
-	j->stop = stop ? stop : &never;
+	j->stop = j->stop0 = stop ? stop : &never;
+	j->act = 0;
 	j->cpu.icache_inval = on_ic_ivau;
 	j->in_jit = 0;
 	AcquireSRWLockExclusive(&jit_lock);
+	if (j->jc_decom) {
+		if (VirtualAlloc((u8 *)j + JC_DECOM_OFF, JC_DECOM_LEN, MEM_COMMIT, PAGE_READWRITE))
+			j->jc_decom = 0;
+	}
 	for (int k = 0; k < A64_JC_N; k++)
 		j->jc[k].pc = 1;
 	bbase_set(j);
@@ -4482,6 +5423,22 @@ void a64_jit_thread(struct a64_jthr *j, const volatile int32_t *stop)
 	}
 	ReleaseSRWLockExclusive(&jit_lock);
 }
+void a64_jit_thread_del(struct a64_jthr *j)
+{
+	if (!j || !jit_base)
+		return;
+	AcquireSRWLockExclusive(&jit_lock);
+	if (j->listed) {
+		for (struct a64_jthr **h = &threads; *h; h = &(*h)->next)
+			if (*h == j) {
+				*h = j->next;
+				break;
+			}
+		j->next = NULL;
+		j->listed = 0;
+	}
+	ReleaseSRWLockExclusive(&jit_lock);
+}
 u64 a64_jit_base(void)
 {
 	return (u64)(uintptr_t)jit_base;
@@ -4489,12 +5446,19 @@ u64 a64_jit_base(void)
 void a64_jit_reset(void)
 {
 	AcquireSRWLockExclusive(&jit_lock);
-	memset(ents, 0, ENT_N * sizeof *ents);
+	memset(ents, 0, ent_n * sizeof *ents);
+	ents_shrink();
+	ent_cnt = 0;
 	memset(pgs, 0, PG_N * sizeof *pgs);
 	jit_pages = NULL;
-	nblk = 0;
-	meta_ptr = meta_keep;
-	jit_ptr = jit_stubs_end;
+	seg_close();
+	for (int i = 0; i < seg_hi; i++) {
+		seg[i].nb = seg[i].bn0 = 0;
+		seg[i].tptr = seg[i].tbase;
+		seg[i].state = SEG_FREE;
+	}
+	perm_ptr = perm_keep;
+	seg_open(0);
 	thr_flush();
 	ReleaseSRWLockExclusive(&jit_lock);
 }
@@ -4505,15 +5469,25 @@ void a64_jit_mark(void)
 	AcquireSRWLockExclusive(&jit_lock);
 	keep0.code = jit_ptr;
 	keep0.meta = meta_ptr;
-	keep0.nblk = nblk;
+	keep0.perm = perm_ptr;
+	keep0.seg = seg_cur;
+	keep0.live = seg[seg_cur].live;
+	keep0.nent = ent_cnt;
+	memset(&entst, 0, sizeof entst);
+	memset(&segst, 0, sizeof segst);
+	keep0.nblk = seg[seg_cur].nb;
+	/* この区画を使い直す時は、ここから */
+	seg[seg_cur].code = jit_ptr;
+	seg[seg_cur].meta = meta_ptr;
+	seg[seg_cur].bn0 = seg[seg_cur].nb;
 	keep0.st = a64_jstat;
 	keep0.broken = 0;
 	ReleaseSRWLockExclusive(&jit_lock);
 }
-/* [from, to) を 0 にする。1 MB より先は Windows に返す */
+/* [from, to) を 0 にする。256 KB より先は Windows に返す */
 static int wipe(u8 *from, u8 *to, u8 **commit)
 {
-	u8 *k = (u8 *)(((uintptr_t)from + (1 << 20) + 4095) & ~(uintptr_t)4095);
+	u8 *k = (u8 *)(((uintptr_t)from + (256u << 10) + 4095) & ~(uintptr_t)4095);
 	if (*commit > k) {
 		if (!VirtualFree(k, (size_t)(*commit - k), MEM_DECOMMIT))
 			return 0;
@@ -4529,14 +5503,15 @@ int a64_jit_rewind(int keep)
 	if (!jit_base || !keep0.code)
 		return -1;
 	AcquireSRWLockExclusive(&jit_lock);
-	u8 *const code = jit_ptr, *const meta = meta_ptr;
+	seg_close();
+	const int one = seg_cur == keep0.seg && segst.switches == 0; /* 戻る所から、区画を替えていない */
 	keep = keep && !keep0.broken;
 	if (keep) {
 #define NEWER(p) ((const u8 *)(p) >= keep0.meta)
 		/* 表も一覧も頭に足していくので、新しいものは頭に固まっている。増えたブロックが少なければ触った桶だけを戻す */
-		if (nblk - keep0.nblk <= 2048) {
-			for (size_t i = keep0.nblk; i < nblk; i++) {
-				const struct jblk *b = blks[i];
+		if (one && seg[seg_cur].nb - keep0.nblk <= 2048) {
+			for (size_t i = keep0.nblk; i < seg[seg_cur].nb; i++) {
+				const struct jblk *b = blks[seg[seg_cur].b0 + i];
 				for (u32 k = 0; k < b->n; k++)
 					if (b->ent[k >> 3] >> (k & 7) & 1) {
 						u32 h = hent(b->pc + 4ull * k);
@@ -4544,22 +5519,22 @@ int a64_jit_rewind(int keep)
 							ents[h] = ents[h]->next;
 					}
 			}
-			while (jit_pages && NEWER(jit_pages)) {
+			while (jit_pages && page_newer(jit_pages)) {
 				u64 base = jit_pages->base;
 				u32 h = (u32)((base >> 12) * 0x9e3779b97f4a7c15ull >> 52);
-				while (pgs[h] && NEWER(pgs[h]))
+				while (pgs[h] && page_newer(pgs[h]))
 					pgs[h] = pgs[h]->next;
-				regs[base >> 21 & (REG_N - 1)] = 0;
+				reg_clr(base);
 				jit_pages = jit_pages->all;
 			}
 		} else {
-			for (u32 h = 0; h < ENT_N; h++)
+			for (u32 h = 0; h < ent_n; h++)
 				while (ents[h] && NEWER(ents[h]))
 					ents[h] = ents[h]->next;
 			for (u32 h = 0; h < PG_N; h++)
-				while (pgs[h] && NEWER(pgs[h]))
+				while (pgs[h] && page_newer(pgs[h]))
 					pgs[h] = pgs[h]->next;
-			while (jit_pages && NEWER(jit_pages))
+			while (jit_pages && page_newer(jit_pages))
 				jit_pages = jit_pages->all;
 			memset((void *)(uintptr_t)regs, 0, sizeof regs);
 		}
@@ -4571,7 +5546,9 @@ int a64_jit_rewind(int keep)
 				p->nblk++;
 		}
 		/* 残すブロックと、消すブロックの間のつなぎ */
-		for (size_t i = 0; i < keep0.nblk; i++) {
+		for (size_t i = 0; i < seg[keep0.seg].b0 + keep0.nblk; i++) {
+			if (i % seg_blk >= seg[i / seg_blk].nb) /* 区画の終わりの、使っていない欄 */
+				continue;
 			struct jblk *b = blks[i];
 			for (int k = 0; k < b->nlink; k++)
 				if (b->link[k].to && NEWER(b->link[k].to))
@@ -4583,32 +5560,149 @@ int a64_jit_rewind(int keep)
 					h = &(*h)->in_next;
 		}
 #undef NEWER
-		nblk = keep0.nblk;
-		jit_ptr = keep0.code;
-		meta_ptr = keep0.meta;
 		a64_jstat = keep0.st;
 	} else {
-		memset(ents, 0, ENT_N * sizeof *ents);
+		memset(ents, 0, ent_n * sizeof *ents);
 		memset(pgs, 0, PG_N * sizeof *pgs);
 		memset((void *)(uintptr_t)regs, 0, sizeof regs);
 		jit_pages = NULL;
-		nblk = 0;
-		jit_ptr = jit_stubs_end;
-		meta_ptr = meta_keep;
 		a64_jstat = (struct a64_jstat){0};
 	}
 	for (struct jpage *p = jit_pages; p; p = p->all)
-		regs[p->base >> 21 & (REG_N - 1)] = 1;
+		reg_set(p->base);
 	threads = NULL;
 	find_since = 0;
-	int ok = wipe(jit_ptr, code, &jit_commit) && wipe(meta_ptr, meta, &meta_commit);
+	int ok = 1;
+	const int from = keep ? keep0.seg : 0;
+	u8 *const perm_was = perm_ptr;
+	perm_ptr = keep ? keep0.perm : perm_keep;
+	if (nseg > 1)
+		ok = wipe(perm_ptr, perm_was, &perm_commit);
+	for (int i = from; i < seg_hi; i++) {
+		struct jseg *g = &seg[i];
+		if (!keep) {
+			g->code = i ? jit_base + seg_code * (size_t)i : jit_stubs_end;
+			g->meta = g->mbase;
+			g->bn0 = 0;
+		}
+		if (g->state == SEG_FREE && g->ccommit <= g->code && g->mcommit <= g->meta)
+			continue;
+		if (i == from) {
+			/* 使い直したことがあれば、前の中身が今の先より後ろにもある */
+			ok = ok && wipe(g->code, one ? g->cptr : g->ccommit, &g->ccommit) && wipe(g->meta, one ? g->mptr : g->mcommit, &g->mcommit);
+		} else { /* ほかの区画は、丸ごと Windows に返す */
+			if (g->ccommit > g->code)
+				ok = ok && VirtualFree(g->code, (size_t)(g->ccommit - g->code), MEM_DECOMMIT);
+			if (g->mcommit > g->meta)
+				ok = ok && VirtualFree(g->meta, (size_t)(g->mcommit - g->meta), MEM_DECOMMIT);
+			g->ccommit = g->code;
+			g->mcommit = g->meta;
+		}
+		if (g->tptr > g->tbase)
+			memset(g->tbase, 0, (size_t)(g->tptr - g->tbase));
+		g->tptr = g->tbase;
+		g->cptr = g->code;
+		g->mptr = g->meta;
+		g->nb = g->bn0;
+		g->state = SEG_FREE;
+	}
+	if (trp) {
+		VirtualFree(trp, sizeof *trp, MEM_DECOMMIT);
+		trp = NULL;
+	}
+	ents_shrink();
+	ent_cnt = keep ? keep0.nent : 0;
+	if (!keep)
+		keep0.live = 0;
+	seg_open(from);
+	memset(&segst, 0, sizeof segst);
 	ReleaseSRWLockExclusive(&jit_lock);
 	return ok ? keep : -1;
+}
+void a64_jit_trim(void)
+{
+	if (!jit_base)
+		return;
+	AcquireSRWLockExclusive(&jit_lock);
+	seg_close();
+	memset(ents, 0, ent_n * sizeof *ents);
+	memset(pgs, 0, PG_N * sizeof *pgs);
+	memset((void *)(uintptr_t)regs, 0, sizeof regs);
+	jit_pages = NULL;
+	thr_flush();
+	/* 休止中の全スレッドの jc のうち 4 KB 境界内に収まる 60 KB を MEM_DECOMMIT (構造体配置・JIT_ABI 不変) */
+	for (struct a64_jthr *j = threads; j; j = j->next) {
+		if (!j->jc_decom && !((uintptr_t)j & 4095) &&
+		    VirtualFree((u8 *)j + JC_DECOM_OFF, JC_DECOM_LEN, MEM_DECOMMIT))
+			j->jc_decom = 1;
+	}
+	if (nseg > 1) {
+		u8 *pk = (u8 *)(((uintptr_t)perm_keep + 4095) & ~(uintptr_t)4095);
+		if (perm_commit > pk && VirtualFree(pk, (size_t)(perm_commit - pk), MEM_DECOMMIT))
+			perm_commit = pk;
+		u8 *pt = perm_ptr > pk ? pk : perm_ptr;
+		if (pt > perm_keep)
+			memset(perm_keep, 0, (size_t)(pt - perm_keep));
+	}
+	perm_ptr = perm_keep;
+	for (int i = 0; i < seg_hi; i++) {
+		struct jseg *g = &seg[i];
+		g->code = i ? jit_base + seg_code * (size_t)i : jit_stubs_end;
+		g->meta = g->mbase;
+		g->bn0 = 0;
+		g->nb = 0;
+		g->live = 0;
+		u8 *ck = (u8 *)(((uintptr_t)g->code + 4095) & ~(uintptr_t)4095);
+		if (g->ccommit > ck && VirtualFree(ck, (size_t)(g->ccommit - ck), MEM_DECOMMIT))
+			g->ccommit = ck;
+		if (g->cptr > g->code) {
+			u8 *ce = g->cptr > ck ? ck : g->cptr;
+			if (ce > g->code)
+				memset(g->code, 0, (size_t)(ce - g->code));
+		}
+		u8 *mk = (u8 *)(((uintptr_t)g->meta + 4095) & ~(uintptr_t)4095);
+		if (g->mcommit > mk && VirtualFree(mk, (size_t)(g->mcommit - mk), MEM_DECOMMIT))
+			g->mcommit = mk;
+		if (g->mptr > g->meta) {
+			u8 *me = g->mptr > mk ? mk : g->mptr;
+			if (me > g->meta)
+				memset(g->meta, 0, (size_t)(me - g->meta));
+		}
+		if (g->tcommit > g->tbase && VirtualFree(g->tbase, (size_t)(g->tcommit - g->tbase), MEM_DECOMMIT))
+			g->tcommit = g->tbase;
+		else if (g->tptr > g->tbase)
+			memset(g->tbase, 0, (size_t)(g->tptr - g->tbase));
+		if (g->bcommit > 0 && !((uintptr_t)(blks + g->b0) & 4095) && !(g->bcommit & 4095) &&
+		    VirtualFree(blks + g->b0, g->bcommit, MEM_DECOMMIT))
+			g->bcommit = 0;
+		g->tptr = g->tbase;
+		g->cptr = g->code;
+		g->mptr = g->meta;
+		g->state = SEG_FREE;
+	}
+	if (trp) {
+		VirtualFree(trp, sizeof *trp, MEM_DECOMMIT);
+		trp = NULL;
+	}
+	ents_shrink();
+	ent_cnt = 0;
+	find_since = 0;
+	keep0.broken = 1;
+	keep0.live = 0;
+	seg_open(0);
+	InterlockedIncrement64(&jit_epoch);
+	ReleaseSRWLockExclusive(&jit_lock);
 }
 
 /* --- 数える --- */
 void a64_jit_note(u32 i)
 {
+	if (!note) {
+		_Static_assert(4096 * sizeof *note <= (64u << 10), "note が JIT_AUX_NOTE を超えた");
+		note = VirtualAlloc(jit_aux + JIT_AUX_NOTE, 4096 * sizeof *note, MEM_COMMIT, PAGE_READWRITE);
+		if (!note)
+			return;
+	}
 	/* レジスタの番号と即値を落とした形で数える */
 	unsigned g = BITS(i, 28, 25);
 	u32 key = g == 7 || g == 15 ? (BIT(i, 21) ? i & 0xffe0fc00 : i & 0xffe0fc00) : (g & 5) == 4 ? i & 0xffe0fc00 : i & 0xffe0fc00;
@@ -4634,6 +5728,17 @@ void a64_jit_print(void *file)
 		(unsigned long long)s->blocks, (unsigned long long)s->insns, (unsigned long long)s->code >> 10, (double)s->trans_tsc / 3.9e6, (unsigned long long)s->resolves,
 		(unsigned long long)s->links, (unsigned long long)s->steps, (unsigned long long)s->invals, (unsigned long long)s->full, (unsigned long long)s->tbi, (unsigned long long)s->rasfull,
 		(unsigned long long)s->dead_ret);
+	int nu = 0, nr = 0;
+	u64 live = 0;
+	for (int i = 0; i < seg_hi; i++) {
+		nu += seg[i].state == SEG_USED;
+		nr += seg[i].state == SEG_RETIRED;
+		live += seg[i].live;
+	}
+	fprintf(f, "a64jit: 区画 %d 個 (コード %llu KB ずつ): 使用中 %d、引退 %d、生きているコード %llu KB。替えた %llu、引退させた %llu、使い直した %llu、その時に捨てたブロック %llu、空きが無かった %llu、%.2f ms (最長 %.2f ms)\n", nseg,
+		(unsigned long long)seg_code >> 10, nu, nr, (unsigned long long)live >> 10, (unsigned long long)segst.switches, (unsigned long long)segst.retired, (unsigned long long)segst.reused,
+		(unsigned long long)segst.killed, (unsigned long long)segst.wait, (double)segst.tsc / 3.9e6, (double)segst.tmax / 3.9e6);
+	fprintf(f, "a64jit: 入口の表: %llu 個、桶 %u、広げた %llu 回、%.2f ms (最長 %.2f ms)\n", (unsigned long long)ent_cnt, ent_n, (unsigned long long)entst.n, (double)entst.tsc / 3.9e6, (double)entst.tmax / 3.9e6);
 	fprintf(f, "a64jit: AOT: ページ %llu、ブロック %llu、無かったページ %llu、書いたページ %llu、%.2f ms、前もって入れたページ %llu (状態 %ld)\n", (unsigned long long)s->aot_pages,
 		(unsigned long long)s->aot_blocks, (unsigned long long)s->aot_miss, (unsigned long long)s->aot_saved, (double)s->aot_tsc / 3.9e6,
 		(unsigned long long)s->hot_pages, a64_hot_state);
@@ -4644,7 +5749,7 @@ void a64_jit_print(void *file)
 			fprintf(f, "、direct map 引いた %llu", (unsigned long long)s->dmap_hits);
 		fprintf(f, "\n");
 	}
-	for (int k = 0; a64_jit_count && k < 40; k++) {
+	for (int k = 0; a64_jit_count && note && k < 40; k++) {
 		int best = -1;
 		for (int h = 0; h < 4096; h++)
 			if (note[h].n && (best < 0 || note[h].n > note[best].n))
@@ -4665,8 +5770,8 @@ int a64_jit_where(const void *rip, struct a64_where *w)
 	if (!jit_base)
 		return 0;
 	if (h >= jit_base && h < jit_stubs_end) {
-		static const char *const nm[] = {"enter", "interp", "interpf", "link", "miss", "retmiss", "retmiss30", "stop", "stopk", "svc", "tbi", "linkcall", "callmiss"};
-		u8 *const s[] = {S_enter, S_interp, S_interpf, S_link, S_miss, S_retmiss, S_retmiss30, S_stop, S_stopk, S_svc, S_tbi, jit_linkcall, S_callmiss};
+		static const char *const nm[] = {"enter", "interp", "interpf", "link", "miss", "retmiss", "retmiss30", "stop", "stopk", "svc", "tbi", "linkcall", "callmiss", "svcfast"};
+		u8 *const s[] = {S_enter, S_interp, S_interpf, S_link, S_miss, S_retmiss, S_retmiss30, S_stop, S_stopk, S_svc, S_tbi, jit_linkcall, S_callmiss, S_svcfast};
 		const u8 *best = NULL;
 		w->stub = "pool";
 		for (size_t k = 0; k < sizeof s / sizeof *s; k++)

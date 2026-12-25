@@ -92,6 +92,10 @@ struct ydk_uevent {
  */
 #define YDK_UREGS_CLS_SHIFT 60
 #define YDK_UREGS_CLS (3ull << YDK_UREGS_CLS_SHIFT)
+/* arm64 のスレッドを 1 命令だけ走らせて止める (デバッガーの ARM_DEBUG_STATE64 の MDSCR_EL1.SS)。urun の regs->rflags に立てる */
+#define YDK_UREGS_STEP (1ull << 62)
+/* udbg_site の len に立てる: arm64 のプロセスだけ、変換したコードを捨てさせる (x86_64 なら何もしない) */
+#define YDK_DBGSITE_A64 (1ull << 63)
 enum { YDK_CLS_NORMAL, YDK_CLS_UI, YDK_CLS_BG, YDK_CLS_RT };
 
 /*
@@ -402,6 +406,9 @@ struct ydk_host_ops {
 	 * API を呼ばない)。arch 層の ydk_user_spin_take が、全部の CPU に共通の mailbox の数ではなく、走らせたスレッドの枠だけを見る
 	 */
 	volatile int32_t *(YDK_SYSV *uslot)(int32_t upid, int32_t utid);
+	/* その枠の、トラップを渡した時刻と走り始めた時刻 (rdtsc) の位置 (ushared.h が確かめる。arch 層がプログラムの CPU 時間を数える) */
+#define YDK_USLOT_T_POST 232
+#define YDK_USLOT_T_RUN 248
 	/*
 	 * 版 40 (YDK_TRAP=hybrid の VEH 専用作り置きプール。12-14): flags に YDK_UCREATE_VEH (1) を渡すと
 	 * デバッガーなし (VEH 専用) の作り置きプール (UP_SPARE_VEH) から ydkproc を返す

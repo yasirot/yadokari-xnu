@@ -100,6 +100,7 @@ struct rvg_config {
 	void *region_host_address; /* パッチ 0001 の欄 */
 	uint64_t region_length;
 	void *pool_host_address; /* パッチ 0002 の欄。プールを出す時だけ struct_size に入れる (前の DLL と同じ形のまま) */
+	_Bool (*pool_host_commit)(void *ctx, void *at, uint64_t len); /* パッチ 0005 の欄。プールの番地だけ取った時に入れる */
 };
 
 static const char *(*p_status_message)(rvg_status);
@@ -295,6 +296,47 @@ static double commit_mb(void)
 	c.cb = sizeof c;
 	GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&c, sizeof c);
 	return c.PrivateUsage / 1048576.0;
+}
+
+/*
+ * Shared pool を、使う分だけコミットする形 (YDK_GPU_POOL_RESERVE=1。--a64 の既定で、main.c が置く。exp/e23-pool-reserve)。=0 の形は起動した時に 4 GB を丸ごと
+ * コミットする。reims はブロック (16 MB) を GPU に取り込む直前にここを呼ぶ (パッチ 0005)。空いている一番低い所から使うので、
+ * コミットは使った一番高い所の近くで止まる。返すことはできない (Windows はセクションのビューの MEM_DECOMMIT を断る)
+ */
+static uint8_t *pool_at; /* 番地だけ取った時のプールの頭。前の形なら NULL */
+static uint64_t pool_len_at;
+static volatile LONG64 pool_calls, pool_refused;
+
+static _Bool on_pool_commit(void *ctx, void *at, uint64_t len)
+{
+	InterlockedIncrement64(&pool_calls);
+	if (VirtualAlloc(at, (SIZE_T)len, MEM_COMMIT, PAGE_READWRITE))
+		return 1;
+	DWORD e = GetLastError();
+	if (InterlockedIncrement64(&pool_refused) <= 5)
+		eprintf("ydkd-xnu: GPU: Shared pool の %#llx から %llu MB をコミットできない (err=%lu)。ゲストはバッファーを作れない\n",
+			(unsigned long long)((uint8_t *)at - pool_at), (unsigned long long)(len >> 20), e);
+	return 0;
+}
+
+/* プールのうちコミットした量を Windows に聞いて出す (終わりと、数を書かせた時) */
+void hostgpu_pool_report(void)
+{
+	if (!pool_at)
+		return;
+	uint64_t sum = 0, top = 0;
+	MEMORY_BASIC_INFORMATION m;
+	for (uint64_t o = 0; o < pool_len_at && VirtualQuery(pool_at + o, &m, sizeof m);) {
+		uint64_t end = (uint64_t)((uint8_t *)m.BaseAddress - pool_at) + m.RegionSize;
+		if (m.State == MEM_COMMIT) {
+			sum += end - o;
+			top = end;
+		}
+		o = end;
+	}
+	eprintf("ydkd-xnu: GPU: Shared pool のうちコミットした %llu / %llu MB (一番高い所 %llu MB、頼まれた %lld 回、断った %lld 回)\n",
+		(unsigned long long)(sum >> 20), (unsigned long long)(pool_len_at >> 20), (unsigned long long)(top >> 20),
+		(long long)pool_calls, (long long)pool_refused);
 }
 
 #define GETP(var, name)                                                                         \
@@ -554,6 +596,7 @@ static DWORD WINAPI display_main(LPVOID arg)
  * - 形: region と同じく、RAM の後ろの物理番地に続いた 1 つのセクションを置く。カーネルにも ydkproc にも RAM と同じ道で
  *   写るので、ブロックの出し入れのたびに写し直すことが無い。ライブラリはその中を切り分けて GPU に取り込む (パッチ 0002)
  * - 大きさ: 足りなくなるとバッファーが作れない (region には戻らない)。コミットだけ取り、触った分だけ RAM を使う
+ *   (YDK_GPU_POOL_RESERVE=1 なら、コミットも使う分だけ。下の on_pool_commit)
  */
 static uint64_t pool_size(void)
 {
@@ -570,11 +613,7 @@ static uint64_t pool_size(void)
  */
 static unsigned memory_budget_mb(void)
 {
-	MEMORYSTATUSEX m = {.dwLength = sizeof m};
-	if (!pool_size() || !GlobalMemoryStatusEx(&m))
-		return 1024;
-	uint64_t ram_gb = m.ullTotalPhys >> 30, commit_gb = m.ullAvailPageFile >> 30;
-	return ram_gb >= 60 && commit_gb >= 32 ? 4096 : ram_gb >= 30 && commit_gb >= 16 ? 2048 : 1024;
+	return 1024;
 }
 
 int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
@@ -630,18 +669,34 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 	bars.bar2_size = REGION_SIZE;
 	bars.bar0_pa = bars.bar2_pa + REGION_SIZE;
 	bars.bar0_size = BAR0_SIZE;
-	void *region = physmem_add_device(bars.bar2_pa, REGION_SIZE);
+	const char *rr_env = getenv("YDK_GPU_REGION_RESERVE");
+	int region_reserve = rr_env && *rr_env == '1';
+	void *region = physmem_add_device(bars.bar2_pa, REGION_SIZE, region_reserve ? 2 : 0);
 	if (!region) {
 		snprintf(err, errlen, "region (BAR 2、物理番地 %#llx) を作れない", (unsigned long long)bars.bar2_pa);
 		return -1;
 	}
+	/* リングとスキャンアウト帯 (先頭 64 MB: 5K 相当まで) は Vulkan の host-memory import が通るよう先にコミットする */
+	if (region_reserve)
+		(void)physmem_dev_precommit(bars.bar2_pa, 0, 64ull << 20);
 	if (physmem_add_mmio(bars.bar0_pa, BAR0_SIZE) != 0) {
 		snprintf(err, errlen, "BAR 0 (物理番地 %#llx) を置けない", (unsigned long long)bars.bar0_pa);
 		return -1;
 	}
 	/* Shared pool: BAR 0 の後ろの次の 1 GiB の境目から */
 	uint64_t pool_len = pool_size(), pool_pa = bars.bar0_pa + REGION_SIZE;
-	void *pool = pool_len ? physmem_add_device(pool_pa, pool_len) : NULL;
+	/* 番地だけ取る形は、取り込む前に頼んでくる DLL (パッチ 0005) の時だけ。前の DLL はコミットしていない所に触る */
+	const char *pr = getenv("YDK_GPU_POOL_RESERVE");
+	int reserve = pool_len && pr && *pr == '1';
+	if (reserve && !GetProcAddress(lib, "rvg_pool_host_commits")) {
+		eprintf("ydkd-xnu: GPU: この DLL は使う分だけのコミットを知らない (パッチ 0005 が無い)。Shared pool は丸ごとコミットする\n");
+		reserve = 0;
+	}
+	void *pool = pool_len ? physmem_add_device(pool_pa, pool_len, reserve) : NULL;
+	if (pool && reserve) {
+		pool_at = pool;
+		pool_len_at = pool_len;
+	}
 	if (pool_len && !pool)
 		eprintf("ydkd-xnu: GPU: Shared pool (%llu MB) を置けないので、出さずに続ける\n", (unsigned long long)(pool_len >> 20));
 	cfg_reset();
@@ -670,7 +725,9 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 	cb.cursor_show = on_cursor_show;
 	cb.cursor_move = on_cursor_move;
 	static struct rvg_config c;
-	c.struct_size = pool ? sizeof c : offsetof(struct rvg_config, pool_host_address);
+	c.struct_size = !pool ? offsetof(struct rvg_config, pool_host_address) : reserve ? sizeof c : offsetof(struct rvg_config, pool_host_commit);
+	if (pool && reserve)
+		c.pool_host_commit = on_pool_commit;
 	c.callbacks = &cb;
 	c.memory_map = &map;
 	c.memory_files = mf;
@@ -756,18 +813,19 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 	uint64_t rsize = 0;
 	void *got = p_region(dev, &rsize);
 	uint32_t magic = p_mmio_read(dev, 0), version = p_mmio_read(dev, 4);
-	eprintf("ydkd-xnu: GPU: %s を読み、装置を作った (%.0f ms)。region %p (%llu MB、%s)、BAR 2 %#llx、BAR 0 %#llx、"
+	eprintf("ydkd-xnu: GPU: %s を読み、装置を作った (%.0f ms)。region %p (%llu MB、%s、%s)、BAR 2 %#llx、BAR 0 %#llx、"
 		"MAGIC %#x、版 %u、コミット %.0f → %.0f MB、ゲストの RAM の区画 %d 個\n",
 		dll, (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart, got, (unsigned long long)(rsize >> 20),
-		got == region ? "ホストのセクション" : "ライブラリの物 (パッチが効いていない)", (unsigned long long)bars.bar2_pa,
+		got == region ? "ホストのセクション" : "ライブラリの物 (パッチが効いていない)",
+		region_reserve ? "使う分だけコミット" : "丸ごとコミット", (unsigned long long)bars.bar2_pa,
 		(unsigned long long)bars.bar0_pa, magic, version, c0, commit_mb(), n);
 	if (got != region) {
 		snprintf(err, errlen, "ライブラリが region を自分で取った (パッチの当たっていない DLL)");
 		return -1;
 	}
 	if (pool)
-		eprintf("ydkd-xnu: GPU: Shared pool %llu MB、物理番地 %#llx、%p (ゲストに出したかは「reims-vgpu: pool:」の行)\n",
-			(unsigned long long)(pool_len >> 20), (unsigned long long)pool_pa, pool);
+		eprintf("ydkd-xnu: GPU: Shared pool %llu MB、物理番地 %#llx、%p、%s (ゲストに出したかは「reims-vgpu: pool:」の行)\n",
+			(unsigned long long)(pool_len >> 20), (unsigned long long)pool_pa, pool, reserve ? "使う分だけコミット" : "丸ごとコミット");
 	eprintf("ydkd-xnu: GPU: キャッシュの予算 %s MB、置き場 %s\n", getenv("REIMS_VGPU_MEMORY_BUDGET_MB"), getenv("REIMS_VGPU_CACHE_DIR"));
 	if (hostfb_enabled())
 		CloseHandle(CreateThread(NULL, 0, display_main, NULL, 0, NULL));
@@ -779,6 +837,8 @@ void hostgpu_write_counts(void)
 {
 	if (dev && p_write_counts)
 		p_write_counts();
+	hostgpu_pool_report();
+	physmem_dev_report();
 }
 
 /*

@@ -21,11 +21,12 @@
 #ifndef YDKD_XNU_USHARED_H
 #define YDKD_XNU_USHARED_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "../xnu-arch/include/ydk_xnu/host.h"
 
 #define YDK_USHARED_MAGIC 0x55444b59u /* "YDKU" */
-#define YDK_USHARED_VERSION 17
+#define YDK_USHARED_VERSION 18
 
 /*
  * CreateRemoteThread に渡す引数 (枠の番号) に足す印 (版 6): デバッガーの口でも入口で止まらず (ydk_park を踏まず)、
@@ -115,7 +116,9 @@ struct ydk_uslot {
 	uint64_t a64_cpu; /* 版 15: この枠のスレッドの struct a64_cpu (ydkproc の中の番地)。US_PENDING と US_KERNEL の間は正しい */
 };
 _Static_assert(sizeof(struct ydk_uslot) % 64 == 0, "ydk_uslot");
+_Static_assert(offsetof(struct ydk_uslot, t_post) == YDK_USLOT_T_POST && offsetof(struct ydk_uslot, t_run) == YDK_USLOT_T_RUN, "ydk_uslot の時刻");
 
+#define YDK_A64DBG_N 256
 struct ydk_ushared {
 	uint32_t magic, version;
 	volatile int32_t ready;   /* ydkproc が準備を終えたら 1 */
@@ -172,6 +175,15 @@ struct ydk_ushared {
 	 * 戻して 2 (渡せる) か 3 (渡せない) にする
 	 */
 	volatile int32_t a64_recycle;
+	/*
+	 * 版 18 (2026-12-25): arm64 のデバッガー。a64_dbg は、ほかのプロセスが書いた所 (ブレークポイントなど) の輪で、ydkd-xnu が書いてから a64_dbg_n を進め、
+	 * 全部の枠の a64_stop を立てる。ydkproc は変換したコードへ入る前に、そこの変換を捨てる。a64_ss[枠] が 1 なら、1 命令だけ走らせて例外にする
+	 */
+	volatile uint32_t a64_dbg_n, a64_dbg_seen; /* seen: ydkproc が済ませた数 */
+	struct {
+		uint64_t addr, len;
+	} a64_dbg[YDK_A64DBG_N];
+	volatile uint8_t a64_ss[YDK_USLOTS];
 };
 
 /* mailbox の pend の語の数 (ydkproc の番号 0〜2047。uproc.c の MAX_UPROC はこれより小さくする) */

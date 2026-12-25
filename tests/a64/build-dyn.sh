@@ -11,16 +11,18 @@ tbd() { # $1: 出力、$2: install-name、$3: 名前 (, で区切る)
 cat >$1 <<EOF
 --- !tapi-tbd
 tbd-version: 4
-targets: [ $ARCH-macos ]
+targets: [ $TT ]
 install-name: '$2'
 exports:
-  - targets: [ $ARCH-macos ]
+  - targets: [ $TT ]
     symbols: [ $3 ]
 ...
 EOF
 }
+# iOS シミュレーターの形 (platform 7): A64_DYN_SIM=1
+PV="macos 13.0 13.0"; TT=$ARCH-macos; CT=$ARCH-apple-macos13; [ -z "${A64_DYN_SIM:-}" ] || { PV="ios-simulator 17.0 17.0"; TT=$ARCH-ios-simulator; CT=$ARCH-apple-ios17.0-simulator; }
 for p in ${A64_DYN:-tstate cpuid recyc ttime tfsenum taudio}; do
-clang -target $ARCH-apple-macos13 -O1 -fno-stack-protector -fno-builtin -Wall ${A64_DYN_CFLAGS:-} -c tests/a64/$p.c -o $O/$p.o
+clang -target $CT -O1 -fno-stack-protector -fno-builtin -Wall ${A64_DYN_CFLAGS:-} -c tests/a64/$p.c -o $O/$p.o
 all=$(llvm-nm -u $O/$p.o | sed 's/^ *U *//; s/ *$//' | tr -d '\r')
 cf=$(echo "$all" | grep -E '^_k?CF' | tr '\n' ',' | sed 's/,$//; s/,/, /g' || true)
 mfb=$(echo "$all" | grep -E '^_k?IOMobileFramebuffer' | tr '\n' ',' | sed 's/,$//; s/,/, /g' || true)
@@ -33,6 +35,6 @@ if [ -n "$iok" ]; then tbd $O/tbd/IOKit.tbd /System/Library/Frameworks/IOKit.fra
 if [ -n "$srf" ]; then tbd $O/tbd/IOSurface.tbd /System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface "$srf"; libs="$libs $O/tbd/IOSurface.tbd"; fi
 if [ -n "$mfb" ]; then tbd $O/tbd/IOMobileFramebuffer.tbd /System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/Versions/A/IOMobileFramebuffer "$mfb"; libs="$libs $O/tbd/IOMobileFramebuffer.tbd"; fi
 if [ -n "$cf" ]; then tbd $O/tbd/CoreFoundation.tbd /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation "$cf"; libs="$libs $O/tbd/CoreFoundation.tbd"; fi
-ld64.lld -arch $ARCH -adhoc_codesign -platform_version macos 13.0 13.0 $O/$p.o $libs -o $B/$p
+ld64.lld -arch $ARCH -adhoc_codesign -platform_version $PV $O/$p.o $libs -o $B/$p
 ls -l $B/$p
 done

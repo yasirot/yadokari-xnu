@@ -5,15 +5,16 @@ struct ydk_uslot;
 struct ydk_uregs;
 
 /* インタプリタのスタックは、ホストのスタックの上端からこれだけ下 (その間は host_wait が使う) */
-#define YDK_A64_STACK_GAP (96 * 1024)
+#define YDK_A64_STACK_GAP (48 * 1024)
 /*
- * 上の分と、変換したコード (BL の戻り番地に 32 KB。64 KB の境目のすぐ下に置くので、スタックの上端から 128〜160 KB の所になる) と
- * インタプリタが使う分。スレッドのスタックは 256 KB
+ * 前の形 (YDK_A64_STACK_TOUCH_OLD=1) で前もって触る長さ。既定では YDK_A64_STACK_GAP + 8 KB までだけ先に触れ、
+ * 戻り番地の置き場 (64 KB 境目 - 32 KB) までは jit.c の ras_touch がスレッドごとの境目に合わせて触る
  */
 #define YDK_A64_STACK_TOUCH (200 * 1024)
 
 /* main.c */
 struct ydk_uslot *ydk_slot(int idx);
+struct ydk_ushared *ydk_shared(void);
 uint64_t ydk_hstack(int idx);
 void ydk_slot_post(int idx); /* 枠のトラップを XNU に渡す */
 void ydk_slot_wait(int idx); /* 答え (US_USER) を待つ */
@@ -38,3 +39,8 @@ void ydk_a64_warm(int idx);
 int ydk_a64_clean(int idx);
 /* main.c: 片付けを頼まれていれば、片付けて次のゲストを待つ (戻らない)。頼まれていなければ、すぐ戻る */
 void ydk_a64_recycle(int idx);
+/* main.c: スレッド終了 (s->fresh_fp == 2) 時に a64_thr / hctx / ev_child を解放して ExitThread(0) で抜ける */
+void __attribute__((noreturn)) ydk_a64_exit_thread(int idx);
+void ydk_a64_thread_exit(int idx);
+/* 休止時の縮小 (main.c の mk ループから): 全スレッドが JIT の外なら AOT/JIT を縮小して 1 */
+int ydk_a64_trim(void);

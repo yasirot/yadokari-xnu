@@ -223,7 +223,15 @@ struct jpage {
 };
 
 extern SRWLOCK jit_lock;
-extern u8 *jit_base, *jit_ptr, *jit_end, *jit_stubs_end;
+extern u8 *jit_base, *jit_ptr, *jit_end, *jit_stubs_end, *jit_aux;
+/* a64_jit_init が予約した 1 MB の補助領域 (busy_lo..hi の中。使う分だけコミット) */
+#define JIT_AUX_SIZE (1u << 20)
+#define JIT_AUX_SEG (0u << 10)      /* 64 KB: seg[SEG_MAX] */
+#define JIT_AUX_TRP (64u << 10)     /* 256 KB: struct tr */
+#define JIT_AUX_NOTE (320u << 10)   /* 64 KB: note[4096] */
+#define JIT_AUX_SAVED_JC (384u << 10) /* 64 KB: saved_dsc_jc[A64_JC_N] */
+#define JIT_AUX_IMG (448u << 10)    /* 128 KB: img[IMG_N] */
+#define JIT_AUX_IMG_ORD (576u << 10) /* 64 KB: img_ord[IMG_N] */
 extern struct jpage *jit_pages;
 extern int jit_feat; /* 使う CPU の機能 (AOT の鍵) */
 extern u64 jit_bbase; /* 基点 (jit.h の a64_jit_bbase)。0: 決めていない */
@@ -249,6 +257,7 @@ struct jloc {
 	const u8 *host;
 	u32 size, n;
 	const u8 *map;
+	const u8 *ent; /* 入口のビット (direct map だけ。jit_base の側は NULL) */
 	const struct jpromo *promo;
 	u16 npromo;
 	int dmap;
@@ -257,6 +266,7 @@ struct jloc {
 u8 *a64_dmap_find(u64 pc);
 int a64_dmap_loc(const u8 *rip, struct jloc *out);
 int a64_dmap_inval(u64 lo, u64 hi);
+int a64_dmap_patch(u64 lo, u64 hi);
 int a64_dmap_active(void);
 int a64_dmap_has(u64 pc); /* pc のページが、使っている direct map のファイルにある */
 
@@ -264,6 +274,9 @@ void *jit_meta(size_t n); /* 帳簿の置き場。無ければ NULL。返さな�
 struct jpage *jit_page(u64 base, int make);
 /* コードの置き場に n バイトを確かめる (コミットする)。足りなければ 0 */
 int jit_room(size_t n);
+/* コード、帳簿、ブロックの数が、今の区画に入るようにする (jit.c の「区画」。替えることがあるので、置き始める前に呼ぶ)。無理なら 0 */
+int jit_space(size_t code, size_t meta, size_t n);
+u64 a64_page_hash(const u8 *page); /* jpage.khash の値 (aot.c) */
 /* 出来上がったブロックを表に入れ、つなげるものをつなぐ */
 void jit_publish(struct jblk *b);
 /* n 個のブロックの、まだつながっていない飛び先をつなぐ */
@@ -275,6 +288,8 @@ int jit_has(u64 pc); /* pc が入口としてあるか */
 int jit_fl_class(u32 i);
 /* 変換したコードの約束の版 (AOT のファイルの鍵。jit.c の JIT_ABI) */
 u64 jit_stamp(void);
+/* jc の MEM_DECOMMIT 中の 60 KB を再コミットする (jit.c) */
+void a64_jc_ensure(struct a64_jthr *j);
 /* つなぐ前の形のコードに戻して写す (AOT に書く時) */
 void jit_pristine(const struct jblk *b, u8 *out);
 

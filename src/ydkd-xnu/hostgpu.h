@@ -38,6 +38,8 @@ void hostgpu_set_wake(void (*wake)(void));
 void hostgpu_cursor_report(void);
 /* Reims の数と pacing の行を書かせる (入力の項目 M の perf_mark) */
 void hostgpu_write_counts(void);
+/* Shared pool を使う分だけコミットする形 (YDK_GPU_POOL_RESERVE=1) の時、コミットした量を記録に出す */
+void hostgpu_pool_report(void);
 
 /* プロセスを終える直前に 1 回: Reims を長くて ms まで待って止め、パイプラインのキャッシュをディスクに書かせる */
 void hostgpu_quiesce(unsigned ms);

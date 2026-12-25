@@ -56,12 +56,15 @@ function Get-IpswPlan([string]$where) {
 		# 変換した共有キャッシュ (direct map。tools\aea\ipsw-aot.ps1 が作る) があれば、全部のプロセスで 1 つ使う。無いか -NoShareAot なら切る
 		# (プロセスごとに写しを持つので、1 プロセス 50 MB ほど多く使う)。play-a64 の ydkproc の版と、キャッシュの UUID が合うものだけ
 		# 置き場は、ディスクの隣の aot-<版> (H: の SSD。2026-12-25) を先に、無ければ前からの build\aot\ipsw-<版>
-		$root = Join-Path (Split-Path -Parent $dir) "aot-$ver"
-		if (-not (Test-Path $root)) { $root = Join-Path (Get-Location) "build\aot\ipsw-$ver" }
+		# (今の版の物がある方。どちらにも無ければ共有なし)
 		$b = [byte[]]::new(16); $fs = [IO.File]::OpenRead((Join-Path $dir 'arm64\dyld_shared_cache_arm64e'))
 		try { $null = $fs.Seek(0x58, 'Begin'); $null = $fs.Read($b, 0, 16) } finally { $fs.Dispose() }
-		$vdir = if (Test-Path 'build\play-a64\a64aot.exe') { & 'build\play-a64\a64aot.exe' --root $root where | Select-Object -Last 1 } else { '' }
-		$dm = if ($vdir) { Join-Path $vdir ((-join ($b | ForEach-Object { $_.ToString('x2') })) + '.dmaot') } else { '' }
+		$dm = ''
+		foreach ($root in (Join-Path (Split-Path -Parent $dir) "aot-$ver"), (Join-Path (Get-Location) "build\aot\ipsw-$ver")) {
+			if (-not (Test-Path $root) -or -not (Test-Path 'build\play-a64\a64aot.exe')) { continue }
+			$dm = Join-Path (& 'build\play-a64\a64aot.exe' --root $root where | Select-Object -Last 1) ((-join ($b | ForEach-Object { $_.ToString('x2') })) + '.dmaot')
+			if (Test-Path $dm) { break }
+		}
 		if (-not $NoShareAot -and $dm -and (Test-Path $dm)) { $plan.Env += "YDK_A64_AOTROOT=$root" } else { $plan.Env += 'YDK_A64_DSC=0' }
 		$plan.BootArgs = "ydk_a64_ok=*$(if ($NoShadow) { ' ydk_a64_shadow=0 ydk_a64_tbfix_k=0' })"
 		# TimeSync 系の kext (無いと WindowServer の待つ clocksyncd が進まない)

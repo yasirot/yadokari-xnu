@@ -43,6 +43,7 @@ static int hot_old;   /* 前もって入れたページより新しいものが�
 #define VIEW_MAX ((u64)2 << 30)
 typedef PVOID(WINAPI *va2_t)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void *, ULONG);
 typedef PVOID(WINAPI *mv3_t)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void *, ULONG);
+typedef BOOL(WINAPI *uv2_t)(HANDLE, PVOID, ULONG);
 #define HEAD ((const struct head *)(const void *)view)
 #define SLOT ((const struct slot *)(const void *)(view + 4096))
 
@@ -53,9 +54,9 @@ static int dmap_want;    /* 1: direct map を使う (YDK_A64_DMAP=1) */
 static int dmap_on;      /* 1: dview が direct map のファイル (PAGE_EXECUTE_READ) */
 static volatile int dmap_dead; /* 1: direct map 対象のページが書き換わった (このプロセスでは使わない) */
 static u64 dmap_code_lo, dmap_code_hi;
-static struct {
+static struct saved_jc_ent {
 	u64 pc, host;
-} saved_dsc_jc[A64_JC_N];
+} *saved_dsc_jc;
 static u64 saved_dsc_jc_va;
 static int saved_dsc_jc_ok;
 static const struct dmrev *dmap_rev;
@@ -103,12 +104,23 @@ static int region_gone;
 static int img_has_page(u64 base);
 static int sim_has_page(u64 base);
 static volatile LONG img_live; /* 下の kind 3 の、使える席の数 (0 なら何も見ない) */
+static void jc2_clear(void);
 void a64_aot_region_gone(void)
 {
 	region_gone = 1;
+	jc2_clear();
+	/*
+	 * 前もって入れた物が合うかを確かめる (a64_hot_check) と、もう無い共有キャッシュの頭を読み、フォルトのやり直しが終わらない。捨てるのは
+	 * a64_jit_inval が先に済ませているので、「確かめた」(2) にする。0 にすると、もう一度の a64_aot_preload が 1 に戻しうる
+	 * (2026-12-25、launchd_sim の 12 本が回り続けて 6.7 コアを使った)
+	 */
+	InterlockedExchange(&a64_hot_state, 2);
 }
+static int dm_is_dead(u64 pc);
 static int dmap_has_page(u64 base)
 {
+	if (dm_is_dead(base))
+		return 0;
 	if (dmap_on && dview && !region_gone && base >= dsc_va) {
 		const u64 pg = (base - dsc_va) >> 12;
 		if (pg < dmap_npages && dmap_index[pg])
@@ -149,12 +161,14 @@ static struct lazyv {
 	u64 fsize;	     /* m の長さ */
 	HANDLE m;
 	DWORD prot;
-	u8 done[LZ_MAX / LZ_CHUNK]; /* 区画の頭から写してある長さ (64 KB の数、切り上げ) */
+	u8 *done;            /* 区画の頭から写してある長さ (64 KB の数、切り上げ)。使う分だけ確保 */
+	u64 done_n;
 } lzv[LZ_N];
 static SRWLOCK lz_lock = SRWLOCK_INIT;
 static int lz_want;
 static u64 lz_maps; /* 写した区画の数 (a64_aot_detail) */
 static mv3_t lz_mv3;
+static uv2_t lz_uv2;
 void a64_view_lazy(int on)
 {
 	lz_want = on != 0;
@@ -197,10 +211,19 @@ static int lz_open(int slot, HANDLE m, u64 size, u64 resv, u8 *at, DWORD prot)
 	const u64 full = (size + 4095) & ~(u64)4095;
 	if (!lz_mv3)
 		lz_mv3 = (mv3_t)(void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "MapViewOfFile3");
-	if (!lz_want || z->base || !va2 || !lz_mv3 || !size || size > LZ_MAX || resv > LZ_MAX ||
-	    va2(NULL, at, (SIZE_T)(resv > full ? resv : full), MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0) != at)
+	const u64 cap = resv > full ? resv : full;
+	const u64 nchk = (cap + LZ_CHUNK - 1) / LZ_CHUNK;
+	if (!lz_want || z->base || !va2 || !lz_mv3 || !size || size > LZ_MAX || resv > LZ_MAX)
 		return 0;
-	memset(z->done, 0, sizeof z->done);
+	u8 *dn = calloc((size_t)(nchk ? nchk : 1), 1);
+	if (!dn)
+		return 0;
+	if (va2(NULL, at, (SIZE_T)cap, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0) != at) {
+		free(dn);
+		return 0;
+	}
+	z->done = dn;
+	z->done_n = nchk;
 	z->size = full;
 	z->fsize = size;
 	z->m = m;
@@ -210,6 +233,9 @@ static int lz_open(int slot, HANDLE m, u64 size, u64 resv, u8 *at, DWORD prot)
 		return 1;
 	__atomic_store_n(&z->base, NULL, __ATOMIC_RELEASE);
 	VirtualFree(at, 0, MEM_RELEASE);
+	free(z->done);
+	z->done = NULL;
+	z->done_n = 0;
 	return 0;
 }
 /* lz_open で置いたものを外す (形が違った時だけ。ほかのスレッドはまだ見ていない)。違えば 0 */
@@ -232,9 +258,70 @@ static int lz_drop(const u8 *v)
 				break;
 		}
 		CloseHandle(z->m);
+		free(z->done);
+		z->done = NULL;
+		z->done_n = 0;
 		return 1;
 	}
 	return 0;
+}
+/* 休止時の縮小: 区画 1 以降で写してある 2 MB ビューを placeholder に戻してページテーブルを返す (次に触れば a64_view_fault が写し直す) */
+static void lz_trim_all(void)
+{
+	if (!lz_uv2)
+		lz_uv2 = (uv2_t)(void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "UnmapViewOfFile2");
+	if (!lz_uv2)
+		return;
+	HANDLE self = GetCurrentProcess();
+	AcquireSRWLockExclusive(&lz_lock);
+	for (int k = 0; k < LZ_N; k++) {
+		struct lazyv *z = &lzv[k];
+		u8 *base = z->base;
+		if (!base || !z->done)
+			continue;
+		for (u64 i = 1; i < z->done_n; i++) {
+			if (!z->done[i])
+				continue;
+			u64 co = i * LZ_CHUNK;
+			if (co >= z->size)
+				break;
+			u64 end = co + LZ_CHUNK < z->size ? co + LZ_CHUNK : z->size;
+			if (k != LZ_AOT) {
+				if (lz_uv2(self, base + co, MEM_PRESERVE_PLACEHOLDER))
+					z->done[i] = 0;
+				continue;
+			}
+			/* LZ_AOT は view_grow で区画内が複数ビューに分かれていることがある */
+			u64 cur = co;
+			int nviews = 0, ok = 1;
+			while (cur < end) {
+				MEMORY_BASIC_INFORMATION mi;
+				if (VirtualQuery(base + cur, &mi, sizeof mi) != sizeof mi || !mi.RegionSize) {
+					ok = 0;
+					break;
+				}
+				u64 next = (u64)((u8 *)mi.BaseAddress - base) + mi.RegionSize;
+				if (mi.Type == MEM_MAPPED) {
+					if (!lz_uv2(self, mi.AllocationBase, MEM_PRESERVE_PLACEHOLDER)) {
+						ok = 0;
+						break;
+					}
+					nviews++;
+				}
+				if (next <= cur) {
+					ok = 0;
+					break;
+				}
+				cur = next;
+			}
+			if (ok) {
+				if (nviews > 1)
+					(void)VirtualFree(base + co, (SIZE_T)(end - co), MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+				z->done[i] = 0;
+			}
+		}
+	}
+	ReleaseSRWLockExclusive(&lz_lock);
 }
 /* direct map のファイルを写す。*own = 1 なら m はビューが持つ */
 static const u8 *dmap_view(HANDLE m, u64 size, int slot, u8 *at, int *own)
@@ -277,6 +364,10 @@ static int view_grow(void)
 		view_resv = 0;
 	return ok;
 }
+u64 a64_page_hash(const u8 *page)
+{
+	return hash64(page, 4096);
+}
 /* bytes が NULL なら、中身は鍵だけで見分ける (a64_aot_preload) */
 static const struct chunk *chunk_of(const u8 *bytes, u64 h)
 {
@@ -310,7 +401,14 @@ static u64 lc_room, lc_copy, lc_fix, lc_pub, lc_relink; /* load_chunk の内訳 
 static int load_chunk(struct jpage *pg, const struct chunk *c)
 {
 	u64 l0 = __rdtsc();
-	if (!jit_room(c->code_size + 128))
+	size_t need = c->nblk * (sizeof(struct jblk) + 64);
+	const u8 *np = (const u8 *)c + c->body;
+	for (u32 k = 0; k < c->nblk; k++) {
+		const struct cblk *cb = (const struct cblk *)(const void *)np;
+		need += cb->nlink * sizeof(struct jlink) + cb->nent * sizeof(struct jent) + 16;
+		np += cblk_size(cb);
+	}
+	if (!jit_space(c->code_size + 128, need, c->nblk))
 		return 0;
 	u64 l1 = __rdtsc();
 	lc_room += l1 - l0;
@@ -493,6 +591,7 @@ int a64_dsc_attach(const char *path, u64 va, const u8 *uuid)
 	dview = v;
 	dview_size = h->used;
 	dsc_va = va;
+	jc2_clear();
 	memcpy(dsc_uuid, uuid, 16);
 	/* この後、範囲の内でふつうに変換するブロックは、頭で戻り番地の積みすぎを見る (jit.c の ras_check: ファイルのコードは、呼ぶ側で見ない) */
 	const int first = !jit_bspan;
@@ -570,6 +669,7 @@ int a64_dmap_attach(const char *path, u64 va, const u8 *uuid)
 	dview = v;
 	dview_size = h->used;
 	dsc_va = va;
+	jc2_clear();
 	memcpy(dsc_uuid, uuid, 16);
 	dmap_npages = h->npages;
 	dmap_nrev = h->nrev;
@@ -648,6 +748,7 @@ int a64_dmap_bin_attach(const char *path, u64 va, const u8 *uuid)
 		return 0;
 	if (bmap_on && bview && !memcmp(bin_uuid, uuid, 16)) {
 		bin_va = va;
+		jc2_clear();
 		a64_jit_bbase_bin(va);
 		__atomic_store_n(&bmap_dead, 0, __ATOMIC_RELEASE);
 		return 1;
@@ -673,6 +774,7 @@ int a64_dmap_bin_attach(const char *path, u64 va, const u8 *uuid)
 	bview = v;
 	bview_size = h->used;
 	bin_va = va;
+	jc2_clear();
 	memcpy(bin_uuid, uuid, 16);
 	bmap_npages = h->npages;
 	bmap_nrev = h->nrev;
@@ -711,6 +813,7 @@ static int dmap_bin_try_mh(u64 va)
 		if (cmd == 0x1bu && sz == 24) {
 			if (bmap_on && bview && !memcmp(bin_uuid, lc + 8, 16)) {
 				bin_va = va;
+				jc2_clear();
 				a64_jit_bbase_bin(va);
 				__atomic_store_n(&bmap_dead, 0, __ATOMIC_RELEASE);
 				return 1;
@@ -809,6 +912,21 @@ static inline u8 *dm_find_in(const u8 *v, u64 base, u32 npages, const u32 *index
 	}
 	return NULL;
 }
+/*
+ * 中身の書き換わったページ (a64_dmap_patch)。先に変換した物の残りはそのまま使い、ここにあるページだけを使わない。足すだけで、読む側は錠を取らない
+ */
+#define DM_DEAD_N 256
+static u64 dm_dead[DM_DEAD_N];
+static volatile int dm_ndead;
+static volatile int dm_patched; /* 1: ビューを書き換えた。この ydkproc は使い回さない */
+static int dm_is_dead(u64 pc)
+{
+	const int n = __atomic_load_n(&dm_ndead, __ATOMIC_ACQUIRE);
+	for (int k = 0; k < n; k++)
+		if (dm_dead[k] == (pc & ~0xfffull))
+			return 1;
+	return 0;
+}
 static u8 *img_find(u64 pc);
 static int img_loc(const u8 *rip, struct jloc *out);
 static int img_state; /* images.idx を 0: まだ見ていない、1: 使える、-1: 無い */
@@ -820,8 +938,64 @@ static u32 sim_nrev;
 static const struct dmrev *sim_rev;
 static u8 *sim_find(u64 pc);
 static int sim_inval(u64 lo, u64 hi);
+/*
+ * 間接分岐の行き先の、2 段目の控え (2026-12-25)。スレッドごとの表 (jc、4,096 個) に無い時、前は毎回 dm_find_in がブロックを頭から見て、詰めた表を
+ * ほどいていた。Xcode のエディタをスクロールしている間、メインスレッドの仕事の 13% がこれだった。プロセスに 1 つで、錠は取らない: key は pc ^ val で、
+ * 2 つの書き込みが混ざれば合わない。何度も引くプロセスだけが場所を取る (JC2_AFTER 回から。512 KB。数千回のプロセスでは、入れる手間の方が大きい)。先に変換した物の番地だけを入れ、使えなくなる物が
+ * 1 つでも出たら全部消す (jc2_clear)。YDK_A64_JC2=0 で使わない
+ */
+#define JC2_N 32768u
+#define JC2_AFTER 24576 /* clang は 1 回に 5 千〜2 万回、swift-frontend -O は 18 万回、Xcode は何百万回 */
+#define JC2_AT ((size_t)125 << 30) /* jit_base から。Windows に任せると、ゲストの使う番地に入ってぶつかる */
+static struct jc2 {
+	volatile u64 key, val;
+} *volatile jc2;
+static volatile LONG jc2_gen, jc2_cnt;
+static inline struct jc2 *jc2_at(struct jc2 *t, u64 pc)
+{
+	return &t[(pc >> 2 ^ pc >> 15 ^ pc >> 28) & (JC2_N - 1)];
+}
+static void jc2_clear(void)
+{
+	InterlockedIncrement(&jc2_gen); /* 引いている途中のスレッドが、この後に古い答えを入れないように (a64_dmap_find) */
+	struct jc2 *t = jc2;
+	for (u32 k = 0; t && k < JC2_N; k++)
+		if (t[k].val)
+			__atomic_store_n(&t[k].val, 0, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+static __attribute__((noinline, cold)) void jc2_open(void)
+{
+	const char *e = getenv("YDK_A64_JC2");
+	if (!jc2 && !(e && e[0] == '0'))
+		jc2 = VirtualAlloc(jit_base + JC2_AT, JC2_N * sizeof *jc2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+static u8 *dmap_find(u64 pc);
 u8 *a64_dmap_find(u64 pc)
 {
+	struct jc2 *t = jc2, *e = NULL;
+	if (t) {
+		e = jc2_at(t, pc);
+		const u64 v = __atomic_load_n(&e->val, __ATOMIC_RELAXED);
+		if (v && (__atomic_load_n(&e->key, __ATOMIC_RELAXED) ^ v) == pc)
+			return (u8 *)(uintptr_t)v;
+	}
+	const LONG gen = __atomic_load_n(&jc2_gen, __ATOMIC_SEQ_CST);
+	u8 *h = dmap_find(pc);
+	if (h && e) {
+		__atomic_store_n(&e->val, (u64)(uintptr_t)h, __ATOMIC_RELAXED);
+		__atomic_store_n(&e->key, pc ^ (u64)(uintptr_t)h, __ATOMIC_SEQ_CST);
+		if (gen != __atomic_load_n(&jc2_gen, __ATOMIC_SEQ_CST))
+			__atomic_store_n(&e->val, 0, __ATOMIC_SEQ_CST);
+	} else if (h && jc2_cnt < JC2_AFTER && InterlockedIncrement(&jc2_cnt) == JC2_AFTER) {
+		jc2_open();
+	}
+	return h;
+}
+static u8 *dmap_find(u64 pc)
+{
+	if (__builtin_expect(dm_ndead, 0) && dm_is_dead(pc))
+		return NULL;
 	if (dmap_dsc_active()) {
 		u8 *h = dm_find_in(dview, dsc_va, dmap_npages, dmap_index, pc);
 		if (h)
@@ -862,7 +1036,7 @@ static int dm_loc_in(const u8 *v, u64 base, u64 clo, u64 chi, const struct dmrev
 		const struct dmblk *db = (const struct dmblk *)(const void *)p;
 		const u64 bstart = coff + c->code_off + db->host;
 		if (roff >= bstart && roff < bstart + db->size) {
-			*out = (struct jloc){.pc = base + ((u64)c->pg_idx << 12) + 4ull * dmblk_idx(db), .host = v + bstart, .size = db->size, .n = db->n, .map = dmblk_map(db),
+			*out = (struct jloc){.pc = base + ((u64)c->pg_idx << 12) + 4ull * dmblk_idx(db), .host = v + bstart, .size = db->size, .n = db->n, .map = dmblk_map(db), .ent = dmblk_ent(db),
 					     .promo = dmblk_npromo(db) ? dmblk_promo(db) : NULL, .npromo = (u16)dmblk_npromo(db), .dmap = 1};
 			return 1;
 		}
@@ -909,13 +1083,14 @@ static struct img {
 	u32 npages, nrev;
 	u64 clo, chi;
 	u8 uuid[16];
-} img[IMG_N];
-static int img_hi;	       /* 使ったことのある席の上端 */
+} *img;
+static int img_hi, img_big_hi, img_sm_hi = IMG_BIG; /* 使ったことのある席の上端 (大 0..IMG_BIG、小 IMG_BIG..IMG_N) */
 /* 使える席を、番地の順に。書くのは img_lock の中だけで、読む側は錠を取らず、読んだ前後で img_seq が同じ偶数かを見る */
-static struct {
+static struct img_ord_ent {
 	u64 va, end;
 	struct img *g;
-} img_ord[IMG_N];
+} *img_ord;
+static int img_ord_cap;
 static volatile LONG img_seq;
 static volatile int img_nord;
 static u8 *img_cells;	       /* 席ごとに 64 KB。同じ物を、読み書き用にここと、読む用に席の頭に写す */
@@ -924,6 +1099,23 @@ static const struct imgidx *img_idx;
 static u32 img_nidx;
 static SRWLOCK img_lock = SRWLOCK_INIT; /* 葉 (jit_lock の中からも取る。中でほかの錠を取らない) */
 
+static int img_slot_ensure(int k)
+{
+	return img && k >= 0 && k < IMG_N && VirtualAlloc(&img[k], sizeof img[k], MEM_COMMIT, PAGE_READWRITE) != NULL;
+}
+static int img_ord_ensure(int n)
+{
+	if (n <= img_ord_cap)
+		return 1;
+	if (!img_ord || n > IMG_N || !VirtualAlloc(img_ord, (size_t)n * sizeof *img_ord, MEM_COMMIT, PAGE_READWRITE))
+		return 0;
+	img_ord_cap = n;
+	return 1;
+}
+static inline int img_slot_used(int k)
+{
+	return (k >= 0 && k < img_big_hi) || (k >= IMG_BIG && k < img_sm_hi);
+}
 static u8 *img_at(const struct img *g)
 {
 	const size_t k = (size_t)(g - img);
@@ -935,8 +1127,14 @@ static void img_order(void)
 	InterlockedIncrement(&img_seq);
 	int n = 0;
 	for (int k = 0; k < img_hi; k++) {
+		if (k == img_big_hi && k < IMG_BIG) {
+			k = IMG_BIG - 1;
+			continue;
+		}
 		if (!img[k].on)
 			continue;
+		if (!img_ord_ensure(n + 1))
+			break;
 		int i = n++;
 		for (; i > 0 && img_ord[i - 1].va > img[k].va; i--)
 			img_ord[i] = img_ord[i - 1];
@@ -999,9 +1197,15 @@ static int img_init(void)
 		UnmapViewOfFile(v);
 		return 0;
 	}
+	_Static_assert(IMG_N * sizeof *img <= (128u << 10), "img が JIT_AUX_IMG を超えた");
+	_Static_assert(IMG_N * sizeof *img_ord <= (64u << 10), "img_ord が JIT_AUX_IMG_ORD を超えた");
+	img = (struct img *)(void *)(jit_aux + JIT_AUX_IMG);
+	img_ord = (struct img_ord_ent *)(void *)(jit_aux + JIT_AUX_IMG_ORD);
 	img_cellm = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 0, IMG_N * IMG_GAP, NULL); /* コミットは席を取る時に 4 KB ずつ */
 	img_cells = img_cellm ? MapViewOfFileEx(img_cellm, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0, jit_base + IMG_CELL_AT) : NULL;
 	if (!img_cells) {
+		img = NULL;
+		img_ord = NULL;
 		UnmapViewOfFile(v);
 		return 0;
 	}
@@ -1085,15 +1289,29 @@ static int img_bind(u64 va, const u8 *uuid, u64 hash)
 	if (!x || (hash && x->hash != hash))
 		return 0;
 	int got = -1;
-	const int k0 = x->mb < 250 ? IMG_BIG : 0, k1 = x->mb < 250 ? IMG_N : IMG_BIG;
+	const int small = x->mb < 250;
+	const int k0 = small ? IMG_BIG : 0, k1 = small ? IMG_N : IMG_BIG;
 	AcquireSRWLockExclusive(&img_lock);
-	for (int k = 0; k < img_hi && got < 0; k++) /* 前のプロセスの残した同じ物 */
+	for (int k = 0; k < img_hi && got < 0; k++) { /* 前のプロセスの残した同じ物 */
+		if (k == img_big_hi && k < IMG_BIG) {
+			k = IMG_BIG - 1;
+			continue;
+		}
 		if (!img[k].va && img[k].v && !memcmp(img[k].uuid, uuid, 16))
 			got = k;
-	for (int k = k0; k < k1 && got < 0; k++)
+	}
+	const int kh = small ? img_sm_hi : img_big_hi;
+	for (int k = k0; k < kh && got < 0; k++)
 		if (!img[k].va && !img[k].v)
 			got = k;
-	for (int k = k0; k < k1 && got < 0; k++)
+	if (got < 0 && kh < k1 && img_slot_ensure(kh)) {
+		got = kh;
+		if (small)
+			img_sm_hi = kh + 1;
+		else
+			img_big_hi = kh + 1;
+	}
+	for (int k = k0; k < kh && got < 0; k++)
 		if (!img[k].va)
 			got = k;
 	if (got >= 0 && !VirtualAlloc(img_cells + (size_t)got * IMG_GAP, 4096, MEM_COMMIT, PAGE_READWRITE))
@@ -1121,16 +1339,16 @@ int a64_img_note(u64 va)
 {
 	if (!img_init() || !va || (va & 0xfff))
 		return 0;
-	static _Alignas(64) u8 buf[IMG_HDR_MAX];
-	static SRWLOCK lk = SRWLOCK_INIT;
 	u32 w[8];
 	memcpy(w, (const void *)(uintptr_t)va, sizeof w); /* mach_header_64: magic、cputype、subtype、filetype、ncmds、sizeofcmds */
 	if (w[0] != 0xfeedfacfu || w[1] != 0x0100000cu || w[5] > IMG_HDR_MAX - 32) /* 種類は問わない (iOS シミュレーターの dyld_sim は MH_DYLINKER) */
 		return 0;
 	const u32 n = (32 + w[5]) & ~7u;
-	for (u32 k = 0; k < n; k += 4096) /* 錠の外でフォルトを済ませる */
+	for (u32 k = 0; k < n; k += 4096) /* フォルトを済ませる */
 		(void)*(const volatile u8 *)(uintptr_t)(va + k);
-	AcquireSRWLockExclusive(&lk);
+	u8 *buf = malloc(n);
+	if (!buf)
+		return 0;
 	memcpy(buf, (const void *)(uintptr_t)va, n);
 	const u64 h = hash64(buf, n);
 	u8 uuid[16];
@@ -1147,18 +1365,23 @@ int a64_img_note(u64 va)
 		}
 		o += lc[1];
 	}
-	ReleaseSRWLockExclusive(&lk);
+	free(buf);
 	return have && img_bind(va, uuid, h);
 }
 /* fork: 親の席の一覧を書き出し (n 個まで。書いた数)、子で同じ席を取る (親が確かめた物なので、見出しはもう見ない) */
 u32 a64_img_export(struct a64_imgref *out, u32 n)
 {
 	u32 k = 0;
-	for (int i = 0; img_live && i < img_hi && k < n; i++)
+	for (int i = 0; img_live && i < img_hi && k < n; i++) {
+		if (i == img_big_hi && i < IMG_BIG) {
+			i = IMG_BIG - 1;
+			continue;
+		}
 		if (img[i].on && img[i].v) { /* 走らせた物だけ (子はたいてい、すぐに exec する) */
 			out[k].va = img[i].va;
 			memcpy(out[k++].uuid, img[i].uuid, 16);
 		}
+	}
 	return k;
 }
 void a64_img_import(const struct a64_imgref *in, u32 n)
@@ -1173,6 +1396,10 @@ void a64_img_reset(void)
 {
 	int keep = 0, top = 0;
 	for (int k = 0; k < img_hi; k++) {
+		if (k == img_big_hi && k < IMG_BIG) {
+			k = IMG_BIG - 1;
+			continue;
+		}
 		img[k].on = 0;
 		img[k].va = 0;
 		if (img[k].v && ++keep > IMG_KEEP)
@@ -1190,6 +1417,7 @@ static void img_off(struct img *g)
 {
 	AcquireSRWLockExclusive(&img_lock);
 	if (g->on) {
+		jc2_clear();
 		__atomic_store_n(&g->on, 0, __ATOMIC_RELEASE);
 		img_order();
 		InterlockedDecrement(&img_live);
@@ -1219,15 +1447,23 @@ static int img_has_page(u64 base)
 }
 static int img_loc(const u8 *rip, struct jloc *out)
 {
+	if (!img)
+		return 0;
 	const u64 d = (u64)(uintptr_t)rip - (u64)(uintptr_t)jit_base;
 	const u64 k = d - IMG_AT < (u64)IMG_BIG * IMG_STEP ? (d - IMG_AT) / IMG_STEP : d - IMG_SAT < (u64)IMG_SMALL * IMG_SSTEP ? IMG_BIG + (d - IMG_SAT) / IMG_SSTEP : IMG_N;
-	const struct img *g = &img[k < IMG_N ? k : 0];
-	return k < IMG_N && g->v && g->va && dm_loc_in(g->v, g->va, g->clo, g->chi, g->rev, g->nrev, rip, out);
+	if (k >= IMG_N || !img_slot_used((int)k))
+		return 0;
+	const struct img *g = &img[k];
+	return g->v && g->va && dm_loc_in(g->v, g->va, g->clo, g->chi, g->rev, g->nrev, rip, out);
 }
 static int img_inval(u64 lo, u64 hi)
 {
 	int hit = 0;
 	for (int k = 0; img_live && k < img_hi; k++) {
+		if (k == img_big_hi && k < IMG_BIG) {
+			k = IMG_BIG - 1;
+			continue;
+		}
 		struct img *g = &img[k];
 		if (!g->on || hi <= g->va || lo >= g->va + g->len)
 			continue;
@@ -1392,6 +1628,108 @@ int a64_dmap_inval(u64 lo, u64 hi)
 				}
 		}
 	}
+	if (hit)
+		jc2_clear();
+	return hit;
+}
+/*
+ * ページ pg の塊の、全部の入口と BL / BLR から戻る所を hlt にする (2026-12-25)。先に変換したファイルの中の直の分岐は、外せる形になっていないので、
+ * 飛び先の側で止める。踏むと a64_jit_priv が S_miss へ渡し、今の中身を変換して走る。ビューは書き込みで写しになる形に変える (このプロセスだけ)。
+ * ループ昇格の区間 (レジスタが入れ替わっている) の中の入口は、外からは飛んでこないので触らない
+ */
+static int dm_kill(const u8 *v, u32 npages, const u32 *index, u64 pg)
+{
+	if (pg >= npages || !index[pg])
+		return 1; /* このページのコードは無い */
+	const u64 coff = (u64)index[pg] << 6;
+	const struct dmchunk *c = (const struct dmchunk *)(const void *)(v + coff);
+	u8 *code = (u8 *)(uintptr_t)(v + coff + c->code_off);
+	const u64 a = (u64)(uintptr_t)code & ~0xfffull, b = ((u64)(uintptr_t)code + c->code_size + 0xfff) & ~0xfffull;
+	for (u64 p = a; p < b;) {
+		MEMORY_BASIC_INFORMATION mi;
+		if (!VirtualQuery((const void *)(uintptr_t)p, &mi, sizeof mi) || (mi.State != MEM_COMMIT && !a64_view_fault(p)))
+			return 0;
+		if (mi.State != MEM_COMMIT)
+			continue; /* まだ写していなかった区画: 写したので、見直す */
+		const u64 e0 = (u64)(uintptr_t)mi.BaseAddress + mi.RegionSize, e = e0 < b ? e0 : b;
+		DWORD old;
+		if (!(mi.Protect & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) && !VirtualProtect((void *)(uintptr_t)p, (SIZE_T)(e - p), PAGE_EXECUTE_WRITECOPY, &old))
+			return 0;
+		p = e;
+	}
+	dm_patched = 1;
+	const u8 *q = (const u8 *)(c + 1);
+	for (u32 k = 0; k < c->nblk; k++) {
+		const struct dmblk *db = (const struct dmblk *)(const void *)q;
+		const u8 *ent = dmblk_ent(db);
+		const struct jpromo *pr = dmblk_promo(db);
+		struct jmit mp = {(u8 *)(uintptr_t)dmblk_map(db), 0};
+		u8 *host = code + db->host;
+		for (u32 i = 0, off = 0; i < db->n; i++) {
+			u32 form, in = 0;
+			const u32 len = jmap_get(&mp, &form);
+			for (u32 m = 0; m < dmblk_npromo(db); m++)
+				in |= off >= pr[m].lo && off < pr[m].hi;
+			if ((ent[i >> 3] >> (i & 7) & 1) && !in)
+				__atomic_store_n(host + off, JLAND_DEAD, __ATOMIC_SEQ_CST);
+			off += len;
+			if (JMAP_ISCALL(form))
+				__atomic_store_n(host + off - 1, JLAND_DEAD, __ATOMIC_SEQ_CST);
+		}
+		q += dmblk_size(db);
+	}
+	return 1;
+}
+/*
+ * [lo, hi) のコードの中身が書き換わった。先に変換した物のうち、そのページだけを使わなくする。できない所は a64_dmap_inval (その物を丸ごと使わない)。
+ * 1: どれかに当たった (飛び先の控えを消すこと)
+ */
+int a64_dmap_patch(u64 lo, u64 hi)
+{
+	static SRWLOCK lk = SRWLOCK_INIT;
+	if (hi - lo > 64 * 4096)
+		return a64_dmap_inval(lo, hi);
+	int hit = 0;
+	AcquireSRWLockExclusive(&lk);
+	for (u64 p = lo; p < hi; p += 4096) {
+		int ok = 1, mine = 0;
+		if (dmap_on && dview && !region_gone && dsc_va && p >= dsc_va && (p - dsc_va) >> 12 < dmap_npages && dmap_index[(p - dsc_va) >> 12])
+			mine = 1, ok &= dm_kill(dview, dmap_npages, dmap_index, (p - dsc_va) >> 12);
+		if (bmap_on && bview && bin_va && p >= bin_va && (p - bin_va) >> 12 < bmap_npages && bmap_index[(p - bin_va) >> 12])
+			mine = 1, ok &= dm_kill(bview, bmap_npages, bmap_index, (p - bin_va) >> 12);
+		if (sim_st && p >= sim_va && p - sim_va < (u64)1 << 32) {
+			(void)a64_dmap_find(p); /* 待ちなら、ここで開く */
+			if (sim_st >= 2 && sim_v && (p - sim_va) >> 12 < sim_np && sim_index[(p - sim_va) >> 12])
+				mine = 1, ok &= dm_kill(sim_v, sim_np, sim_index, (p - sim_va) >> 12);
+		}
+		for (int k = 0; k < img_hi; k++) {
+			if (k == img_big_hi && k < IMG_BIG) {
+				k = IMG_BIG - 1;
+				continue;
+			}
+			struct img *g = &img[k];
+			if (!g->va || p < g->va || p >= g->va + g->len)
+				continue;
+			if (!g->v && g->on)
+				(void)a64_dmap_find(p); /* まだ走らせていない: 後から写すと直せないので、今写す */
+			if (g->v && g->index[(p - g->va) >> 12])
+				mine = 1, ok &= dm_kill(g->v, g->npages, g->index, (p - g->va) >> 12);
+		}
+		if (!mine)
+			continue;
+		hit = 1;
+		if (dm_is_dead(p))
+			continue;
+		if (ok && dm_ndead < DM_DEAD_N) {
+			dm_dead[dm_ndead] = p;
+			__atomic_store_n(&dm_ndead, dm_ndead + 1, __ATOMIC_RELEASE);
+		} else {
+			(void)a64_dmap_inval(p, p + 4096);
+		}
+	}
+	if (hit)
+		jc2_clear();
+	ReleaseSRWLockExclusive(&lk);
 	return hit;
 }
 /* ページ base (このプロセスの番地) の塊。中身のハッシュが h のものだけ。jit_lock の中で */
@@ -1530,8 +1868,7 @@ static int by_count(const void *a, const void *b)
 /* 使ったプロセスの多い順に。同じ数なら、先に一覧に入ったもの (起動で先に触るもの) から */
 int a64_aot_preload(void)
 {
-	static u64 key[HOT_N];
-	if (!view || !hot || hot_at || a64_hot_state == 2)
+	if (region_gone || !view || !hot || hot_at || a64_hot_state == 2)
 		return 0;
 	u64 va = hot->va, lo = ~0ull, hi = 0;
 	LONG n = hot->n, gen = hot->gen;
@@ -1552,6 +1889,9 @@ int a64_aot_preload(void)
 		return 0;
 	}
 	if (n <= 0)
+		return 0;
+	u64 *key = malloc((size_t)n * sizeof *key);
+	if (!key)
 		return 0;
 	AcquireSRWLockExclusive(&jit_lock);
 	for (LONG i = 0; i < n; i++) {
@@ -1590,6 +1930,7 @@ int a64_aot_preload(void)
 		InterlockedExchange(&a64_hot_state, 1);
 	}
 	ReleaseSRWLockExclusive(&jit_lock);
+	free(key);
 	return got;
 }
 /* 新しく作った ydkproc で。HOT_SAMPLE 個に 1 個は数える係にして、何も入れない */
@@ -1602,8 +1943,15 @@ void a64_aot_warm(void)
 }
 void a64_dmap_jc_save(const struct a64_jthr *j)
 {
-	if (!j || !dmap_dsc_active() || !dview || !dsc_va || !dmap_npages)
+	if (!j || j->jc_decom || !jit_aux || !dmap_dsc_active() || !dview || !dsc_va || !dmap_npages)
 		return;
+	if (!saved_dsc_jc) {
+		_Static_assert(A64_JC_N * sizeof *saved_dsc_jc <= (64u << 10), "saved_dsc_jc が JIT_AUX_SAVED_JC を超えた");
+		saved_dsc_jc = VirtualAlloc(jit_aux + JIT_AUX_SAVED_JC, A64_JC_N * sizeof *saved_dsc_jc, MEM_COMMIT, PAGE_READWRITE);
+		if (!saved_dsc_jc)
+			return;
+		saved_dsc_jc_ok = 0;
+	}
 	const u64 dlo = dsc_va, dhi = dsc_va + ((u64)dmap_npages << 12);
 	if (!saved_dsc_jc_ok || saved_dsc_jc_va != dlo) {
 		for (int k = 0; k < A64_JC_N; k++) {
@@ -1623,12 +1971,13 @@ void a64_dmap_jc_save(const struct a64_jthr *j)
 }
 void a64_dmap_jc_restore(struct a64_jthr *j)
 {
-	if (!j || !saved_dsc_jc_ok || !dmap_dsc_active())
+	if (!j || !saved_dsc_jc || !saved_dsc_jc_ok || !dmap_dsc_active())
 		return;
 	if (a64_hot_state == 1)
 		a64_hot_check();
 	if (a64_hot_state != 2 || saved_dsc_jc_va != dsc_va)
 		return;
+	a64_jc_ensure(j);
 	for (int k = 0; k < A64_JC_N; k++) {
 		const u64 pc = saved_dsc_jc[k].pc;
 		if (pc > 1 && j->jc[k].pc <= 1) {
@@ -1636,6 +1985,10 @@ void a64_dmap_jc_restore(struct a64_jthr *j)
 			__atomic_store_n(&j->jc[k].pc, pc, __ATOMIC_RELEASE);
 		}
 	}
+	/* 復元し終えたらすぐ返す (走っているプロセスに 64 KB を残さない。予約は jit_aux の中に残る) */
+	VirtualFree(saved_dsc_jc, A64_JC_N * sizeof *saved_dsc_jc, MEM_DECOMMIT);
+	saved_dsc_jc = NULL;
+	saved_dsc_jc_ok = 0;
 }
 
 int a64_aot_recycle(void)
@@ -1643,11 +1996,15 @@ int a64_aot_recycle(void)
 	/* ファイルがビューより伸び、後ろに足せない: 新しい変換が見えないので、使い回さずに作り直す (64 MB ごと) */
 	if (view && !view_resv && HEAD->used > view_size)
 		return 0;
+	if (dm_patched || dm_ndead) /* デバッガーなどがビューを書き換えた */
+		return 0;
 	int keep = !hot_at || (!hot_old && hot->va == hot_va && !memcmp(hot->uuid, hot_uuid, 16) && (u32)(hot->gen - hot_gen) < HOT_STALE);
 	region_va = 0;
 	region_gone = 0;
 	a64_img_reset();
 	sim_st = 0;
+	jc2_clear();
+	jc2_cnt = 0;
 	if (dmap_on)
 		__atomic_store_n(&dmap_dead, 0, __ATOMIC_RELEASE);
 	if (bmap_on) {
@@ -1666,6 +2023,39 @@ int a64_aot_recycle(void)
 	a64_jit_mark();
 	return 1;
 }
+void a64_aot_trim(void)
+{
+	/* jc2 (512 KB) を解放: 再び熱くなれば JC2_AFTER 回で再確保される */
+	struct jc2 *t = jc2;
+	if (t) {
+		InterlockedIncrement(&jc2_gen);
+		__atomic_store_n(&jc2, NULL, __ATOMIC_SEQ_CST);
+		VirtualFree(t, 0, MEM_RELEASE);
+	}
+	InterlockedExchange(&jc2_cnt, 0);
+	/* saved_dsc_jc (64 KB) が残っていれば decommit */
+	if (saved_dsc_jc) {
+		VirtualFree(saved_dsc_jc, A64_JC_N * sizeof *saved_dsc_jc, MEM_DECOMMIT);
+		saved_dsc_jc = NULL;
+		saved_dsc_jc_ok = 0;
+	}
+	/* デバッガーがビューを書き換えていなければ、img ビューと遅延 2 MB ビューを外す (次に触れば再マップされる) */
+	if (!dm_patched) {
+		if (img) {
+			AcquireSRWLockExclusive(&img_lock);
+			for (int k = 0; k < img_hi; k++) {
+				if (k == img_big_hi && k < IMG_BIG) {
+					k = IMG_BIG - 1;
+					continue;
+				}
+				if (img[k].v)
+					img_unview(&img[k]);
+			}
+			ReleaseSRWLockExclusive(&img_lock);
+		}
+		lz_trim_all();
+	}
+}
 
 static int is_cache(u64 va, const u8 *uuid)
 {
@@ -1676,6 +2066,10 @@ static int is_cache(u64 va, const u8 *uuid)
 }
 void a64_hot_check(void)
 {
+	if (region_gone) {
+		InterlockedExchange(&a64_hot_state, 2);
+		return;
+	}
 	if (!hot_va) {
 		if (!dmap_on || !dsc_va)
 			return;
@@ -1704,7 +2098,7 @@ void a64_dsc_probe(u64 pc)
 {
 	u8 uuid[16];
 	u64 va = hot ? hot->va : 0;
-	if (!va || pc - va >= REGION_LEN)
+	if (region_gone || !va || pc - va >= REGION_LEN)
 		return;
 	memcpy(uuid, hot->uuid, 16);
 	if (InterlockedCompareExchange(&a64_dsc_state, 0, 1) == 1 && is_cache(va, uuid))
@@ -1861,7 +2255,9 @@ static int link_pack(const struct jblk *b, u64 base, u8 *out)
 {
 	i64 dict[LINK_DICT];
 	u32 nd = 0, prev = 0;
+	u8 tmp[16];
 	u8 *q = out;
+	int total = 0;
 	for (u32 m = 0; m < b->nstub; m++) {
 		const struct jlink *l = &b->link[m];
 		const i64 t = (i64)(l->target - base);
@@ -1869,21 +2265,25 @@ static int link_pack(const struct jblk *b, u64 base, u8 *out)
 		if (l->site < 1 || l->site + 4 > b->size || jlink_is_call(b->host, l->site) || l->stub != b->size - JSTUB * (b->nstub - m) || (m && l->site <= prev) || (t & 3) ||
 		    t >= ((i64)1 << 30) || t < -((i64)1 << 30))
 			return -1;
-		q = uv_put(q, l->site - prev);
+		u8 *p = out ? q : tmp;
+		u8 *e = uv_put(p, l->site - prev);
 		prev = l->site;
 		u32 d = 0;
 		while (d < nd && dict[d] != t)
 			d++;
 		if (d < nd) {
-			q = uv_put(q, d << 1 | 1);
-			continue;
+			e = uv_put(e, d << 1 | 1);
+		} else {
+			const i32 w = (i32)(t / 4);
+			e = uv_put(e, (((u32)w << 1) ^ (u32)(w >> 31)) << 1);
+			if (nd < LINK_DICT)
+				dict[nd++] = t;
 		}
-		const i32 w = (i32)(t / 4);
-		q = uv_put(q, (((u32)w << 1) ^ (u32)(w >> 31)) << 1);
-		if (nd < LINK_DICT)
-			dict[nd++] = t;
+		total += (int)(e - p);
+		if (out)
+			q = e;
 	}
-	return (int)(q - out);
+	return total;
 }
 /* ページの入口が、ファイルの塊に全部あるか */
 static int covered(const struct ents *e, const struct chunk *c)
@@ -1918,10 +2318,9 @@ static u32 pack(const struct jpage *pg, const struct ents *mine, const struct ch
 	for (const struct jblk *b = pg->first; b; b = b->page_next) {
 		if (b->dead)
 			continue;
-		static u8 ls[8 * 4096]; /* jit_lock の中 */
 		if (b->size >= JBLK_MAX || b->nlink > 4096)
 			return 0; /* 帳簿の欄に入らない (作る所で JBLK_MAX を超えないようにしてあるので、無いはず) */
-		const int lb = link_pack(b, pg->base, ls);
+		const int lb = link_pack(b, pg->base, NULL);
 		if (lb < 0 || lb > 0xffff || !call_pack(b, pg->base, NULL))
 			return 0;
 		struct cblk h = {.idx = (u16)(b->npromo << 10), .n = b->n, .nmap = b->nmap, .nrel = b->nrel, .nlinkb = (u16)lb};
@@ -2128,7 +2527,7 @@ int a64_aot_open(const char *path, uint64_t limit)
 			LARGE_INTEGER z = {.QuadPart = 0};
 			SetFilePointerEx(fh, z, NULL, FILE_BEGIN);
 			if (!SetEndOfFile(fh)) { /* 空にすれば、伸ばした所は 0 */
-				static u8 zero[65536];
+				static const u8 zero[65536];
 				for (u64 at = 0; at < DATA_OFF; at += sizeof zero)
 					wr(at, zero, sizeof zero);
 			}
