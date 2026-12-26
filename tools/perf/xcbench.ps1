@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # Xcode の clang、swift-frontend、ld の速さを、macOS を起こさずに小さな環境 (tests\a64\dyn.ps1) で測る (2026-12-25)。
 #   pwsh -File tools\perf\xcbench.ps1 [-BuildDir build\ub-sim] [-Tag xc] [-Only clang,swift,ld,par] [-Rounds 5] [-Stat] [-Prof <フォルダ>] [-Set 'K=V;K2=-']
 # 要るもの (どれも 27.3 のゲストのイメージから取り出した物。取り出し方は internal\todo\decisions-2026-12-25.md):

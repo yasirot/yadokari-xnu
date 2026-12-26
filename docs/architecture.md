@@ -1,8 +1,11 @@
 # yadokari-xnu のアーキテクチャ
 
 yadokari-xnu は、本物の Intel の Mac で CPU、ファームウェア、装置が受け持つ所を、Windows のプロセス、スレッド、ファイル、
-窓で置き換えて、XNU と macOS 26 (x86_64) を動かす。ハイパーバイザーも CPU のエミュレーターも、Windows のカーネルの
-ドライバーも使わない。
+窓で置き換えて、XNU と macOS 26 (x86_64) を動かす。ハイパーバイザーも、Windows のカーネルのドライバーも使わない。
+
+Apple Silicon 専用の macOS 27 (arm64e、試験中) も動かす。カーネルは同じ x86_64 の XNU で、arm64e のプログラムだけを x86_64 の
+命令に変換する。下の説明は、断りが無ければ x86_64 の macOS 26 のもので、違う所は
+[ARM64 と macOS 27](#arm64-と-macos-27-試験中) にまとめた。
 
 ```
 Windows (ふつうのユーザーモード)
@@ -17,14 +20,16 @@ Windows (ふつうのユーザーモード)
  └─ ...
 ```
 
-macOS のユーザーのプロセスは、1 つずつ Windows のプロセス ydkproc.exe の中で、ホストの CPU がそのまま実行する。
-syscall とページフォルトは ydkd-xnu に渡り、XNU が本物の x86 と同じコードで処理する。WSL2 は XNU のビルドだけに使い、
-動かす時には使わない。
+macOS のユーザーのプロセスは、1 つずつ Windows のプロセス ydkproc.exe の中で動く。x86_64 のコードはホストの CPU がそのまま
+実行し、arm64 のコードは ydkproc の中の変換器が x86_64 に変換して実行する。syscall とページフォルトは ydkd-xnu に渡り、XNU が
+本物の x86 と同じコードで処理する。WSL2 は XNU のビルドだけに使い、動かす時には使わない。
 
 ## ランチャー (ydkmac.exe)
 
 - `build\ydkmac.exe` は、引数なしなら GUI、引数ありならコマンド (`start`、`stop`、`status`、`--print-args`) として動く。
   コンソール版の `build\ydkmac-cli.exe` は同じソース (`src/launcher`) から作る
+- GUI は Win32 の API だけで作っている (`ydkmac_gui.c`)。新規インストールと、先に変換したファイルの作成もここから行う
+  (`ydkmac_install.c`、`ydkmac_wizard.c`)
 - boot.efi の役をする。ディスクのイメージ (APFS) を自前のコード (`src/launcher/apfs.c`) で読み、封印した System の
   ボリューム、ボリュームのグループ、スナップショットと、Cryptex の root hash と manifest を取り出す。そこから起動の引数、
   kext の置き場、装置の引数を組み立てて、ydkd-xnu.exe を直に起こす
@@ -59,7 +64,7 @@ syscall とページフォルトは ydkd-xnu に渡り、XNU が本物の x86 �
 - `src/xnu-arch` は、XNU の x86_64 の機種依存の部分のうち、ユーザーモードでは動かない所 (コンテキストの切り替え、時計、
   copyio、マルチプロセッサの処理など) を置き換える。XNU と同じ flag でコンパイルし、元のオブジェクトと差し替えてリンク
   する (`tools/wsl/xnu-arch-build.sh`)
-- arch 層の中で済まない変更は、番号を付けたパッチにして `patches/xnu` に置いている (今 31 個)。`tools/wsl/xnu-tree.sh` が
+- arch 層の中で済まない変更は、番号を付けたパッチにして `patches/xnu` に置いている (2026-12-26 の時点で 61 個)。`tools/wsl/xnu-tree.sh` が
   `XNU_TAG` の版に番号の順で当てる。どのパッチも、なぜ arch 層の中で済ませられないかを頭に書いている。パッチは
   APSL 2.0 (`patches/xnu/README.md`)
 - XNU には、カーネルの番地の上位のビットを読んで判断するコードがある。ユーザーモードのプロセスには本物のカーネルの番地
@@ -103,6 +108,7 @@ ydkd-xnu が XNU の page table に合わせて物理メモリのセクション
 書き換えはページキャッシュの上でするが、ファイルとして読み書きするものには元の中身を見せる。ydkd-xnu が書き換えた所の元のバイトを
 物理ページごとに覚え、`read` / `write` の写し (パッチ 0046) と、ディスクへの書き出し (ydkdisk の kext の中継のバッファ) で元に戻す。
 ページが解放されると控えは無効になる。ファイルを `mmap` で読むものには、今も書き換えた後の中身が見える。
+
 ## トラップの受け方
 
 ydkproc のスレッドで syscall (書き換えた命令)、ページフォルト、そのほかの例外が起きると、そのスレッドのレジスタを
@@ -119,6 +125,9 @@ ydkd-xnu と共有するメモリの枠に書いて知らせる。XNU の CPU �
 ランチャーはデバッガーの口を使う (`YDK_TRAP=debug`)。ゲストのデバッガーのブレークポイントの扱いと、CoreFP の
 debug register は、デバッガーの口にしか無い。ゲストのデバッガー (debugserver) が立てた trap flag の #DB は、T_DEBUG として
 XNU に渡す。
+
+arm64 のプロセスは、いつも VEH で受ける。変換したコードはゲストのスタックではなくホストのスタックで走るので、上の red zone の
+問題が起きない。
 
 ## kext
 
@@ -142,11 +151,93 @@ XNU に渡す。
 | ydkpci | GPU の装置 (reims-graphics、PCI 1234:5247) を、IOPCIFamily の上の偽の bridge と nub として見せる。ReimsGraphics.kext がここに付く |
 | ydkaksdeps | KDK の AppleKeyStore.kext などが依存する AMFI と AppleUSBTDM と同じ bundle id の library kext (署名の確かめはしない)。KDK の AMFI をロードする時は AppleUSBTDM の分だけを渡す |
 
+## ARM64 と macOS 27 (試験中)
+
+`--a64` を付けて起こすと、arm64e のプログラムも動かせる。どれを arm64 で動かすかは、起動の引数 `ydk_a64_ok` で決める。
+ランチャーと起動のスクリプトは、次の 3 つから選ぶ。
+
+| 形 | arm64 で動くもの |
+|---|---|
+| macOS 26、アプリのみ ARM64 | 利用者の開くアプリ (ミュージックと TV は除く)。launchd、デーモン、WindowServer は x86_64 |
+| macOS 26、フル ARM64 | 上のアプリに加えて、launchd、デーモン、WindowServer と利用者のエージェント |
+| macOS 27 | ユーザーランドの全部 (x86_64 のコードが入っていない) |
+
+XNU が arm64 の実行ファイルを受け付け、arm64 用の commpage と共有キャッシュの場所を用意する所は、`patches/xnu` の 0047 から後の
+パッチと、arch 層の `a64_ydk.c`、`user_ydk.c` にある。多くは起動の引数 `ydk_a64=1` の時だけ働く。
+
+### 変換器 (src/a64)
+
+- インタプリタ、JIT、AOT (先に変換したファイル) の 3 つがある。動作の基準はインタプリタで、JIT の変換しない命令もインタプリタが
+  1 つずつ実行する。試験では、同じ命令の列を両方に通して結果を比べる
+- ゲストの番地をホストの番地と同じにしているので、ロードとストアの多くは x86 の命令 1 つで済む。コードのページはデータとして
+  読むだけなので、x86_64 のような書き換えは要らない
+- よく使うゲストのレジスタは、いつも同じホストのレジスタに置く。`BL` と `RET` は x86 の `call` と `ret` にして、CPU の戻り先の
+  予測を使う
+- ポインタの署名 (PAC) は、付けも確かめもせずに値をそのまま通す。ポインタの書き換えは見つけられない
+- XNU からは、arm64 のスレッドも x86_64 のスレッドに見える。`svc` の時に、ydkproc が引数を x86_64 の syscall の形に写して渡す。
+  シグナルの枠と `thread_get_state` は arm64 の形に直す
+- CPU は Apple M1 と名乗り、機能も M1 の範囲だけを見せる
+- `mach_absolute_time` は x86_64 のプロセスと同じナノ秒の値を返す。Apple Silicon の 24 MHz を決め打ちしているライブラリは、
+  表 (`tbfix.h`) を引いてプロセスの写しの上で直す。直すのは元の中身が表と合う時だけなので、中身の変わった版の macOS では表を足す
+  必要がある
+
+### 先に変換したファイル (AOT)
+
+- `a64aot.exe` が、共有キャッシュと dyld を先に変換してファイル (`.dmaot`) にする。`tools/a64/disk-aot.ps1` は、ディスクの中の
+  プログラム、Xcode、iOS シミュレーターの分も作る。ydkproc はこのファイルを実行できる形で直に写すので、変換したコードを全部の
+  プロセスで 1 つ共有できる
+- 使う前に、Mach-O か共有キャッシュの UUID、変換器の版、CPU の機能が合うかを見る。プログラムとライブラリの分は、Mach-O の
+  見出しのハッシュも比べる。合わなければ使わず、実行中に JIT で変換する
+- ファイルの無いコードは JIT が変換し、別のファイル (`a64.aot`。IPSW から作ったディスクでは `jit.aot`) に足していく。こちらは 4 KB のページの中身を
+  鍵にする。JavaScript のように実行中に作られるコードも JIT が受ける
+
+### arm64e の kext (a64k)
+
+27 の Sandbox のように arm64e しか無い kext も、x86_64 のカーネルに読み込める。
+
+- `tools/a64kext.py` が、arm64e の kext を x86_64 の kext の外枠に包む。XNU からはふつうの x86_64 の kext に見えるので、依存の解決や
+  IOKit のマッチングは今までの仕組みで済む
+- 中の arm64 のコードは、カーネルの中に入れたインタプリタ (`src/xnu-arch/a64k_interp.c`) が実行する。`--aot` を付けて包むと、先に
+  x86_64 に訳したコードを使う。浮動小数点と NEON の計算は ydkd-xnu に頼む
+- IOKit の C++ のクラスは、x86_64 と arm64 で vtable の並びが違う。kext が vtable のポインタを署名し、確かめる命令の所で、2 つの
+  並びを入れ替える
+- arm64 の WindowServer は IOFramebuffer を使わないので、画面には arm64e の IOMobileGraphicsFamily と IOAVFamily、
+  ReimsGraphics をこの形で読み込む
+
+### macOS 27 のディスク
+
+Intel 用のインストーラーが無いので、Apple Silicon の Mac 用の IPSW から、起動できる APFS のディスクを作る。ランチャーのウィザードと、
+`tools/aea` のツール (1 は `ipsw-fetch.py`、2 から後は `ipsw-mkdisk.ps1`) が同じ作業をする。
+
+1. IPSW から、OS と Cryptex のイメージだけを取り出して復号する
+2. OS のイメージを GPT のディスクに包み、共有キャッシュと dyld をホストのフォルダ `arm64` に取り出す
+3. Recovery を起こして、Data などのボリュームを作り、Preboot に Cryptex を置く
+4. ホストの側で、System と Data を 1 つのボリュームグループに結ぶ
+5. もう 1 度 Recovery を起こして、起動に使うスナップショットを作る
+
+### カーネルは 26、ユーザーランドは 27
+
+XNU は macOS 26 の版なので、27 のユーザーランドと合わない所を埋めている。
+
+- 27 で増えたシステムコールは 8 つある。このうち `pipe2` と `dup3` だけに答える (パッチ 0065)
+- 本物の AMFI、Sandbox、Quarantine を使う時、Sandbox は 27.3 の arm64e のもの (a64k)、AMFI と Quarantine は 26 の x86_64 のものを
+  読み込む。26 の Sandbox は、27 の Sandbox の profile を EINVAL で断る
+- 27 の amfid が返すコード署名の答えは、26 の AMFI が読む形より長い。arch 層が 26 の形に詰めて渡す (`amfi_ydk.c`)
+- 27.3 の EndpointSecurity (x86_64) と FairPlayIOKit (arm64e) も読み込める。FairPlayIOKit が探す AES の装置
+  (IOAESAccelerator) は、arch 層がソフトウェアで代わりをする (`aesaccel_ydk.cpp`)。鍵は機種の情報から計算したもので、本物の Mac の
+  ハードウェアの鍵は扱わない
+- Secure Enclave は無い。`seputil` がカーネルの乱数に種を足す時だけ、あるように答える (`sep_ydk.cpp`、パッチ 0066)
+- arm64 のライブラリが読むデバイスツリーの節 (`/product` など) を足す (`devtree.c`)
+
 ## 守りの仕組み (本物の Mac と違う所)
 
 - AMFI (コード署名の確かめ)、Sandbox、Quarantine は、既定で KDK の Apple の kext をロードする。ロードしない形
-  (Recovery とインストールの段、ランチャーで外した時) では、arch 層の代役 (`src/xnu-arch/macf_ydk.c`) が、どのコードにも
-  署名済みの flag を付けるだけで何も止めない
+  では、arch 層の代役 (`src/xnu-arch/macf_ydk.c`) が、どのコードにも署名済みの flag を付けるだけで何も止めない。ロードしないのは
+  次の時である
+  - Recovery とインストールの段
+  - ランチャーで外した時
+  - kext が置き場に無い時
+  - GPU を使うのに、NVRAM に AMFITrustedKeys が無い時
 - こちらで作った GPU の bundle は、こちらの鍵 (`tools/mkamfikey.sh`) で署名し、その鍵を NVRAM の AMFITrustedKeys に置いて
   本物の AMFI に通してもらう
 - 本物の Sandbox が断る所を 1 つだけ通す。WebKit の GPU プロセスの Sandbox は GPU の bundle を実行の形で写すのを許さないので、
@@ -159,6 +250,16 @@ XNU に渡す。
 - ホストが Hyper-V の上で動くと CPU の VMM の bit が立ち、ゲストは自分を仮想マシンと見る。インストールと更新はこれに頼る。
   Apple Account の process にだけ VMM の flag を隠す (パッチ 0035)
 - カーネルの os_log は logd に届かない (Sandbox の違反の報告は `sudo dmesg` で読める)
+- ARM64 では、ホストのフォルダから渡す arm64e の共有キャッシュ (`dyld_shared_cache_arm64e*`) の署名を、AMFI に渡さずに受け付ける
+  (パッチ 0057)。このファイルはカーネルの trust cache に無いためである。`ydk_a64_dsctrust=0` で AMFI に渡す形に戻る
+- arm64 のプロセスでは、ポインタの署名 (PAC) を確かめない。macOS 27 ではユーザーランドの全部がこの形になる
+- arm64 のプロセスは、ホストに置いた変換済みのファイル (AOT) のコードを実行する。このファイルは、ydkd-xnu と同じ Windows の
+  利用者なら書き換えられる
+- macOS 27 で本物の Sandbox を使う時、`readlink` の確認は働かない。27 の kext は、26 の XNU が呼ぶフックを使わないためである
+- Secure Enclave は無く、FairPlayIOKit に見せる AES の装置はソフトウェアで作ったものである
+  ([カーネルは 26、ユーザーランドは 27](#カーネルは-26ユーザーランドは-27))
+- ARM64 では、iOS シミュレーターが使う push の sandbox サーバーへの接続を、ホストの外へ出さない。ふつうの push のサーバーへの
+  つなぎ直しも、多すぎる分は落とす (`src/ydkd-xnu/pushbrake.h`。環境変数 `YDK_NET_PUSH_BRAKE=0` で切る)
 
 ## リポジトリの中身
 
@@ -166,7 +267,7 @@ XNU に渡す。
 |---|---|
 | src/ydkd-xnu | ydkd-xnu.exe (XNU を読み込むホスト側。真似る装置、GPU、hostFS、クリップボード) |
 | src/ydkproc | ydkproc.exe (macOS のユーザーのプロセスの入れ物) |
-| src/launcher | ランチャー ydkmac.exe と ydkmac-cli.exe (イメージの読み、起動の値の組み立て) |
+| src/launcher | ランチャー ydkmac.exe と ydkmac-cli.exe (イメージの読み、起動の値の組み立て、GUI、macOS 27 の新規インストール) |
 | src/xnu-arch | XNU の arch 層 (ファイルシステム ydkhost、KDK の kext をロードしない時の MAC の方針 macf_ydk.c なども) |
 | src/kexts | 自前の kext |
 | src/core、src/darwin | 共通の部品 (x86 の命令のデコーダー、syscall の書き換え) と、初期の実験 (偽のカーネルで静的な Mach-O を動かす ydkxrun.exe) |
@@ -176,9 +277,10 @@ XNU に渡す。
 | tools/wsl | WSL2 の中のビルドのスクリプト (XNU、arch 層、kext、ユーザーランド、LLVM のパス) |
 | tools/mac | Mac で動かすスクリプト (iig の出力、reims-vgpu のゲストの kext と bundle、GPU の bundle の署名、機種の情報の集め) |
 | tools/reims | reims-vgpu のホストの DLL を作るスクリプト |
-| tools/guest | ゲストに入れるもの (クリップボードの agent の ydkclip) |
+| tools/guest | ゲストに入れるもの (クリップボードの agent の ydkclip と、ホストからゲストの root でコマンドを走らせる診断用の ydkdbg) |
 | tools/aea | Apple Silicon 用の共有キャッシュと macOS 27 の IPSW を取り出し、起動するディスクを作るツール (試験中の ARM64 で使う) |
-| tools/dsc、tools/a64 | 共有キャッシュと、変換したコードを調べるツール |
+| tools/dsc、tools/a64 | 共有キャッシュと、変換したコードを調べるツール。ディスクの中のプログラムを先に変換する disk-aot.ps1 |
+| tools/a64kext.py、tools/a64kaot.py | arm64e の kext を x86_64 の外枠に包むツールと、中のコードを先に訳すツール |
 | tools/play | 起動のスクリプト play.ps1 (Recovery とインストールの段) と、起動の一式の説明 |
 | tools/perf | 速さを測るツール (本物の Mac でも動かして比べる) |
 | tools/userland | busybox と musl を XNU 向けに作るための差分と設定 (試験用) |

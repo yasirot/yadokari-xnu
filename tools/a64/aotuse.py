@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # a64.aot (実行中に溜まった AOT) のページが、arm64e の共有キャッシュのどのライブラリのものかを数える。
 # 鍵はページの中身なので、共有キャッシュの命令のページを全部読み、中身で引き当てる。
 #   python -I tools/a64/aotuse.py <a64.aot> <共有キャッシュのディレクトリ>

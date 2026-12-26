@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 import mmap, struct, sys
 f = open(sys.argv[1], 'rb'); m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
 SLOTS = 1 << 19

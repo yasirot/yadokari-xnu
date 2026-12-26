@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # 共有キャッシュの外のプログラム (Mach-O、arm64) を先に変換して、直接マップのファイル (<根>\v…\dsc\<UUID>.dmaot、kind 3) と一覧 (images.idx) を作る (2026-12-25)。
 #   pwsh -File tools\a64\img-aot.ps1 -Root <AOT の根> -Path <ファイルかフォルダ>... [-Jobs 10] [-MinKB 64]
 # フォルダは下まで見る。Mach-O でないものと x86_64 だけのものは飛ばす。もう同じ物があれば作らない。

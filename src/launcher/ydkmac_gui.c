@@ -1413,6 +1413,12 @@ static void build_controls(void)
 	HWND eLog = add_ctl(L"EDIT", L"", WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, WS_EX_CLIENTEDGE, X, y,
 			    W, 282, ID_ADV_LOG, FONT_MONO, 3);
 	SendMessageW(eLog, EM_SETLIMITTEXT, 0, 0);
+
+	/*
+	 * タブを中の部品より後ろに置く。先に作った方が Z オーダーで上になるので、そのままだとタブの描き直し (見出しの TabCtrl_SetItem など) が
+	 * 中のボタンを塗りつぶす。後ろなら WS_CLIPSIBLINGS が部品の所を避ける
+	 */
+	SetWindowPos(tab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 static void relayout_for_dpi(HWND w, UINT new_dpi, const RECT *suggested)

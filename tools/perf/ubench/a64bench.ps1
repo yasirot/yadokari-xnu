@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # ARM64 のプロセスを起こす速さを、小さな環境 (tests\a64\dyn.ps1) で本物の起動と同じ設定で測る (2026-12-23)。
 #   pwsh -File tools\perf\ubench\a64bench.ps1 [-Os 26|27.3] [-Rounds 4] [-Cmds '/apple/ubench'] [-BuildDir build\ub-dev] [-Set 'K=V;K2=-']
 # dyn.ps1 は ydkd-xnu に --a64= を渡さないので、main.c の --a64 の既定 (影、YDK_IDLE_SHORT_US=250 など) が入らない。ここで同じものを置く。

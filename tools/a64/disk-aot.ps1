@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # 止めてある macOS (arm64) のディスクから、共有キャッシュの外のプログラムとライブラリを取り出し、先に変換して直接マップのファイルを作る (2026-12-25)。
 #   pwsh -File tools\a64\disk-aot.ps1 -Image <target.img> -Root <AOT の根> [-Sets system,xcode,sim] [-Work <一時フォルダ>] [-Keep]
 # system: macOS のプログラム (/usr、/System)。xcode: Xcode.app (場所は -Xcode。無ければ /Applications/Xcode.app と ~/Downloads/Xcode.app を順に探す)

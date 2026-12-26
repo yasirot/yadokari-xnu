@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # AOT のファイル (形は src/a64/aot_file.h) の 1 ページの中身を、部分ごとの大きさに分ける。
 #   python -I tools/a64/aotmeta.py <a64.aot か、共有キャッシュの分の <UUID>.aot>
 # a64.aot ("YA64AOTE") は表から、共有キャッシュの分 ("YA64DSC9") はページの番号の表から塊をたどる。

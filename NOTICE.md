@@ -51,11 +51,19 @@ ydkd-xnu.exe はネットワークのために、MSYS2 (UCRT64) の次の DLL �
 
 ## 利用者が自分で用意するもの
 
-macOS の Recovery のイメージ、KDK (Kernel Debug Kit) の kext (AMFI、Sandbox、Quarantine、IOAudioFamily など)、SMC の鍵、機種の情報。
-ARM64 で使う Apple Silicon 用の共有キャッシュと、macOS 27 の IPSW も同じ (`tools/aea` のツールで、利用者が Apple のサーバーから取る)。
-どれも Apple のもので、このリポジトリには入れず、配らない。macOS そのものは、ゲストの中で動かした Recovery の
-インストーラーが Apple のサーバーから落として入れる。macOS を Apple 以外の機械で動かすことは、macOS の使用許諾の
-外にあたる場合がある。使う人が自分で確かめること。
+- macOS の Recovery のイメージ、SMC の鍵、機種の情報
+- KDK (Kernel Debug Kit) の kext。macOS 26 の KDK の AMFI、Sandbox、Quarantine、IOAudioFamily などと、macOS 27.3 の KDK の Sandbox、
+  EndpointSecurity、FairPlayIOKit
+- ARM64 で使う Apple Silicon 用の共有キャッシュと、macOS 27 の IPSW
+
+どれも Apple のもので、このリポジトリには入れず、配らない。これらから作る、arm64e の kext を包んだもの (`tools/a64kext.py`) と、
+先に変換したファイル (`.dmaot`、`.aot`) も、このリポジトリには入れていない。
+
+macOS 26 は、ゲストの中で動かした Recovery のインストーラーが Apple のサーバーから落として入れる。macOS 27 は、ランチャーか
+`tools/aea` のツールが、IPSW の要る部分を Apple のサーバーから落とす。IPSW の版の一覧だけは、Apple のものではない
+api.ipsw.me に問い合わせる。
+
+macOS を Apple 以外の機械で動かすことは、macOS の使用許諾の外にあたる場合がある。使う人が自分で確かめること。
 
 ## バイナリを配る時に守ること
 
@@ -75,5 +83,5 @@ ARM64 で使う Apple Silicon 用の共有キャッシュと、macOS 27 の IPSW
 
 ## 商標
 
-Apple、Mac、macOS、Metal、Xcode、iPad は Apple Inc. の商標である。yadokari-xnu は個人が独自に作っているプロジェクトで、
-Apple とは関係が無く、Apple が認めたり支えたりしているものではない。
+Apple、Apple Silicon、App Store、FairPlay、iPad、iPhone、Mac、macOS、Metal、Safari、Xcode は Apple Inc. の商標である。
+yadokari-xnu は個人が独自に作っているプロジェクトで、Apple とは関係が無く、Apple が認めたり支えたりしているものではない。

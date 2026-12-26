@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
 # cpuload を SDK なしで作る (MSYS2 の clang と ld64.lld。tools/userland/kextload/build.sh と同じ形)。
 #   bash tools/perf/ubench/build-cpuload.sh [出力]      (既定 build/cpuload/ubench。run-guest.ps1 の -Bin に build/cpuload を渡す)
 # run-guest.ps1 は -Bin の中の「ubench」を /apple/ubench として走らせるので、その名前で置く

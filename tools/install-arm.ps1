@@ -1,4 +1,5 @@
-﻿# アプリを ARM で動かす一式 build\play-a64 を作る (ランチャーの「アプリを ARM で動かす」と、ydkmac-cli の --arm64 が使う。internal/design/arm64.md)。
+﻿# SPDX-License-Identifier: MIT
+# アプリを ARM で動かす一式 build\play-a64 を作る (ランチャーの「アプリを ARM で動かす」と、ydkmac-cli の --arm64 が使う。internal/design/arm64.md)。
 # ふだんの build\play-s3 は読むだけで、変えない。要るもの:
 #   build\ub-dev (-From): xnu.dylib、ydkd-xnu.exe、ydkproc.exe、xnu-kexts (tools/wsl.ps1 xnu-arch-build.sh と tools/build.ps1 が作る)
 #   download\arm64\dyld-<ビルド番号> (-Cache。無ければいちばん新しいもの): arm64e の共有キャッシュ。入れた macOS と同じ版が良い (tools/aea/iaget.py と ridiff_dsc.py で取る)。同じディスクなら固いリンクで置く (場所は増えない)。違うディスクなら写さずに止まる

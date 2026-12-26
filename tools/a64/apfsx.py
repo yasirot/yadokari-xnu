@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """止めてある macOS のディスクのイメージ (APFS) から、フォルダかファイルを Windows のフォルダへ取り出す。読むだけ。
 exp/stage3/apfsr.py の読み手に、節の取り置きと、圧縮したファイル (decmpfs 3、4、7、8、9、11、12) の展開を足したもの。
   python -I tools/a64/apfsx.py IMG VOL PATH OUT [--links] [--macho DIR] [--dmg PATH]

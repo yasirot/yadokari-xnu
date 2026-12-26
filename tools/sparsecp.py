@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """疎なファイル (ディスクのイメージ) を、割り当てのある所だけ写す。先は必ず新しいファイル (あれば断る)。
   python tools/sparsecp.py <元> <先> [--verify]
 --verify: 写した後に、割り当てのある所を元と先の両方から読み直して比べる。

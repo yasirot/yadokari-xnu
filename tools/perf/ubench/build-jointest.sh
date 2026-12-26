@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
 # jointest、fedist、keeptest を SDK なしで作る (build-cpuload.sh と同じ形)。run-guest.ps1 の -Bin に build/<名前> を渡す
 #   bash tools/perf/ubench/build-jointest.sh      (build/<名前>/ubench)
 set -eu
