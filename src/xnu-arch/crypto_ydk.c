@@ -223,3 +223,12 @@ ydk_crypto_register(void)
 	(void)register_crypto_functions(&ydk_crypto);
 	register_and_init_prng(&ydk_kprng_ctx, &ydk_kprng_funcs);
 }
+
+/* 仮想 IOAESAccelerator など C++ 側から安全に呼べる SHA-256 補助 */
+void ydk_sha256_buf(const void *data, size_t len, uint8_t out[32]);
+void
+ydk_sha256_buf(const void *data, size_t len, uint8_t out[32])
+{
+	const struct ccdigest_info *di = ydk_crypto.ccsha256_di != NULL ? ydk_crypto.ccsha256_di : ydk_sha256_select();
+	ydk_digest(di, (unsigned long)len, data, out);
+}

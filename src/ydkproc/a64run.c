@@ -830,10 +830,9 @@ static void tb_fix(int idx, struct a64_cpu *c)
 	memcpy(&unslid, h + moff, 8); /* 1 つ目の mapping の番地 */
 	uint64_t slide = dsc_base - unslid;
 	/* 表はキャッシュの版ごと (UUID で選ぶ)。知らない版は 25G342 の表のまま: 元の中身が合わないので何も書かない */
-	const int v27 = !memcmp(head + 0x58, tb_uuid_26C62, 16);
-	const struct tb_fix *fx = v27 ? tb_fixes_26C62 : tb_fixes;
-	const size_t nf = v27 ? sizeof tb_fixes_26C62 / sizeof *tb_fixes_26C62 : sizeof tb_fixes / sizeof *tb_fixes;
-	tb_apply(idx, c, fx, nf, slide);
+	unsigned nfu = 0;
+	const struct tb_fix *fx = tb_table(head + 0x58, &nfu);
+	tb_apply(idx, c, fx, (size_t)nfu, slide);
 }
 
 /*
@@ -942,11 +941,11 @@ static int is_fast_svc_nr(int64_t n)
 	case -16: case -17: case -18: case -19: case -20: case -21: case -22:
 	case -23: case -24: case -25: case -26: case -27: case -28: case -29:
 	case -33: case -34: case -35: case -36: case -37: case -38: case -39:
-	case -43: case -59: case -60: case -61: case -70: case -72: case -76: case -77:
+	case -43: case -59: case -60: case -61: case -70: case -72: case -76:
 	case -89: case -90: case -91: case -92: case -93: case -94: case -95:
 		return 1;
-	/* 引数 7〜8 の頻出 Mach IPC / 同期 / kevent 系 */
-	case -31: case -32: case -47:
+	/* 引数 7〜8 の頻出 Mach IPC / 同期 / kevent 系 (-77 は previous の 7 引数) */
+	case -31: case -32: case -47: case -77:
 	case 301: case 302: case 303: case 304: case 305: case 306: case 307: case 308:
 	case 369: case 374: case 375: case 461: case 478:
 		return 2;

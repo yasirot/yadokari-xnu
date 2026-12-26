@@ -14,7 +14,7 @@ struct apfs_vol {
 	char name[257];
 	uint16_t role;
 	uint8_t uuid[16], group[16];
-	uint64_t xid, incompat, omap, root, snap_tree;
+	uint64_t xid, incompat, omap, root, snap_tree, sb_paddr, fext;
 	uint32_t root_type, snap_type;
 };
 
@@ -54,5 +54,14 @@ struct apfs_extent {
 int apfs_file_extents(struct apfs *a, uint16_t role, const char *path, struct apfs_extent *out, int max, int *n, uint64_t *size);
 /* 役 role の封印していないボリュームのディレクトリ path の中の名前を全部 fn に渡す。無ければ -1 */
 int apfs_dir(struct apfs *a, uint16_t role, const char *path, void (*fn)(const char *name, void *ctx), void *ctx);
+/* ボリューム番号指定でディレクトリ内の名前を列挙する */
+int apfs_vol_dir(struct apfs *a, int vol_idx, const char *path, void (*fn)(const char *name, void *ctx), void *ctx);
+/*
+ * ボリューム番号指定でファイルを抽出する（大容量ストリーミング対応）。
+ * 透過圧縮 (decmpfs type 8 = LZVN、type 14 = LZBITMAP via zbmdec_exe) にも対応。成功で 0
+ */
+int apfs_extract_file(struct apfs *a, int vol_idx, const char *path, const wchar_t *outpath, const wchar_t *zbmdec_exe);
+/* System (0x0001) と Data (0x0040) を 1 つのボリュームグループに結合する（Fletcher-64 再計算）。成功で 0 */
+int apfs_patch_volgroup(const wchar_t *img_path, char *err, size_t errcap);
 
 #endif

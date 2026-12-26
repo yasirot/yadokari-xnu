@@ -178,3 +178,64 @@ ydk_amfi_register(void)
 {
 	amfi_interface_register(&ydk_amfi);
 }
+
+/*
+ * macOS 27 の amfid と macOS 26 の AppleMobileFileIntegrity.kext の間の MIG 応答の差を吸収する。
+ * verify_code_directory (req 0x3e8 -> rep 0x44c) の応答で、macOS 27 の amfid は cdhash 欄を
+ * 20 バイトから 64+4 バイト (+0x30 = +48 バイト) に広げているため、AMFI 26 が msgh_size 不一致で
+ * MIG_TYPE_ERROR (-300 = 0xfffffed4) を返し、App Store アプリ等の署名検証が全て落ちていた。
+ * mkkexts.py の Unsupported.symbolset から kext の _mach_msg_rpc_from_kernel_proper をここへ繋ぐ。
+ */
+extern bool ydk_a64_on(void);
+extern int mach_msg_rpc_from_kernel_proper(void *msg, uint32_t send_size, uint32_t rcv_size);
+
+int ydk_mach_msg_rpc_from_kernel_proper(void *msg, uint32_t send_size, uint32_t rcv_size);
+int
+ydk_mach_msg_rpc_from_kernel_proper(void *msg, uint32_t send_size, uint32_t rcv_size)
+{
+	uint32_t orig_id = msg != NULL ? *(const uint32_t *)((const uint8_t *)msg + 0x1c) : 0;
+	int r = mach_msg_rpc_from_kernel_proper(msg, send_size, rcv_size);
+	if (r != 0 || msg == NULL || !ydk_a64_on() || orig_id != 0x3e8u || rcv_size != 0x10d0u) {
+		return r;
+	}
+	uint8_t *p = (uint8_t *)msg;
+	uint32_t bits = *(const uint32_t *)(p + 0x00);
+	uint32_t sz = *(const uint32_t *)(p + 0x04);
+	uint32_t id = *(const uint32_t *)(p + 0x1c);
+	uint32_t ndesc = *(const uint32_t *)(p + 0x20);
+	if (id != 0x44cu || (bits & 0x80000000u) == 0 || ndesc != 2u || p[0x2f] != 1u || p[0x3f] != 1u) {
+		return r;
+	}
+	uint32_t scnt = *(const uint32_t *)(p + 0x6c);
+	if (scnt > 0x1000u) {
+		return r;
+	}
+	uint32_t aligned = (scnt + 3u) & ~3u;
+	uint32_t expect27 = 0xbcu + aligned;
+	if (sz != expect27 || expect27 > rcv_size) {
+		return r;
+	}
+	uint32_t ool0_sz = *(const uint32_t *)(p + 0x30);
+	uint32_t ool1_sz = *(const uint32_t *)(p + 0x40);
+	uint32_t ool0_cnt = *(const uint32_t *)(p + 0xb4u + aligned);
+	uint32_t ool1_cnt = *(const uint32_t *)(p + 0xb8u + aligned);
+	if (ool0_sz != ool0_cnt || ool1_sz != ool1_cnt) {
+		return r;
+	}
+	/* cdhash[0..19] は先頭 20 バイトをそのまま残し、ool0_cnt / ool1_cnt (8B) と audit trailer を 0x30 バイト前へ詰める */
+	uint32_t trailer_sz = 0;
+	if (expect27 + 8u <= rcv_size) {
+		uint32_t tsz = *(const uint32_t *)(p + expect27 + 4u);
+		if (tsz >= 8u && expect27 + tsz <= rcv_size) {
+			trailer_sz = tsz;
+		}
+	}
+	memmove(p + 0x84u + aligned, p + 0xb4u + aligned, 8u + trailer_sz);
+	uint32_t new_sz = 0x8cu + aligned;
+	*(uint32_t *)(p + 0x04) = new_sz;
+	static uint32_t logged;
+	if (logged++ < 8u) {
+		kprintf("ydk_amfi: verify_code_directory 応答を 27->26 形式へ変換 (%u -> %u バイト)\n", expect27, new_sz);
+	}
+	return r;
+}

@@ -482,3 +482,73 @@ ydk_aes_selftest(void)
 		panic("ydk: AES-XTS self-test (IEEE 1619 vector 2) failed");
 	}
 }
+
+/*
+ * 仮想 IOAESAccelerator (aesaccel_ydk.cpp) 向けの純 C の AES 呼び口。
+ * mode: 0=ECB, 1=CBC, 2=CTR。enc: 1=暗号化, 0=復号 (CTR は対称)。
+ * len は 16 の倍数。in == out のインプレース処理に対応し、CBC/CTR では iv[16] を更新する。
+ */
+int ydk_aes_crypt_raw(int mode, int enc, const uint8_t *key, size_t key_nbytes, uint8_t iv[16],
+    const uint8_t *in, uint8_t *out, size_t len);
+int
+ydk_aes_crypt_raw(int mode, int enc, const uint8_t *key, size_t key_nbytes, uint8_t iv[16],
+    const uint8_t *in, uint8_t *out, size_t len)
+{
+	if (key == NULL || in == NULL || out == NULL || (len & 15) != 0) {
+		return -1;
+	}
+	struct ydk_aes_ctx c;
+	if (aes_expand(&c, key_nbytes, key) != 0) {
+		return -1;
+	}
+	size_t nblocks = len / 16;
+	if (mode == 0) { /* ECB */
+		for (size_t n = 0; n < nblocks; n++) {
+			uint8_t blk[16];
+			memcpy(blk, in + 16 * n, 16);
+			if (enc) {
+				aes_encrypt_block(&c, blk, out + 16 * n);
+			} else {
+				aes_decrypt_block(&c, blk, out + 16 * n);
+			}
+		}
+	} else if (mode == 1) { /* CBC */
+		uint8_t v[16] = { 0 };
+		if (iv != NULL) {
+			memcpy(v, iv, 16);
+		}
+		if (enc) {
+			cbc_encrypt((const cccbc_ctx *)&c, (cccbc_iv *)v, nblocks, in, out);
+		} else {
+			cbc_decrypt((const cccbc_ctx *)&c, (cccbc_iv *)v, nblocks, in, out);
+		}
+		if (iv != NULL) {
+			memcpy(iv, v, 16);
+		}
+	} else if (mode == 2) { /* CTR (128-bit big-endian counter) */
+		uint8_t ctr[16] = { 0 };
+		if (iv != NULL) {
+			memcpy(ctr, iv, 16);
+		}
+		for (size_t n = 0; n < nblocks; n++) {
+			uint8_t ks[16];
+			aes_encrypt_block(&c, ctr, ks);
+			for (int k = 0; k < 16; k++) {
+				out[16 * n + k] = (uint8_t)(in[16 * n + k] ^ ks[k]);
+			}
+			for (int b = 15; b >= 0; b--) {
+				if (++ctr[b] != 0) {
+					break;
+				}
+			}
+		}
+		if (iv != NULL) {
+			memcpy(iv, ctr, 16);
+		}
+	} else {
+		memset(&c, 0, sizeof(c));
+		return -1;
+	}
+	memset(&c, 0, sizeof(c));
+	return 0;
+}

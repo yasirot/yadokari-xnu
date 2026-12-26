@@ -101,7 +101,22 @@ def main():
         if comp == "Libkern":
             exp.append(ydkexp)
         if comp == "Unsupported":
-            exp.append(ydkunsup)
+            # macOS 27 amfid と AMFI 26 の verify_code_directory MIG 応答サイズ差を吸収するため、
+            # kext からの _mach_msg_rpc_from_kernel_proper を _ydk_mach_msg_rpc_from_kernel_proper へ繋ぐ
+            patched_exp = []
+            for e in exp:
+                if os.path.basename(e) == "Unsupported.exports":
+                    pe = os.path.join(work, "Unsupported-patched.exports")
+                    with open(e) as fi, open(pe, "w") as fo:
+                        for ln in fi:
+                            if ln.strip() == "_mach_msg_rpc_from_kernel_proper":
+                                fo.write("_mach_msg_rpc_from_kernel_proper:_ydk_mach_msg_rpc_from_kernel_proper\n")
+                            else:
+                                fo.write(ln)
+                    patched_exp.append(pe)
+                else:
+                    patched_exp.append(e)
+            exp = patched_exp + [ydkunsup]
         o = os.path.join(work, f"{comp}.symbolset")
         args = [tool, "-arch", "x86_64", "-import", allsyms]
         for e in exp:

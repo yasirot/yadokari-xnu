@@ -152,7 +152,9 @@ ydk_nvram_secureboot_vars(void *arg, wait_result_t wr)
 		int a64 = 0;
 		if (PE_parse_boot_argn("ydk_a64", &a64, sizeof(a64)) && a64) {
 			void ydk_bootpolicy_register(void);
+			void ydk_aesaccel_register(void);
 			ydk_bootpolicy_register();
+			ydk_aesaccel_register();
 		}
 	}
 	thread_terminate(current_thread());

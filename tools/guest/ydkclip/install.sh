@@ -20,7 +20,11 @@ if [ "$1" = "--remove" ]; then
 	exit 0
 fi
 here="$(cd "$(dirname "$0")" && pwd)"
+arch=$(uname -m)
 src="$here/ydkclip"
+if [ "$1" != "--build" ] && [ ! -f "$src" ] && [ "$arch" = "arm64" ] && [ -f "$here/../../../build/play-a64/ydkclip" ]; then
+	src="$here/../../../build/play-a64/ydkclip"
+fi
 if [ -f "$here/ydkclip.m" ] && { [ "$1" = "--build" ] || [ ! -f "$src" ]; }; then
 	cc=/Library/Developer/CommandLineTools/usr/bin/clang
 	sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
@@ -29,9 +33,11 @@ if [ -f "$here/ydkclip.m" ] && { [ "$1" = "--build" ] || [ ! -f "$src" ]; }; the
 		sdk=$(xcrun --show-sdk-path)
 	fi
 	tmp=$(mktemp -d)
-	echo "組む: $cc (SDK $sdk)"
-	# -mno-red-zone: build.sh と同じ (ydkproc ではトラップのたびに Windows が rsp のすぐ下に例外の記録を積む)
-	"$cc" -isysroot "$sdk" -arch x86_64 -mmacosx-version-min=11.0 -O2 -fobjc-arc -mno-red-zone -Wall \
+	echo "組む: $cc ($arch, SDK $sdk)"
+	flags="-O2 -fobjc-arc -Wall"
+	# -mno-red-zone: x86_64 の build.sh と同じ (ydkproc ではトラップのたびに Windows が rsp のすぐ下に例外の記録を積む)
+	[ "$arch" = "x86_64" ] && flags="$flags -mno-red-zone"
+	"$cc" -isysroot "$sdk" -arch "$arch" -mmacosx-version-min=11.0 $flags \
 		-framework AppKit -o "$tmp/ydkclip" "$here/ydkclip.m"
 	codesign -f -s - "$tmp/ydkclip"
 	src="$tmp/ydkclip"

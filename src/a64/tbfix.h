@@ -201,6 +201,8 @@ static const struct tb_fix tb_fixes[] = { /* 番地の順 (同じページのも
  * ydkproc の tb_fix、aottool の direct map、arch 層 (ydk_a64_tbfix_k) と ydkd-xnu の影が、下の tb_table で選ぶ。命令を直すページは .dmaot から外して作る (aottool) ので、命令の所を増やしたら build-dmap をやり直す
  */
 static const uint8_t tb_uuid_26C62[16] __attribute__((unused)) = {0xe5, 0xc0, 0x38, 0xad, 0x82, 0x0a, 0x3c, 0xd0, 0xb4, 0xac, 0x96, 0x28, 0x03, 0xb1, 0xed, 0xb0};
+/* macOS 27.3.1 (26C91、IPSW): tb_fixes_26C62 の全 141 か所が同一 VA・同一バイト列で一致することを確認済み */
+static const uint8_t tb_uuid_26C91[16] __attribute__((unused)) = {0xb2, 0x4f, 0x50, 0xe5, 0xa1, 0x50, 0x3a, 0xf6, 0x84, 0xdf, 0xd7, 0x6c, 0x8a, 0xe3, 0xbe, 0x44};
 static const struct tb_fix tb_fixes_26C62[] __attribute__((unused)) = {
 	/* 命令の並びは 25G342 と同じで、番地だけ違う。b の先は 0x1846aeb4c (cmp w5, #3) */
 	{0x1846aec3cull, 4, {0x54fff928, 0xb200f3e9, 0xeb09011f, 0x540006a3}, {0x54fff928, 0xaa0803f5, 0x17ffffc2, 0x540006a3}, "swift_dispatchEnqueueWithDeadline"},
@@ -374,13 +376,18 @@ __attribute__((unused)) static const struct tb_fix *tb_table(const uint8_t *uuid
 		*n = sizeof(tb_fixes_sim27) / sizeof(tb_fixes_sim27[0]);
 		return tb_fixes_sim27;
 	}
-	for (int k = 0; k < 16; k++)
-		if (uuid[k] != tb_uuid_26C62[k]) {
-			*n = sizeof(tb_fixes) / sizeof(tb_fixes[0]);
-			return tb_fixes;
-		}
-	*n = sizeof(tb_fixes_26C62) / sizeof(tb_fixes_26C62[0]);
-	return tb_fixes_26C62;
+	int k1 = 0;
+	while (k1 < 16 && uuid[k1] == tb_uuid_26C62[k1])
+		k1++;
+	int k2 = 0;
+	while (k2 < 16 && uuid[k2] == tb_uuid_26C91[k2])
+		k2++;
+	if (k1 == 16 || k2 == 16) {
+		*n = sizeof(tb_fixes_26C62) / sizeof(tb_fixes_26C62[0]);
+		return tb_fixes_26C62;
+	}
+	*n = sizeof(tb_fixes) / sizeof(tb_fixes[0]);
+	return tb_fixes;
 }
 
 #endif

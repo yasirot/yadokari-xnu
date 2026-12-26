@@ -39,6 +39,7 @@ declare -A FLAGS_FROM=(
 	[a64k_sysctl_ydk.c]=bsd/$XNU_CONFIG/ubc_subr.o
 	[nvram_ydk.cpp]=iokit/$XNU_CONFIG/IOPlatformExpert.cpo
 	[sep_ydk.cpp]=iokit/$XNU_CONFIG/IOPlatformExpert.cpo
+	[aesaccel_ydk.cpp]=iokit/$XNU_CONFIG/IOPlatformExpert.cpo
 )
 
 [ -s "$T/link.filelist" ] || { echo "XNU のオブジェクトの一覧が無い。先に xnu-make.sh" >&2; exit 1; }

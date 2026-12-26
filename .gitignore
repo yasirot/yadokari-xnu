@@ -9,3 +9,4 @@ __pycache__/
 mac_data/
 tests/gstramp/cache-forms.txt
 .claude/
+.ydk-dbg/

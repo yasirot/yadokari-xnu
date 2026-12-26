@@ -231,6 +231,8 @@ int apfs_open(struct apfs *a, const wchar_t *path)
 		v->root_type = u32(b + 0x74);
 		v->snap_tree = u64(b + 0x98);
 		v->snap_type = u32(b + 0x7c);
+		v->sb_paddr = pa;
+		v->fext = u64(b + 0x408);
 	}
 	free(b);
 	a->err[0] = 0;
@@ -269,8 +271,8 @@ static int key_cmp(uint64_t ko, uint32_t kt, uint64_t oid, uint32_t typ)
 }
 
 /* (oid, 型) の合う記録を全部 fn に渡す (apfsr.py の records)。fn が 0 以外を返せば止める */
-static int records_walk(struct apfs *a, const struct apfs_vol *v, uint64_t node_oid, uint64_t oid, uint32_t typ, rec_fn fn, void *ctx,
-			int depth)
+static int records_walk(struct apfs *a, const struct apfs_vol *v, uint64_t node_oid, uint64_t rel, uint64_t oid, uint32_t typ, rec_fn fn,
+			void *ctx, int depth)
 {
 	if (depth > MAX_DEPTH)
 		return -1;
@@ -283,6 +285,8 @@ static int records_walk(struct apfs *a, const struct apfs_vol *v, uint64_t node_
 	int n = node_entries(b, &fl, &lv, e, MAX_ENTS);
 	if (n < 0)
 		goto out;
+	if (depth == 0 && (fl & 8) && !(v->root_type & 0x40000000))
+		rel = v->root;
 	r = 0;
 	for (int i = 0; i < n && r == 0; i++) {
 		if (e[i].kl < 8)
@@ -304,7 +308,7 @@ static int records_walk(struct apfs *a, const struct apfs_vol *v, uint64_t node_
 		}
 		if (e[i].vl < 8)
 			continue;
-		r = records_walk(a, v, u64(e[i].v), oid, typ, fn, ctx, depth + 1);
+		r = records_walk(a, v, u64(e[i].v) + rel, rel, oid, typ, fn, ctx, depth + 1);
 	}
 out:
 	free(b);
@@ -314,7 +318,7 @@ out:
 
 static int records(struct apfs *a, const struct apfs_vol *v, uint64_t oid, uint32_t typ, rec_fn fn, void *ctx)
 {
-	return records_walk(a, v, v->root, oid, typ, fn, ctx, 0);
+	return records_walk(a, v, v->root, 0, oid, typ, fn, ctx, 0);
 }
 
 /* ディレクトリの中から名前を探す (大文字小文字の違いだけなら、合うものが無い時に使う) */
@@ -711,5 +715,447 @@ int apfs_bootinfo(struct apfs *a, struct apfs_bootinfo *bi)
 	strcpy(bi->snap, sc.best);
 	strcpy(bi->name, sv->name);
 	bi->nsnap = sc.n;
+	return 0;
+}
+
+int apfs_vol_dir(struct apfs *a, int vol_idx, const char *path, void (*fn)(const char *name, void *ctx), void *ctx)
+{
+	if (vol_idx < 0 || vol_idx >= a->nvols)
+		return -1;
+	const struct apfs_vol *v = &a->vols[vol_idx];
+	uint64_t ino = lookup(a, v, path);
+	if (!ino)
+		return -1;
+	struct dir_ctx c = {(v->incompat & 9) != 0, fn, ctx};
+	return records(a, v, ino, 9, dir_rec, &c);
+}
+
+/* xattr レコード (型 4) から com.apple.decmpfs と com.apple.ResourceFork を読み取る */
+struct xattr_ctx {
+	int has_decmpfs;
+	uint32_t cmp_type;
+	uint64_t uncomp_size;
+	int has_rfork;
+	uint64_t rfork_priv;
+	uint64_t rfork_len;
+};
+
+static int xattr_rec(const struct ent *e, void *p)
+{
+	struct xattr_ctx *c = p;
+	if (e->kl < 10 || e->vl < 4)
+		return 0;
+	uint16_t nl = u16(e->k + 8);
+	if (nl == 0 || 10 + nl > e->kl)
+		return 0;
+	const char *nm = (const char *)(e->k + 10);
+	size_t nlen = (size_t)nl - 1;
+	uint16_t fl = u16(e->v), dl = u16(e->v + 2);
+	if (nlen == 17 && !memcmp(nm, "com.apple.decmpfs", 17)) {
+		if ((fl & 2) && dl >= 16 && e->vl >= 4 + 16 && !memcmp(e->v + 4, "fpmc", 4)) {
+			c->has_decmpfs = 1;
+			c->cmp_type = u32(e->v + 8);
+			c->uncomp_size = u64(e->v + 12);
+		}
+	} else if (nlen == 22 && !memcmp(nm, "com.apple.ResourceFork", 22)) {
+		if (!(fl & 2) && e->vl >= 20) {
+			c->has_rfork = 1;
+			c->rfork_priv = u64(e->v + 4);
+			c->rfork_len = u64(e->v + 12);
+		}
+	}
+	return 0;
+}
+
+/* 封印ボリュームの File Extent Tree (物理 B-tree) から priv_id の extent を収集する */
+static int fext_walk(struct apfs *a, uint64_t paddr, uint64_t priv_id, struct ext_ctx *ec, int depth)
+{
+	if (depth > MAX_DEPTH)
+		return -1;
+	uint8_t *b = malloc(BS);
+	struct ent *e = malloc(sizeof *e * MAX_ENTS);
+	int r = -1;
+	if (!b || !e || blk(a, paddr, b) < 0)
+		goto out;
+	uint16_t fl, lv;
+	int n = node_entries(b, &fl, &lv, e, MAX_ENTS);
+	if (n < 0)
+		goto out;
+	r = 0;
+	for (int i = 0; i < n && r == 0; i++) {
+		if (e[i].kl < 8)
+			continue;
+		uint64_t kp = u64(e[i].k);
+		if (lv == 0) {
+			if (kp == priv_id)
+				r = extent_rec(&e[i], ec);
+			continue;
+		}
+		if (kp > priv_id)
+			break;
+		if (i + 1 < n && e[i + 1].kl >= 8 && u64(e[i + 1].k) < priv_id)
+			continue;
+		if (e[i].vl < 8)
+			continue;
+		r = fext_walk(a, u64(e[i].v), priv_id, ec, depth + 1);
+	}
+out:
+	free(b);
+	free(e);
+	return r < 0 ? -1 : r;
+}
+
+static int write_stream_to_file(struct apfs *a, const struct apfs_vol *v, uint64_t priv_id, uint64_t total_size, const wchar_t *outpath)
+{
+	struct ext_ctx ec = {0};
+	int er = ((v->incompat & 0x20) && v->fext) ? fext_walk(a, v->fext, priv_id, &ec, 0) : records(a, v, priv_id, 8, extent_rec, &ec);
+	if (er < 0) {
+		free(ec.ex);
+		snprintf(a->err, sizeof a->err, "ファイルのブロック情報を読み取れませんでした");
+		return -1;
+	}
+	HANDLE h = CreateFileW(outpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (h == INVALID_HANDLE_VALUE) {
+		free(ec.ex);
+		snprintf(a->err, sizeof a->err, "出力ファイルを作成できませんでした (%lu)", GetLastError());
+		return -1;
+	}
+	const size_t BUF = 4u << 20;
+	uint8_t *buf = malloc(BUF);
+	int ok = buf != NULL;
+	uint64_t written_end = 0;
+	for (int i = 0; ok && i < ec.n; i++) {
+		struct extent *x = &ec.ex[i];
+		if (x->la >= total_size)
+			continue;
+		uint64_t len = x->len;
+		if (x->la + len > total_size)
+			len = total_size - x->la;
+		LARGE_INTEGER pos = {.QuadPart = (LONGLONG)x->la};
+		if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN)) {
+			ok = 0;
+			break;
+		}
+		uint64_t done = 0;
+		while (done < len && ok) {
+			DWORD chunk = (DWORD)(len - done > BUF ? BUF : len - done);
+			if (x->pb) {
+				if (rd(a, a->off + x->pb * BS + done, buf, chunk) < 0) {
+					ok = 0;
+					break;
+				}
+			} else {
+				memset(buf, 0, chunk);
+			}
+			DWORD w = 0;
+			if (!WriteFile(h, buf, chunk, &w, NULL) || w != chunk) {
+				ok = 0;
+				break;
+			}
+			done += chunk;
+		}
+		if (x->la + len > written_end)
+			written_end = x->la + len;
+	}
+	if (ok) {
+		LARGE_INTEGER eof = {.QuadPart = (LONGLONG)total_size};
+		if (!SetFilePointerEx(h, eof, NULL, FILE_BEGIN) || !SetEndOfFile(h))
+			ok = 0;
+	}
+	free(buf);
+	free(ec.ex);
+	CloseHandle(h);
+	if (!ok && !a->err[0])
+		snprintf(a->err, sizeof a->err, "ファイル書き出し中にエラーが発生しました (%lu)", GetLastError());
+	return ok ? 0 : -1;
+}
+
+static int lzvn_decode(const uint8_t *s, const uint8_t *e, uint8_t *o, uint8_t *oe, uint8_t *os)
+{
+	size_t D = 0;
+	while (s < e) {
+		uint32_t c = *s, L = 0, M = 0;
+		if (c == 6)
+			return o == oe ? 0 : -1;
+		if (c == 0x0e || c == 0x16) {
+			s++;
+			continue;
+		}
+		if (c == 0xe0) {
+			if (e - s < 2)
+				return -1;
+			L = s[1] + 16u;
+			s += 2;
+		} else if (c > 0xe0 && c < 0xf0) {
+			L = c & 15;
+			s++;
+		} else if (c == 0xf0) {
+			if (e - s < 2)
+				return -1;
+			M = s[1] + 16u;
+			s += 2;
+		} else if (c > 0xf0) {
+			M = c & 15;
+			s++;
+		} else if (c >= 0xa0 && c < 0xc0) {
+			if (e - s < 3)
+				return -1;
+			uint16_t v = (uint16_t)(s[1] | (uint16_t)s[2] << 8);
+			L = (c >> 3) & 3;
+			M = ((c & 7) << 2 | (v & 3)) + 3;
+			D = v >> 2;
+			s += 3;
+		} else if ((c & 0xf0) == 0x70 || (c & 0xf0) == 0xd0) {
+			return -1;
+		} else {
+			L = c >> 6;
+			M = ((c >> 3) & 7) + 3;
+			if ((c & 7) == 7) {
+				if (e - s < 3)
+					return -1;
+				D = (size_t)(s[1] | (uint16_t)s[2] << 8);
+				s += 3;
+			} else if ((c & 7) == 6) {
+				if (c < 0x40)
+					return -1;
+				s++;
+			} else {
+				if (e - s < 2)
+					return -1;
+				D = ((size_t)(c & 7) << 8) | s[1];
+				s += 2;
+			}
+		}
+		if (L > (size_t)(oe - o) || L > (size_t)(e - s))
+			return -1;
+		memcpy(o, s, L);
+		o += L;
+		s += L;
+		if (M) {
+			if (!D || D > (size_t)(o - os) || M > (size_t)(oe - o))
+				return -1;
+			for (uint32_t i = 0; i < M; i++, o++)
+				*o = o[-(ptrdiff_t)D];
+		}
+	}
+	return -1;
+}
+
+static int decode_lzvn_fork(const wchar_t *fork_path, const wchar_t *outpath, uint64_t uncomp_size, char *err, size_t errcap)
+{
+	HANDLE hf = CreateFileW(fork_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (hf == INVALID_HANDLE_VALUE) {
+		snprintf(err, errcap, "圧縮フォークを開けませんでした (%lu)", GetLastError());
+		return -1;
+	}
+	LARGE_INTEGER fsz = {0};
+	if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 8 || fsz.QuadPart > (256ll << 20)) {
+		CloseHandle(hf);
+		snprintf(err, errcap, "圧縮フォークのサイズが不正です");
+		return -1;
+	}
+	uint8_t *in = malloc((size_t)fsz.QuadPart);
+	DWORD got = 0;
+	int ok = in && ReadFile(hf, in, (DWORD)fsz.QuadPart, &got, NULL) && got == (DWORD)fsz.QuadPart;
+	CloseHandle(hf);
+	if (!ok) {
+		free(in);
+		snprintf(err, errcap, "圧縮フォークを読み取れませんでした");
+		return -1;
+	}
+	uint32_t nb = (uint32_t)((uncomp_size + 65535ull) / 65536ull);
+	if (nb == 0 || (uint64_t)fsz.QuadPart < (uint64_t)(nb + 1) * 4) {
+		free(in);
+		snprintf(err, errcap, "LZVN ブロック表が不正です");
+		return -1;
+	}
+	HANDLE ho = CreateFileW(outpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (ho == INVALID_HANDLE_VALUE) {
+		free(in);
+		snprintf(err, errcap, "展開先ファイルを作成できませんでした (%lu)", GetLastError());
+		return -1;
+	}
+	uint8_t *blkbuf = malloc(65536);
+	ok = blkbuf != NULL;
+	for (uint32_t i = 0; ok && i < nb; i++) {
+		uint32_t a0 = u32(in + (size_t)i * 4), a1 = u32(in + (size_t)(i + 1) * 4);
+		uint32_t want = (uint32_t)((uncomp_size - (uint64_t)i * 65536ull) < 65536ull ? (uncomp_size - (uint64_t)i * 65536ull) : 65536ull);
+		if (a1 < a0 || a1 > (uint32_t)fsz.QuadPart) {
+			ok = 0;
+			break;
+		}
+		uint32_t clen = a1 - a0;
+		const uint8_t *src = in + a0;
+		if (clen == want + 1 && src[0] == 0x06) {
+			memcpy(blkbuf, src + 1, want);
+		} else if (lzvn_decode(src, src + clen, blkbuf, blkbuf + want, blkbuf) != 0) {
+			ok = 0;
+			break;
+		}
+		DWORD w = 0;
+		if (!WriteFile(ho, blkbuf, want, &w, NULL) || w != want)
+			ok = 0;
+	}
+	free(blkbuf);
+	free(in);
+	CloseHandle(ho);
+	if (!ok) {
+		DeleteFileW(outpath);
+		snprintf(err, errcap, "LZVN 透過圧縮の展開に失敗しました");
+		return -1;
+	}
+	return 0;
+}
+
+int apfs_extract_file(struct apfs *a, int vol_idx, const char *path, const wchar_t *outpath, const wchar_t *zbmdec_exe)
+{
+	if (vol_idx < 0 || vol_idx >= a->nvols) {
+		snprintf(a->err, sizeof a->err, "ボリューム番号が範囲外です");
+		return -1;
+	}
+	const struct apfs_vol *v = &a->vols[vol_idx];
+	uint64_t ino = lookup(a, v, path);
+	if (!ino) {
+		snprintf(a->err, sizeof a->err, "ファイルが見つかりません: %s", path);
+		return -1;
+	}
+	struct xattr_ctx xc = {0};
+	if (records(a, v, ino, 4, xattr_rec, &xc) < 0)
+		return -1;
+	wchar_t tmp[MAX_PATH + 32];
+	swprintf(tmp, sizeof tmp / sizeof tmp[0], L"%ls.part", outpath);
+
+	if (xc.has_decmpfs && xc.has_rfork) {
+		wchar_t forkp[MAX_PATH + 32];
+		swprintf(forkp, sizeof forkp / sizeof forkp[0], L"%ls.fork", outpath);
+		if (write_stream_to_file(a, v, xc.rfork_priv, xc.rfork_len, forkp) < 0) {
+			DeleteFileW(forkp);
+			return -1;
+		}
+		int r = -1;
+		if (xc.cmp_type == 8) {
+			r = decode_lzvn_fork(forkp, tmp, xc.uncomp_size, a->err, sizeof a->err);
+		} else if (xc.cmp_type == 14) {
+			if (!zbmdec_exe || !zbmdec_exe[0]) {
+				snprintf(a->err, sizeof a->err, "zbmdec.exe が指定されていません");
+			} else {
+				wchar_t cmd[MAX_PATH * 3 + 64];
+				swprintf(cmd, sizeof cmd / sizeof cmd[0], L"\"%ls\" \"%ls\" \"%ls\" %llu", zbmdec_exe, forkp, tmp,
+					 (unsigned long long)xc.uncomp_size);
+				STARTUPINFOW si = {.cb = sizeof si};
+				PROCESS_INFORMATION pi = {0};
+				if (CreateProcessW(zbmdec_exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+					WaitForSingleObject(pi.hProcess, INFINITE);
+					DWORD ec = 1;
+					GetExitCodeProcess(pi.hProcess, &ec);
+					CloseHandle(pi.hThread);
+					CloseHandle(pi.hProcess);
+					if (ec == 0)
+						r = 0;
+					else
+						snprintf(a->err, sizeof a->err, "zbmdec.exe が終了コード %lu で失敗しました", ec);
+				} else {
+					snprintf(a->err, sizeof a->err, "zbmdec.exe を起動できませんでした (%lu)", GetLastError());
+				}
+			}
+		} else {
+			snprintf(a->err, sizeof a->err, "未対応の透過圧縮形式です (type=%u): %s", xc.cmp_type, path);
+		}
+		DeleteFileW(forkp);
+		if (r != 0) {
+			DeleteFileW(tmp);
+			return -1;
+		}
+	} else {
+		struct inode_ctx ic = {0};
+		if (records(a, v, ino, 3, inode_rec, &ic) < 0 || !ic.found) {
+			snprintf(a->err, sizeof a->err, "inode を読み取れませんでした: %s", path);
+			return -1;
+		}
+		if (write_stream_to_file(a, v, ic.priv, ic.size, tmp) < 0) {
+			DeleteFileW(tmp);
+			return -1;
+		}
+	}
+	if (!MoveFileExW(tmp, outpath, MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileW(tmp);
+		snprintf(a->err, sizeof a->err, "出力ファイルを確定できませんでした (%lu)", GetLastError());
+		return -1;
+	}
+	return 0;
+}
+
+static uint64_t apfs_fletcher64(const uint8_t *blk4k)
+{
+	uint64_t s1 = 0, s2 = 0;
+	for (size_t o = 8; o < BS; o += 4) {
+		s1 = (s1 + (uint64_t)u32(blk4k + o)) % 0xffffffffull;
+		s2 = (s2 + s1) % 0xffffffffull;
+	}
+	uint64_t c1 = 0xffffffffull - ((s1 + s2) % 0xffffffffull);
+	uint64_t c2 = 0xffffffffull - ((s1 + c1) % 0xffffffffull);
+	return (c2 << 32) | c1;
+}
+
+int apfs_patch_volgroup(const wchar_t *img_path, char *err, size_t errcap)
+{
+	struct apfs a;
+	if (apfs_open(&a, img_path) < 0) {
+		snprintf(err, errcap, "%s", a.err);
+		return -1;
+	}
+	const struct apfs_vol *sv = NULL, *dv = NULL;
+	int ns = 0, nd = 0;
+	for (int i = 0; i < a.nvols; i++) {
+		if (a.vols[i].role == 0x0001) {
+			sv = &a.vols[i];
+			ns++;
+		} else if (a.vols[i].role == 0x0040) {
+			dv = &a.vols[i];
+			nd++;
+		}
+	}
+	if (ns != 1 || nd != 1) {
+		snprintf(err, errcap, "System/Data ボリューム構成が想定外です (System=%d, Data=%d)", ns, nd);
+		apfs_close(&a);
+		return -1;
+	}
+	uint64_t apfs_off = a.off;
+	uint64_t spa = sv->sb_paddr, dpa = dv->sb_paddr;
+	uint8_t grp[16];
+	memcpy(grp, dv->uuid, 16);
+	apfs_close(&a);
+
+	HANDLE h = CreateFileW(img_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (h == INVALID_HANDLE_VALUE) {
+		snprintf(err, errcap, "ボリュームグループ更新のためイメージを開けませんでした (%lu)", GetLastError());
+		return -1;
+	}
+	uint8_t *b = malloc(BS);
+	int ok = b != NULL;
+	uint64_t pas[2] = {spa, dpa};
+	for (int k = 0; ok && k < 2; k++) {
+		LARGE_INTEGER pos = {.QuadPart = (LONGLONG)(apfs_off + pas[k] * BS)};
+		DWORD got = 0, w = 0;
+		if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN) || !ReadFile(h, b, BS, &got, NULL) || got != BS || memcmp(b + 0x20, "APSB", 4)) {
+			ok = 0;
+			break;
+		}
+		if (memcmp(b + 0x3f0, grp, 16) != 0) {
+			memcpy(b + 0x3f0, grp, 16);
+			uint64_t cs = apfs_fletcher64(b);
+			memcpy(b, &cs, 8);
+			if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN) || !WriteFile(h, b, BS, &w, NULL) || w != BS) {
+				ok = 0;
+				break;
+			}
+		}
+	}
+	free(b);
+	CloseHandle(h);
+	if (!ok) {
+		snprintf(err, errcap, "APFS ボリュームグループの書き込みに失敗しました (%lu)", GetLastError());
+		return -1;
+	}
 	return 0;
 }

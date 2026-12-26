@@ -85,32 +85,18 @@ build/aeadec.exe: tools/aea/aeadec.c
 build/zbmdec.exe: tools/aea/zbmdec.c
 	$(CC) $(CFLAGS) -o $@ tools/aea/zbmdec.c
 
-# ランチャー (src/launcher)。引数なしは GUI、引数ありはコマンド (--print-args、start、stop、status)。ydkd-xnu.exe を直に
-# 起こす (start-macos.ps1 と play.ps1 の -InstallStage3 の道を C に移した。APFS の読みは apfs.c、exp/stage3/apfsr.py と同じ)
+# ランチャー (src/launcher)。引数なしはネイティブ Win32 GUI (ydkmac_gui.c)、引数ありはコマンド (--print-args、start、stop、status)。
+# ydkd-xnu.exe を直に起こす (27.3 IPSW の自動検出・AOT・kext 切替も含む。APFS の読みは apfs.c)
 WINDRES := x86_64-w64-mingw32-windres
-build/ydkmac.exe: src/launcher/ydkmac.c src/launcher/apfs.c src/launcher/apfs.h src/launcher/ydkmac.rc src/launcher/resource.h src/launcher/ydkmac.manifest src/launcher/ydkmac_core.h
+build/ydkmac.exe: src/launcher/ydkmac_gui.c src/launcher/ydkmac_wizard.c src/launcher/ydkmac_wizard.h src/launcher/ydkmac_install.c src/launcher/ydkmac_install.h src/launcher/ydkmac.c src/launcher/apfs.c src/launcher/apfs.h src/launcher/ydkmac.rc src/launcher/ydkmac.manifest src/launcher/ydkmac_core.h
 	@mkdir -p build
 	cd src/launcher && $(WINDRES) -O coff ydkmac.rc -o ../../build/ydkmac-res.o
-	$(CC) $(CFLAGS) -municode -mwindows -o $@ src/launcher/ydkmac.c src/launcher/apfs.c build/ydkmac-res.o -lcomdlg32 -lshell32 -lole32
+	$(CC) $(CFLAGS) -municode -mwindows -DYDKMAC_CORE -o $@ src/launcher/ydkmac_gui.c src/launcher/ydkmac_wizard.c src/launcher/ydkmac_install.c src/launcher/ydkmac.c src/launcher/apfs.c build/ydkmac-res.o -lcomctl32 -lcomdlg32 -lshell32 -lole32 -lgdi32 -lwinhttp -lbcrypt
 
-# 同じソースのコンソール版 (スクリプトと手で打つ時。GUI は持たず、start は終わるまで待って ydkd-xnu の終了コードで終わる)
-build/ydkmac-cli.exe: src/launcher/ydkmac.c src/launcher/apfs.c src/launcher/apfs.h src/launcher/resource.h src/launcher/ydkmac_core.h
+# 同じ芯のコンソール版 (スクリプトと手で打つ時。GUI は持たず、start は終わるまで待って ydkd-xnu の終了コードで終わる)
+build/ydkmac-cli.exe: src/launcher/ydkmac.c src/launcher/apfs.c src/launcher/apfs.h src/launcher/ydkmac_core.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -municode -DYDKMAC_CLI -o $@ src/launcher/ydkmac.c src/launcher/apfs.c -lshell32
-
-# ランチャーの新しい画面 (src/launcher/ui。見た目は src/launcher/mock のモック)。設定と起こし方は ydkmac.c を -DYDKMAC_CORE で
-# 組んだもの (ydkmac.exe と同じ関数)。C++ の標準ライブラリの DLL を要らなくするため静的にリンクする
-CXX := x86_64-w64-mingw32-g++
-CXXFLAGS := -O2 -g -std=c++17 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00
-build/ydkmac2.exe: src/launcher/ui/ydkmac2.cpp src/launcher/ui/ydkmac2.rc src/launcher/ydkmac.c src/launcher/apfs.c src/launcher/apfs.h \
-		src/launcher/ydkmac_core.h src/launcher/design/tokens.h src/launcher/ydkmac.manifest
-	@mkdir -p build
-	cd src/launcher/ui && $(WINDRES) -O coff ydkmac2.rc -o ../../../build/ydkmac2-res.o
-	$(CC) $(CFLAGS) -DYDKMAC_CORE -c -o build/ydkmac2-core.o src/launcher/ydkmac.c
-	$(CC) $(CFLAGS) -c -o build/ydkmac2-apfs.o src/launcher/apfs.c
-	$(CXX) $(CXXFLAGS) -DYDKMAC_CORE -c -o build/ydkmac2-ui.o src/launcher/ui/ydkmac2.cpp
-	$(CXX) -municode -mwindows -static -o $@ build/ydkmac2-ui.o build/ydkmac2-core.o build/ydkmac2-apfs.o build/ydkmac2-res.o \
-		-ld2d1 -ldwrite -ldwmapi -lcomdlg32 -lshell32 -lole32 -loleacc -luuid -lgdi32
 test-xnu-boot: build/ydkd-xnu.exe
 	bash tests/xnu-boot/run.sh
 

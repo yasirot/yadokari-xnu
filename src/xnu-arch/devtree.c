@@ -582,7 +582,7 @@ ydk_devtree_build(uint32_t *len)
 			rootmatch_len = (uint32_t)(hl + rl + sizeof(tail));
 		}
 	}
-	dt_node(6 + (rootsnap_len != 0) + 2 * (bootuuid_len != 0) + (rootmatch_len != 0) + (a64 ? 1 : 0), 1 + (a64 ? 1 : 0)); /* /chosen */
+	dt_node(6 + (rootsnap_len != 0) + 2 * (bootuuid_len != 0) + (rootmatch_len != 0) + (a64 ? 4 : 0), 1 + (a64 ? 1 : 0)); /* /chosen */
 	dt_prop_str("name", "chosen");
 	if (rootsnap_len) {
 		dt_prop("root-snapshot-name", rootsnap, rootsnap_len);
@@ -606,6 +606,32 @@ ydk_devtree_build(uint32_t *len)
 		 * (cryptexd、mobileassetd、kmutil)
 		 */
 		dt_prop_str("crypto-hash-method", "sha2-384");
+		/*
+		 * /chosen/mac-address-{wifi0,bluetooth0,ethernet0} (ydk_a64=1 の時だけ): arm64 の libMobileGestalt.dylib は
+		 * WifiAddress / BluetoothAddress / UniqueDeviceID を引く時にまず IODeviceTree:/chosen のこれら 6 バイトを読む。
+		 * 無いと IONetworkController (wlan / marconi-wifi / bluetooth) の出現を CFRunLoop で毎回 5 秒ずつ待ち、
+		 * akd の FetchAttestation が 1 回 10 秒 (直列キューで最大 99 秒) 詰まって appleaccountd が NSURLError -1001
+		 * (60 秒タイムアウト) で Apple Account サインインに失敗する。
+		 */
+		uint8_t mac_eth[6] = { 0x02, 0x59, 0x44, 0x4b, 0x00, 0x01 };
+		uint32_t rl = 0;
+		const char *rh = smbios_find("rom", &rl);
+		uint8_t rom6[6];
+		if (rh != NULL && hex_decode(rh, rl, rom6, sizeof(rom6)) == 6) {
+			memcpy(mac_eth, rom6, 6);
+		}
+		uint8_t mac_wifi[6], mac_bt[6];
+		memcpy(mac_wifi, mac_eth, 6);
+		memcpy(mac_bt, mac_eth, 6);
+		mac_wifi[5] ^= 0x01;
+		mac_bt[5] ^= 0x02;
+		dt_prop("mac-address-wifi0", mac_wifi, sizeof(mac_wifi));
+		dt_prop("mac-address-bluetooth0", mac_bt, sizeof(mac_bt));
+		dt_prop("mac-address-ethernet0", mac_eth, sizeof(mac_eth));
+		memset(rom6, 0, sizeof(rom6));
+		memset(mac_eth, 0, sizeof(mac_eth));
+		memset(mac_wifi, 0, sizeof(mac_wifi));
+		memset(mac_bt, 0, sizeof(mac_bt));
 	}
 	memset(seed, 0, sizeof(seed));
 	int has_rd = ydk_host->ramdisk_size != 0;

@@ -691,6 +691,8 @@ static uint32_t a64k_getmeta_slot = ~0u; /* x86_64 の OSObject の vtable の g
 extern const char *a64k_class_name(const void *meta) __asm__("__ZNK11OSMetaClass12getClassNameEv");
 extern const void *a64k_super_class(const void *meta) __asm__("__ZNK11OSMetaClass13getSuperClassEv");
 extern int snprintf(char *buf, size_t size, const char *fmt, ...) __printflike(3, 4);
+extern uint32_t ydk_aesaccel_armvt_slots(const char *class_name);
+extern void ydk_aesaccel_patch_armvt(uint64_t *slots, uint32_t nslots);
 
 /* arm64 にしか無い仮想関数 (予約の枠など) の代わり */
 static void
@@ -711,16 +713,22 @@ a64k_kc_find(const char *key)
 
 /* arm64 の並びの写しを、x86_64 の vtable (番地点) x と、arm64 の枠 → x86_64 の枠の表から作る */
 static uint64_t *
-a64k_armsh_make(const uint64_t *x, const int16_t *map, uint32_t narm, zalloc_flags_t fl)
+a64k_armsh_make_ext(const uint64_t *x, const int16_t *map, uint32_t ncopy, uint32_t ntotal, zalloc_flags_t fl)
 {
-	uint64_t *s = kalloc_data((2 + (size_t)narm) * 8, fl | Z_ZERO);
+	uint64_t *s = kalloc_data((2 + (size_t)ntotal) * 8, fl | Z_ZERO);
 	if (s == NULL)
 		return NULL;
 	s[0] = x[-2];
 	s[1] = x[-1];
-	for (uint32_t k = 0; k < narm; k++)
-		s[2 + k] = map[k] >= 0 ? x[map[k]] : A64K_VA(a64k_missing_slot);
+	for (uint32_t k = 0; k < ntotal; k++)
+		s[2 + k] = (k < ncopy && map[k] >= 0) ? x[map[k]] : A64K_VA(a64k_missing_slot);
 	return s;
+}
+
+static uint64_t *
+a64k_armsh_make(const uint64_t *x, const int16_t *map, uint32_t narm, zalloc_flags_t fl)
+{
+	return a64k_armsh_make_ext(x, map, narm, narm, fl);
 }
 
 /* 錠を持って呼ぶ。x86_64 の vtable x の各枠の関数に、戻り値の渡し方を覚えさせる (arm64 から仮想関数で呼ぶ時に使う) */
@@ -789,17 +797,25 @@ a64k_arm_for_x86(uint64_t v, uint64_t obj)
 		if (k == NULL)
 			continue;
 		bool wait = ml_get_interrupts_enabled() && get_preemption_level() == 0;
-		uint64_t *s = a64k_armsh_make(x, k->map, k->narm, wait ? Z_WAITOK : Z_NOWAIT);
+		uint32_t ext_n = ydk_aesaccel_armvt_slots(first);
+		uint32_t ntot = ext_n > k->narm ? ext_n : k->narm;
+		uint64_t *s = a64k_armsh_make_ext(x, k->map, k->narm, ntot, wait ? Z_WAITOK : Z_NOWAIT);
+		if (s != NULL && ext_n != 0) {
+			ydk_aesaccel_patch_armvt(s + 2, ntot);
+			for (uint32_t j = k->narm; j < ntot; j++)
+				s[2 + j] = ydk_host_addr(s[2 + j]);
+		}
 		lck_mtx_lock(&a64k_mtx);
 		if (s == NULL || a64k_ndyn >= A64K_DYN_MAX)
 			panic("ydk_a64k: クラス %s の arm64 の並びの写しを作れない", first);
 		a64k_dyn[a64k_ndyn].x86vt = v;
 		a64k_dyn[a64k_ndyn].armsh = s;
-		a64k_dyn[a64k_ndyn].n = k->narm;
+		a64k_dyn[a64k_ndyn].n = ntot;
 		a64k_ndyn++;
 		a64k_reg_kinds(x, k->map, k->rk, k->narm);
 		lck_mtx_unlock(&a64k_mtx);
-		kprintf("ydk_a64k: カーネルのクラス %s を、祖先 %s の arm64 の並びで見せる\n", first, nm);
+		kprintf("ydk_a64k: カーネルのクラス %s を、祖先 %s の arm64 の並びで見せる%s\n", first, nm,
+		    ext_n != 0 ? " (仮想 IOAESAccelerator 枠あり)" : "");
 		return A64K_VA((s + 2));
 	}
 	panic("ydk_a64k: クラス %s の arm64 の並びが分からない (祖先が表に無い)", first);
