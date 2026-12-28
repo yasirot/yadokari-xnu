@@ -46,6 +46,8 @@ iPhone の IPSW から作ったディスクを起動しています。Xcode の�
 
 ## 仕組み
 
+![yadokari-xnu の構成。ユーザーモードに、macOS と iOS のプロセス (ydkproc.exe) と、XNU カーネル、kext、装置の代役の入った ydkd-xnu.exe がある。カーネルモードは Windows 11 の標準のまま](assets/architecture.svg)
+
 - カーネルは、XNU を Windows のプロセス (ydkd-xnu.exe) の中で動かします
 - macOS と iOS のプロセスは、1 つずつ別の Windows のプロセス (ydkproc.exe) になります
 - x86_64 のプログラムは、ホストの CPU がそのまま実行します。arm64e のプログラムは、変換器 (インタプリタと JIT) が動かします

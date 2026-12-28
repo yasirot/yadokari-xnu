@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 764" width="1200" height="764" role="img" aria-label="yadokari-xnu の構成" font-family="'Segoe UI','Yu Gothic UI','Hiragino Sans','Noto Sans JP','Noto Sans CJK JP',Meiryo,sans-serif">
+<!-- SPDX-License-Identifier: MIT -->
+<rect x="0.5" y="0.5" width="1199" height="763" rx="8" fill="#ffffff" stroke="#e0e0e0" stroke-width="1" />
+<rect x="24" y="24" width="1152" height="542" rx="6" fill="#f5f9fd" stroke="#b4d6fa" stroke-width="1" />
+<text x="44" y="54" font-size="17" fill="#0f6cbd" font-weight="600" text-anchor="start">ユーザーモード</text>
+<rect x="44" y="72" width="548" height="136" rx="6" fill="#ffffff" stroke="#d1d1d1" stroke-width="1" />
+<text x="60" y="99" font-size="15" fill="#242424" font-weight="600" text-anchor="start">x86_64 のプロセス</text>
+<text x="576" y="99" font-size="13" fill="#616161" font-weight="400" text-anchor="end">CPU がそのまま実行</text>
+<rect x="608" y="72" width="548" height="136" rx="6" fill="#ffffff" stroke="#d1d1d1" stroke-width="1" />
+<text x="624" y="99" font-size="15" fill="#242424" font-weight="600" text-anchor="start">arm64e のプロセス</text>
+<text x="1140" y="99" font-size="13" fill="#616161" font-weight="400" text-anchor="end">変換しながら実行</text>
+<rect x="60" y="116" width="168" height="74" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(74 140.0) scale(1.083)" fill="none" stroke="#0f6cbd" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M12 8.6a3.4 3.4 0 1 0 0 6.8a3.4 3.4 0 1 0 0-6.8M12 2.5v3.2M12 18.3v3.2M2.5 12h3.2M18.3 12h3.2M5.3 5.3l2.3 2.3M16.4 16.4l2.3 2.3M5.3 18.7l2.3-2.3M16.4 7.6l2.3-2.3"/></g>
+<text x="112" y="149.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">launchd</text>
+<text x="112" y="170.0" font-size="13" fill="#616161" font-weight="400" text-anchor="start">ydkproc.exe</text>
+<rect x="234" y="116" width="168" height="74" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(248 140.0) scale(1.083)" fill="none" stroke="#0f6cbd" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M3 12h18M12 3c-5.5 5.5-5.5 12.5 0 18M12 3c5.5 5.5 5.5 12.5 0 18"/></g>
+<text x="286" y="149.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">Safari</text>
+<text x="286" y="170.0" font-size="13" fill="#616161" font-weight="400" text-anchor="start">ydkproc.exe</text>
+<rect x="408" y="116" width="168" height="74" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(422 140.0) scale(1.083)" fill="none" stroke="#0f6cbd" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M3 4h18v16H3zM7 9l3 3l-3 3M12.5 15.5h5"/></g>
+<text x="460" y="149.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">ターミナル</text>
+<text x="460" y="170.0" font-size="13" fill="#616161" font-weight="400" text-anchor="start">ydkproc.exe</text>
+<rect x="624" y="116" width="168" height="74" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(638 140.0) scale(1.083)" fill="none" stroke="#0f6cbd" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M7 2.5h10v19H7zM10.5 18.5h3"/></g>
+<text x="676" y="149.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">SpringBoard</text>
+<text x="676" y="170.0" font-size="13" fill="#616161" font-weight="400" text-anchor="start">ydkproc.exe</text>
+<rect x="798" y="116" width="168" height="74" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(812 140.0) scale(1.083)" fill="none" stroke="#0f6cbd" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M3 5h18v14H3zM3 9h18"/></g>
+<text x="850" y="149.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">Finder</text>
+<text x="850" y="170.0" font-size="13" fill="#616161" font-weight="400" text-anchor="start">ydkproc.exe</text>
+<rect x="972" y="116" width="168" height="74" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(986 140.0) scale(1.083)" fill="none" stroke="#0f6cbd" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M12 2.5l8.5 4.8v9.4L12 21.5l-8.5-4.8V7.3zM3.5 7.3L12 12l8.5-4.7M12 12v9.5"/></g>
+<text x="1024" y="149.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">YdkSpin</text>
+<text x="1024" y="170.0" font-size="13" fill="#616161" font-weight="400" text-anchor="start">ydkproc.exe</text>
+<path d="M318 214V258" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M313 256L318 264L323 256Z" fill="#707070"/>
+<path d="M313 216L318 208L323 216Z" fill="#707070"/>
+<path d="M882 214V258" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M877 256L882 264L887 256Z" fill="#707070"/>
+<path d="M877 216L882 208L887 216Z" fill="#707070"/>
+<text x="600" y="241" font-size="14" fill="#616161" font-weight="400" text-anchor="middle">syscall、ページフォルト</text>
+<rect x="44" y="264" width="1112" height="282" rx="6" fill="#ffffff" stroke="#d1d1d1" stroke-width="1" />
+<text x="60" y="293" font-size="15" fill="#242424" font-weight="600" text-anchor="start">ydkd-xnu.exe</text>
+<text x="1140" y="293" font-size="13" fill="#616161" font-weight="400" text-anchor="end">1 つの Windows のプロセス</text>
+<rect x="60" y="312" width="650" height="84" rx="4" fill="#0f6cbd" stroke="#0f6cbd" stroke-width="1" />
+<g transform="translate(74 341.0) scale(1.083)" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M6 6h12v12H6zM9.5 9.5h5v5h-5zM9 2.5V6M15 2.5V6M9 18v3.5M15 18v3.5M2.5 9H6M2.5 15H6M18 9h3.5M18 15h3.5"/></g>
+<text x="112" y="350.0" font-size="15" fill="#ffffff" font-weight="600" text-anchor="start">XNU カーネル</text>
+<text x="112" y="371.0" font-size="13" fill="#dcebfa" font-weight="400" text-anchor="start">Apple の公開ソース + パッチ。CPU 1 個を Windows のスレッド 1 本が受け持つ</text>
+<rect x="766" y="312" width="374" height="84" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(780 341.0) scale(1.083)" fill="none" stroke="#0f6cbd" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M4 8h4.5a2.6 2.6 0 1 1 5 0H18v4.5a2.6 2.6 0 1 1 0 5V21H4z"/></g>
+<text x="818" y="350.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">kext</text>
+<text x="818" y="371.0" font-size="13" fill="#616161" font-weight="400" text-anchor="start">Apple のもの + 自前のもの</text>
+<path d="M716 354H760" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M718 349L710 354L718 359Z M758 349L766 354L758 359Z" fill="#707070"/>
+<path d="M953 396V424M161.6 424H1038.3999999999999" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M161.6 424V444" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M156.6 442L161.6 450L166.6 442Z" fill="#707070"/>
+<path d="M380.79999999999995 424V444" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M375.79999999999995 442L380.79999999999995 450L385.79999999999995 442Z" fill="#707070"/>
+<path d="M600.0 424V444" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M595.0 442L600.0 450L605.0 442Z" fill="#707070"/>
+<path d="M819.1999999999999 424V444" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M814.1999999999999 442L819.1999999999999 450L824.1999999999999 442Z" fill="#707070"/>
+<path d="M1038.3999999999999 424V444" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M1033.3999999999999 442L1038.3999999999999 450L1043.3999999999999 442Z" fill="#707070"/>
+<rect x="60.0" y="450" width="203.2" height="76" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(74.0 475.0) scale(1.083)" fill="none" stroke="#0f6cbd" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M4 6c0-4 16-4 16 0v12c0 4-16 4-16 0zM4 6c0 4 16 4 16 0M4 12c0 4 16 4 16 0"/></g>
+<text x="112.0" y="484.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">ディスク</text>
+<text x="112.0" y="505.0" font-size="13" fill="#616161" font-weight="400" text-anchor="start">イメージのファイル</text>
+<rect x="279.2" y="450" width="203.2" height="76" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(293.2 475.0) scale(1.083)" fill="none" stroke="#0f6cbd" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M2.5 4h19v12.5h-19zM12 16.5v4M8 20.5h8"/></g>
+<text x="331.2" y="484.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">画面と入力</text>
+<text x="331.2" y="505.0" font-size="13" fill="#616161" font-weight="400" text-anchor="start">窓、キー、マウス</text>
+<rect x="498.4" y="450" width="203.2" height="76" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(512.4 475.0) scale(1.083)" fill="none" stroke="#0f6cbd" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M3 9.5h4l5-4.5v14l-5-4.5H3zM15.5 9c2 2 2 4 0 6M18.3 6.5c3.6 3.6 3.6 7.4 0 11"/></g>
+<text x="550.4" y="484.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">音</text>
+<text x="550.4" y="505.0" font-size="13" fill="#616161" font-weight="400" text-anchor="start">出力</text>
+<rect x="717.5999999999999" y="450" width="203.2" height="76" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(731.5999999999999 475.0) scale(1.083)" fill="none" stroke="#0f6cbd" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M9 3h6v5H9zM2.5 16h6v5h-6zM15.500 16h6v5h-6zM12 8v4M5.5 16v-4h13v4"/></g>
+<text x="769.5999999999999" y="484.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">通信</text>
+<text x="769.5999999999999" y="505.0" font-size="13" fill="#616161" font-weight="400" text-anchor="start">ユーザーモードの NAT</text>
+<rect x="936.8" y="450" width="203.2" height="76" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(950.8 475.0) scale(1.083)" fill="none" stroke="#0f6cbd" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M2.500 6h19v11h-19zM8 9a2.6 2.6 0 1 0 0 5.200a2.6 2.6 0 1 0 0-5.200M16 9a2.6 2.6 0 1 0 0 5.200a2.6 2.6 0 1 0 0-5.200M5 17v3M9 17v3"/></g>
+<text x="988.8" y="484.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">reims-vgpu</text>
+<text x="988.8" y="505.0" font-size="13" fill="#616161" font-weight="400" text-anchor="start">Metal → Vulkan</text>
+<text x="60" y="431" font-size="14" fill="#242424" font-weight="600" text-anchor="start">装置の代役</text>
+<rect x="24" y="604" width="1152" height="136" rx="6" fill="#f5f5f5" stroke="#d1d1d1" stroke-width="1" />
+<text x="44" y="722" font-size="17" fill="#424242" font-weight="600" text-anchor="start">カーネルモード</text>
+<text x="1156" y="722" font-size="13" fill="#616161" font-weight="400" text-anchor="end">Windows 11 の標準のまま。追加のドライバーは無い</text>
+<path d="M24 585H1176" fill="none" stroke="#8a8a8a" stroke-width="1.5" stroke-dasharray="7 6"/>
+<path d="M161.6 532V618" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M156.6 616L161.6 624L166.6 616Z" fill="#707070"/>
+<path d="M156.6 534L161.6 526L166.6 534Z" fill="#707070"/>
+<path d="M380.79999999999995 532V618" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M375.79999999999995 616L380.79999999999995 624L385.79999999999995 616Z" fill="#707070"/>
+<path d="M375.79999999999995 534L380.79999999999995 526L385.79999999999995 534Z" fill="#707070"/>
+<path d="M600.0 526V618" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M595.0 616L600.0 624L605.0 616Z" fill="#707070"/>
+<path d="M819.1999999999999 532V618" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M814.1999999999999 616L819.1999999999999 624L824.1999999999999 616Z" fill="#707070"/>
+<path d="M814.1999999999999 534L819.1999999999999 526L824.1999999999999 534Z" fill="#707070"/>
+<path d="M1038.3999999999999 526V618" fill="none" stroke="#707070" stroke-width="1.5" />
+<path d="M1033.3999999999999 616L1038.3999999999999 624L1043.3999999999999 616Z" fill="#707070"/>
+<rect x="60.0" y="624" width="203.2" height="64" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(74.0 643.0) scale(1.083)" fill="none" stroke="#616161" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M3 5h6l2 2.500h10V19.500H3z"/></g>
+<text x="112.0" y="661.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">ファイルシステム</text>
+<rect x="279.2" y="624" width="203.2" height="64" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(293.2 643.0) scale(1.083)" fill="none" stroke="#616161" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z"/></g>
+<text x="331.2" y="661.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">ウィンドウ</text>
+<rect x="498.4" y="624" width="203.2" height="64" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(512.4 643.0) scale(1.083)" fill="none" stroke="#616161" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M3 9.5h4l5-4.5v14l-5-4.5H3zM15.5 9c2 2 2 4 0 6M18.3 6.5c3.6 3.6 3.6 7.4 0 11"/></g>
+<text x="550.4" y="661.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">オーディオ</text>
+<rect x="717.5999999999999" y="624" width="203.2" height="64" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(731.5999999999999 643.0) scale(1.083)" fill="none" stroke="#616161" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M9 3h6v5H9zM2.5 16h6v5h-6zM15.500 16h6v5h-6zM12 8v4M5.5 16v-4h13v4"/></g>
+<text x="769.5999999999999" y="661.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">ネットワーク</text>
+<rect x="936.8" y="624" width="203.2" height="64" rx="4" fill="#ffffff" stroke="#c7c7c7" stroke-width="1" />
+<g transform="translate(950.8 643.0) scale(1.083)" fill="none" stroke="#616161" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="M2.500 6h19v11h-19zM8 9a2.6 2.6 0 1 0 0 5.200a2.6 2.6 0 1 0 0-5.200M16 9a2.6 2.6 0 1 0 0 5.200a2.6 2.6 0 1 0 0-5.200M5 17v3M9 17v3"/></g>
+<text x="988.8" y="661.0" font-size="15" fill="#242424" font-weight="600" text-anchor="start">GPU ドライバー</text>
+</svg>
