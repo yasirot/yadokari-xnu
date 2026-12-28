@@ -24,8 +24,18 @@ void hostfb_start(void);
 void hostfb_set_source(const uint8_t *pixels);
 /* 大きさ付き (ゲストがモードを替えた時。w x h の BGRA) */
 void hostfb_set_source_sized(const uint8_t *pixels, uint32_t w, uint32_t h);
+/* マルチディスプレイ版 (display 0..3) */
+#define HOSTFB_MAX_DISP 4
+void hostfb_set_display_count(uint32_t nd);
+int hostfb_login_disp(void);
+void hostfb_set_display_source(uint32_t idx, const uint8_t *pixels, uint32_t w, uint32_t h);
 /* 窓を隠す (YDK_GPU_WINDOW=1 で、画面を Reims の窓が出す時) */
 void hostfb_hide(void);
+/* シームレスモード: デスクトップ窓の表示/非表示、GPU FB の一部切り出し描画、ホストカーソル適用 */
+void hostfb_show_desktop(int show);
+void hostfb_blit_crop(void *hdc, int dx, int dy, int dw, int dh, int gx, int gy, int gw, int gh, uint32_t disp_w, uint32_t disp_h);
+void hostfb_blit_crop_display(uint32_t idx, void *hdc, int dx, int dy, int dw, int dh, int gx, int gy, int gw, int gh, uint32_t disp_w, uint32_t disp_h);
+int hostfb_apply_host_cursor(double scale);
 
 /*
  * 環境変数 YDK_HOST_CURSOR=1: ゲストのカーソルの形 (GPU の cursor の callback。RGBA、straight alpha) から Windows の
@@ -35,6 +45,10 @@ void hostfb_hide(void);
 int hostfb_host_cursor(void);
 void hostfb_cursor_glyph(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t hot_x, uint32_t hot_y);
 void hostfb_cursor_show(int show);
+void hostfb_cursor_show_disp(uint32_t disp, int show);
+
+/* ゲストを待たずに終わらせる (main.c。終了コード 13)。ディスクのイメージに届いた分は書き出す */
+void __attribute__((noreturn)) host_force_off(void);
 
 /* 画面を BMP に書く (YDK_FB_DUMP=ファイル) */
 void hostfb_dump(void);

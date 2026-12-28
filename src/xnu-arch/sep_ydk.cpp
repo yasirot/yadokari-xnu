@@ -18,12 +18,14 @@
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <pexpert/pexpert.h>
 
 extern "C" {
 bool ydk_a64_self(void);
+bool ydk_ios_on(void);
 struct proc *current_proc(void);
 void proc_selfname(char *buf, int size);
 int csproc_get_platform_binary(struct proc *p);
@@ -32,6 +34,9 @@ bool ydk_proc_has_arg(const char *arg); /* a64k_sysctl_ydk.c */
 /* パッチ 0066 が呼ぶ。IOUserClient.cpp の extern "C" の中で宣言されるので C の名前になる */
 IORegistryEntry *ydk_sep_from_path(const char *path);
 void ydk_sep_matching(OSDictionary *dict);
+/* パッチ 0073 が呼ぶ (IOTaskRegistryCompatibilityMatching / callExternalMethod)。ydk_ios=1 のときだけ動く */
+void ydk_ios_matching(OSDictionary *dict);
+IOReturn ydk_ios_external_method(IOUserClient *uc, uint32_t selector, IOExternalMethodArguments *args, IOReturn ret);
 }
 
 static bool
@@ -191,4 +196,227 @@ ydk_sep_matching(OSDictionary *dict)
 		dict->setObject(gIOProviderClassKey, n);
 		n->release();
 	}
+}
+
+/* ydk_ios=1: ReimsGraphics の display 0 (IOMobileFramebuffer) を内蔵画面 (external なし) に切り替える */
+static void
+ydk_ios_fix_display_internal(void)
+{
+	static int done;
+	if (__atomic_load_n(&done, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	OSDictionary *m = IOService::serviceMatching("IOMobileFramebuffer");
+	if (m == NULL) {
+		return;
+	}
+	OSIterator *it = IOService::getMatchingServices(m);
+	m->release();
+	if (it == NULL) {
+		return;
+	}
+	int fixed = 0;
+	while (IOService *svc = OSDynamicCast(IOService, it->getNextObject())) {
+		const char *cls = svc->getMetaClass()->getClassName();
+		if (svc->getProperty("external") != NULL) {
+			svc->removeProperty("external");
+			fixed++;
+			IOLog("ydk_ios: removed external from %s (%s)\n", svc->getName(), cls);
+		}
+		IORegistryEntry *prov = svc->getParentEntry(gIOServicePlane);
+		if (prov != NULL && prov->getProperty("external") != NULL) {
+			prov->removeProperty("external");
+			fixed++;
+			IOLog("ydk_ios: removed external from provider %s\n", prov->getName());
+		}
+		const IORegistryPlane *dtp = IORegistryEntry::getPlane("IODeviceTree");
+		IORegistryEntry *dt = dtp != NULL ? svc->getParentEntry(dtp) : NULL;
+		if (dt != NULL && dt->getProperty("external") != NULL) {
+			dt->removeProperty("external");
+			fixed++;
+			IOLog("ydk_ios: removed external from DT %s\n", dt->getName());
+		}
+	}
+	it->release();
+	if (fixed > 0 && __atomic_exchange_n(&done, 1, __ATOMIC_RELEASE) == 0) {
+		IOLog("ydk_ios: marked %d IOMobileFramebuffer display(s) as internal (removed external property)\n", fixed);
+	}
+}
+
+/* ydk_ios=1: iOS のフレームワークが探すサービス名を macOS kext のクラス名へ読み替える */
+void
+ydk_ios_matching(OSDictionary *dict)
+{
+	if (!ydk_ios_on() || dict == NULL) {
+		return;
+	}
+	OSString *c = OSDynamicCast(OSString, dict->getObject(gIOProviderClassKey));
+	OSString *nm = OSDynamicCast(OSString, dict->getObject(gIONameMatchKey));
+	if (c != NULL && c->isEqualTo("IOMobileFramebuffer")) {
+		ydk_ios_fix_display_internal();
+	}
+	if ((c != NULL && c->isEqualTo("IOCoreSurfaceRoot")) ||
+	    (nm != NULL && nm->isEqualTo("IOCoreSurfaceRoot"))) {
+		if (nm != NULL && nm->isEqualTo("IOCoreSurfaceRoot")) {
+			dict->removeObject(gIONameMatchKey);
+		}
+		OSString *n = OSString::withCString("IOSurfaceRoot");
+		if (n != NULL) {
+			dict->setObject(gIOProviderClassKey, n);
+			n->release();
+		}
+		static int logged;
+		if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 10) {
+			char name[32] = "";
+			proc_selfname(name, sizeof(name));
+			IOLog("ydk_ios: matching IOCoreSurfaceRoot -> IOSurfaceRoot (%s)\n", name);
+		}
+		return;
+	}
+	if (c != NULL && (c->isEqualTo("IOAcceleratorES") || c->isEqualTo("AGXAccelerator"))) {
+		char orig[32] = "";
+		if (c->getCStringNoCopy() != NULL) {
+			strlcpy(orig, c->getCStringNoCopy(), sizeof(orig));
+		}
+		OSString *n = OSString::withCString("RgfxAccelerator");
+		if (n != NULL) {
+			dict->setObject(gIOProviderClassKey, n);
+			n->release();
+		}
+		static int acc_logged;
+		if (__atomic_add_fetch(&acc_logged, 1, __ATOMIC_RELAXED) <= 20) {
+			char name[32] = "";
+			proc_selfname(name, sizeof(name));
+			IOLog("ydk_ios: matching %s -> RgfxAccelerator (%s)\n", orig, name);
+		}
+		return;
+	}
+	/* backboardd / SpringBoard / PreBoard の IOKit matching (ゲームコントローラ以外) を少し記録する */
+	char name[32] = "";
+	proc_selfname(name, sizeof(name));
+	if (strcmp(name, "backboardd") == 0 || strcmp(name, "SpringBoard") == 0 || strcmp(name, "PreBoard") == 0) {
+		if (dict->getObject("IOPropertyMatch") == NULL &&
+		    dict->getObject("GameControllerSupport") == NULL) {
+			static int ui_logged;
+			if (__atomic_add_fetch(&ui_logged, 1, __ATOMIC_RELAXED) <= 50) {
+				OSSerialize *s = OSSerialize::withCapacity(256);
+				if (s != NULL && dict->serialize(s)) {
+					IOLog("ydk_ios: %s match %.300s\n", name, s->text());
+				}
+				OSSafeReleaseNULL(s);
+			}
+		}
+	}
+}
+
+/*
+ * ydk_ios=1: SEP / systembag.kb が無い環境では AppleKeyStore の lock_state 系 (sel 7 / 17) が
+ * kIOReturnNotFound (0xe00002f0) を返し、iOS 全体が「初回ロック解除前 (BFU)」と誤認して
+ * PreBoard ("Press home to upgrade") と com.apple.datamigrator で止まる。
+ * lockstate = no_passcode (0x2) | unlocked_since_boot (0x4) = 0x6 を返してロック解除済みとして進める。
+ */
+IOReturn
+ydk_ios_external_method(IOUserClient *uc, uint32_t selector, IOExternalMethodArguments *args, IOReturn ret)
+{
+	if (!ydk_ios_on() || ret == kIOReturnSuccess || uc == NULL || args == NULL) {
+		return ret;
+	}
+	if (strcmp(uc->getMetaClass()->getClassName(), "AppleKeyStoreUserClient") != 0) {
+		return ret;
+	}
+	static int aks_logged;
+	static int sb_aks_logged;
+	char name[32] = "";
+	proc_selfname(name, sizeof(name));
+	bool is_sb = (strcmp(name, "SpringBoard") == 0);
+	if (__atomic_add_fetch(&aks_logged, 1, __ATOMIC_RELAXED) <= 20 ||
+	    (is_sb && __atomic_add_fetch(&sb_aks_logged, 1, __ATOMIC_RELAXED) <= 15)) {
+		IOLog("ydk_ios: AKS fail sel=%u ret=%#x (%s) inS=%u outS=%u inSt=%u outSt=%u desc=%d/%llu\n",
+		    selector, (unsigned)ret, name,
+		    args->scalarInputCount, args->scalarOutputCount,
+		    args->structureInputSize, args->structureOutputSize,
+		    args->structureOutputDescriptor != NULL ? 1 : 0,
+		    (unsigned long long)args->structureOutputDescriptorSize);
+	}
+	if (selector == 7 &&
+	    args->scalarOutput != NULL && args->scalarOutputCount >= 1 &&
+	    args->structureOutputSize == 0) {
+		args->scalarOutput[0] = 0x4; /* unlocked (bit0=0), no_passcode (bit1=0), unlocked_since_boot (bit2=1) */
+		for (uint32_t i = 1; i < args->scalarOutputCount; i++) {
+			args->scalarOutput[i] = 0;
+		}
+		return kIOReturnSuccess;
+	}
+	if (selector == 14 &&
+	    args->scalarOutput != NULL && args->scalarOutputCount >= 1 &&
+	    args->structureOutputSize == 0) {
+		args->scalarOutput[0] = 0;
+		return kIOReturnSuccess;
+	}
+	if (selector == 17 || selector == 35) {
+		/*
+		 * AppleKeyStore::get_device_state (sel 17 / 35) が返す DER 辞書:
+		 * SET { SEQ(UTF8 "ss", INT 4), SEQ(UTF8 "sls", INT 0), SEQ(UTF8 "mua", INT 11), ... }
+		 * ss=0x4 (bit0=locked=0, bit1=has_passcode=0, bit2=unlocked_since_boot=1), sls=0 (unlocked), mua=11
+		 */
+		static const uint8_t aks_unlocked_der[158] = {
+			0x31, 0x81, 0x9b, 0x30, 0x07, 0x0c, 0x02, 0x62, 0x68, 0x02, 0x01, 0x00,
+			0x30, 0x07, 0x0c, 0x02, 0x6c, 0x74, 0x02, 0x01, 0x00, 0x30, 0x07, 0x0c,
+			0x02, 0x73, 0x62, 0x02, 0x01, 0x00, 0x30, 0x07, 0x0c, 0x02, 0x73, 0x73,
+			0x02, 0x01, 0x04, 0x30, 0x08, 0x0c, 0x03, 0x63, 0x78, 0x77, 0x02, 0x01,
+			0x00, 0x30, 0x08, 0x0c, 0x03, 0x6d, 0x75, 0x61, 0x02, 0x01, 0x0b, 0x30,
+			0x08, 0x0c, 0x03, 0x73, 0x61, 0x73, 0x02, 0x01, 0x00, 0x30, 0x08, 0x0c,
+			0x03, 0x73, 0x66, 0x61, 0x02, 0x01, 0x00, 0x30, 0x08, 0x0c, 0x03, 0x73,
+			0x67, 0x73, 0x02, 0x01, 0x00, 0x30, 0x08, 0x0c, 0x03, 0x73, 0x6c, 0x73,
+			0x02, 0x01, 0x00, 0x30, 0x08, 0x0c, 0x03, 0x73, 0x6d, 0x73, 0x02, 0x01,
+			0x00, 0x30, 0x09, 0x0c, 0x04, 0x73, 0x67, 0x70, 0x65, 0x02, 0x01, 0x00,
+			0x30, 0x09, 0x0c, 0x04, 0x73, 0x72, 0x63, 0x64, 0x02, 0x01, 0x00, 0x30,
+			0x19, 0x0c, 0x05, 0x75, 0x75, 0x75, 0x69, 0x64, 0x04, 0x10, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00,
+		};
+		if (args->structureOutputDescriptor != NULL) {
+			if (args->structureOutputDescriptorSize >= sizeof(aks_unlocked_der) &&
+			    args->structureOutputDescriptor->prepare(kIODirectionIn) == kIOReturnSuccess) {
+				args->structureOutputDescriptor->writeBytes(0, aks_unlocked_der, sizeof(aks_unlocked_der));
+				args->structureOutputDescriptor->complete(kIODirectionIn);
+				args->structureOutputDescriptorSize = sizeof(aks_unlocked_der);
+				return kIOReturnSuccess;
+			}
+		} else if (args->structureOutput != NULL &&
+		    args->structureOutputSize >= sizeof(aks_unlocked_der)) {
+			memcpy(args->structureOutput, aks_unlocked_der, sizeof(aks_unlocked_der));
+			args->structureOutputSize = sizeof(aks_unlocked_der);
+			return kIOReturnSuccess;
+		}
+	}
+	if (selector == 31) {
+		/*
+		 * AppleKeyStore::get_configuration (sel 31) が返す DER 辞書:
+		 * SET { cf=0, gp=0, epp=0, etp=0, mua=11 }
+		 */
+		static const uint8_t aks_config_der[50] = {
+			0x31, 0x30,
+			0x30, 0x07, 0x0c, 0x02, 0x63, 0x66, 0x02, 0x01, 0x00,
+			0x30, 0x07, 0x0c, 0x02, 0x67, 0x70, 0x02, 0x01, 0x00,
+			0x30, 0x08, 0x0c, 0x03, 0x65, 0x70, 0x70, 0x02, 0x01, 0x00,
+			0x30, 0x08, 0x0c, 0x03, 0x65, 0x74, 0x70, 0x02, 0x01, 0x00,
+			0x30, 0x08, 0x0c, 0x03, 0x6d, 0x75, 0x61, 0x02, 0x01, 0x0b,
+		};
+		if (args->structureOutputDescriptor != NULL) {
+			if (args->structureOutputDescriptorSize >= sizeof(aks_config_der) &&
+			    args->structureOutputDescriptor->prepare(kIODirectionIn) == kIOReturnSuccess) {
+				args->structureOutputDescriptor->writeBytes(0, aks_config_der, sizeof(aks_config_der));
+				args->structureOutputDescriptor->complete(kIODirectionIn);
+				args->structureOutputDescriptorSize = sizeof(aks_config_der);
+				return kIOReturnSuccess;
+			}
+		} else if (args->structureOutput != NULL &&
+		    args->structureOutputSize >= sizeof(aks_config_der)) {
+			memcpy(args->structureOutput, aks_config_der, sizeof(aks_config_der));
+			args->structureOutputSize = sizeof(aks_config_der);
+			return kIOReturnSuccess;
+		}
+	}
+	return ret;
 }

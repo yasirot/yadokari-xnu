@@ -1,0 +1,109 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0074] kauth: use iOS compat GUID translation when ydk_ios=1
+
+iOS does not run macOS's opendirectoryd identity resolver (real iOS XNU is
+built with CONFIG_EXT_RESOLVER=0). Under macOS XNU's CONFIG_EXT_RESOLVER=1,
+every ACL check that calls kauth_cred_getguid() misses the empty resolver
+cache, sleeps for hz/2 (500 ms) inside kauth_resolver_submit(), and then
+fails with EIO.
+
+When ydk_ios=1 is active, handle kauth_cred_cache_lookup() with XNU's own
+CONFIG_EXT_RESOLVER==0 compatibility prefix translation so UID/GID<->GUID
+lookups succeed immediately without blocking, leaving macOS boots untouched.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-27.
+
+Portions Copyright (c) 2004-2020 Apple Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/kern_credential.c
++++ b/bsd/kern/kern_credential.c
+@@ -2468,6 +2468,10 @@
+  *		EINVAL				Unknown source identity type
+  */
+ #if CONFIG_EXT_RESOLVER
++#if defined(YDK_XNU_USER)
++extern bool ydk_ios_on(void);
++#endif
++
+ static int
+ kauth_cred_cache_lookup(int from, int to, void *src, void *dst)
+ {
+@@ -2478,6 +2482,58 @@
+ 	int (* expired)(struct kauth_identity *kip);
+ 	char *namebuf = NULL;
+ 
++#if defined(YDK_XNU_USER)
++	if (ydk_ios_on()) {
++		static const uuid_t _user_compat_prefix = {0xff, 0xff, 0xee, 0xee, 0xdd, 0xdd, 0xcc, 0xcc, 0xbb, 0xbb, 0xaa, 0xaa, 0x00, 0x00, 0x00, 0x00};
++		static const uuid_t _group_compat_prefix = {0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0x00, 0x00, 0x00, 0x00};
++		const size_t compat_prefix_len = sizeof(uuid_t) - sizeof(id_t);
++
++		switch (from) {
++		case KI_VALID_UID: {
++			id_t uid = htonl(*(id_t *)src);
++			if (to == KI_VALID_GUID) {
++				uint8_t *uu = dst;
++				memcpy(uu, _user_compat_prefix, sizeof(_user_compat_prefix));
++				memcpy(&uu[compat_prefix_len], &uid, sizeof(uid));
++				return 0;
++			}
++			break;
++		}
++		case KI_VALID_GID: {
++			id_t gid = htonl(*(id_t *)src);
++			if (to == KI_VALID_GUID) {
++				uint8_t *uu = dst;
++				memcpy(uu, _group_compat_prefix, sizeof(_group_compat_prefix));
++				memcpy(&uu[compat_prefix_len], &gid, sizeof(gid));
++				return 0;
++			}
++			break;
++		}
++		case KI_VALID_GUID: {
++			const uint8_t *uu = src;
++			if (to == KI_VALID_UID) {
++				if (memcmp(uu, _user_compat_prefix, compat_prefix_len) == 0) {
++					id_t uid;
++					memcpy(&uid, &uu[compat_prefix_len], sizeof(uid));
++					*(id_t *)dst = ntohl(uid);
++					return 0;
++				}
++			} else if (to == KI_VALID_GID) {
++				if (memcmp(uu, _group_compat_prefix, compat_prefix_len) == 0) {
++					id_t gid;
++					memcpy(&gid, &uu[compat_prefix_len], sizeof(gid));
++					*(id_t *)dst = ntohl(gid);
++					return 0;
++				}
++			}
++			break;
++		}
++		default:
++			break;
++		}
++		return ENOENT;
++	}
++#endif
+ 	KAUTH_DEBUG("CACHE - translate %d to %d", from, to);
+ 
+ 	/*

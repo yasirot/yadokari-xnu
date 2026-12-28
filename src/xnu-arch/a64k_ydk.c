@@ -530,6 +530,16 @@ a64k_from_x86(const uint64_t *regs, const uint64_t *stk, uint64_t target)
 		d->rt[1]++;
 		kprintf("ydk_a64k: x86_64 から %s の image+%#llx を呼んだ\n", d->name, target - d->img);
 	}
+	extern bool ydk_ios_on(void);
+	if (ydk_ios_on() && d != NULL && strcmp(d->name, "ai.aneesiqbal.ReimsGraphics") == 0 &&
+	    target - d->img == 0x177e4 && a[3] == 1) {
+		static int rgfx_t1_logged;
+		if (rgfx_t1_logged < 8) {
+			rgfx_t1_logged++;
+			kprintf("ydk_ios: RgfxAccelerator::newUserClient type 1 -> 5 (IOGPUDevice)\n");
+		}
+		a[3] = 5;
+	}
 	uint8_t *iomfb_args = NULL;
 	uint64_t orig_in_ptr = 0;
 	uint32_t orig_in_sz = 0;

@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hostclip.h"
+#include "hostseamless.h"
 
 #define HOSTCLIP_MAX (1024 * 1024)
 #define WM_HOSTCLIP_SET (WM_APP + 1)
@@ -275,6 +276,10 @@ void hostclip_run_push(const char *cmd)
 
 int64_t hostclip_call(uint32_t op, char *buf, uint64_t len, uint64_t *need)
 {
+	if (op == 3)
+		return hostseamless_update(buf, len);
+	if (op == 4)
+		return hostseamless_pop_cmd(buf, len);
 	if (!enabled)
 		return -1;
 	if (op == 2) {

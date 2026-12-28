@@ -215,6 +215,9 @@ struct uproc {
 	volatile uint8_t a64_trimmed;   /* 1: 休止縮小済み (再び動いたら 0 に戻す) */
 	volatile uint8_t sv_hibernated; /* 1: u->sv の中に hib != 0 のエントリがある */
 	volatile LONG mapped_hib_n;     /* u->mapped の中で PS_HIB (休止中) のページ数 */
+	volatile LONG64 hib_lo;         /* 休止中 (PS_HIB) ページの仮想番地の下限 */
+	volatile LONG64 hib_hi;         /* 休止中 (PS_HIB) ページの仮想番地の上限 (排他) */
+	volatile LONG64 hib_bloom[32];  /* 64KB 塊の 2048 ビット Bloom filter (hib_fault_try のロック無し除外) */
 	/* YDK_RZ_COUNT=1: red zone の重なりの数え (rzcount.h)。デバッガーの口は見込みを書く。ctxbuf は XSTATE の CONTEXT */
 	struct rzc_hdr *rzc;
 	void *rz_ctxbuf;
@@ -5629,6 +5632,9 @@ static int uproc_reuse_exec(struct uproc *u, int from_kern, int to_veh)
 	u->a64_trimmed = 0;
 	u->a64_last_sec = 0;
 	u->mapped_hib_n = 0;
+	u->hib_lo = 0;
+	u->hib_hi = 0;
+	memset((void *)u->hib_bloom, 0, sizeof u->hib_bloom);
 	u->hybrid_checked = 1;
 	u->trace_left = 0;
 	u->nexc_all = 0;
@@ -6931,6 +6937,25 @@ static void a64_clear_slot(struct uproc *u, int utid)
 	u->poisoned[utid] = 0;
 }
 
+static inline uint32_t hib_bloom_bit(uint64_t chunk64k)
+{
+	return (uint32_t)(((chunk64k >> 16) * 0x9e3779b97f4a7c15ull) >> 53); /* 0..2047 */
+}
+
+static void hib_note_range(struct uproc *u, uint64_t lo, uint64_t hi)
+{
+	for (uint64_t c = lo; c < hi; c += 0x10000) {
+		uint32_t b = hib_bloom_bit(c);
+		InterlockedOr64(&u->hib_bloom[b >> 6], (LONG64)(1ull << (b & 63)));
+	}
+	uint64_t cur_lo = (uint64_t)u->hib_lo;
+	if (!cur_lo || lo < cur_lo)
+		InterlockedExchange64(&u->hib_lo, (LONG64)lo);
+	uint64_t cur_hi = (uint64_t)u->hib_hi;
+	if (hi > cur_hi)
+		InterlockedExchange64(&u->hib_hi, (LONG64)hi);
+}
+
 /* 休止中 arm64 プロセスの通常ゲストビュー (u->mapped) を 64 KB 塊単位で MEM_FREE へ戻す (map_cs + sv_lock 共有保持中) */
 static void map_hib_locked(struct uproc *u)
 {
@@ -6940,6 +6965,11 @@ static void map_hib_locked(struct uproc *u)
 	pta_evict(u, 0, UINT64_MAX);
 	const uint64_t lo_lim = 0x100000000ull, hi_lim = 0x7ff000000000ull;
 	int64_t nhib_pg = 0;
+	if (u->mapped_hib_n == 0) {
+		u->hib_lo = 0;
+		u->hib_hi = 0;
+		memset((void *)u->hib_bloom, 0, sizeof u->hib_bloom);
+	}
 
 	/* パス 1: PS_BIG (64 KB 以上の大ビュー) をビュー単位で即 MEM_FREE 解放 */
 	for (size_t j = 0; j < s->cap; j++) {
@@ -6963,6 +6993,7 @@ static void map_hib_locked(struct uproc *u)
 		}
 		if (!all_ok)
 			continue;
+		hib_note_range(u, vh, vh + vsz);
 		if (!sv_uv2(u->proc, (void *)(uintptr_t)vh, 0))
 			continue;
 		for (uint64_t o = 0; o < vsz; o += 0x10000) {
@@ -7045,6 +7076,7 @@ static void map_hib_locked(struct uproc *u)
 		}
 		if (!ok || nmv == 0)
 			continue;
+		hib_note_range(u, c, c + 0x10000);
 		int unmapped_all = 1;
 		for (int i = 0; i < nmv; i++) {
 			if (!sv_uv2(u->proc, (void *)(uintptr_t)mv[i], MEM_PRESERVE_PLACEHOLDER)) {
@@ -7136,6 +7168,12 @@ static int hib_fault_try(struct uproc *u, int32_t id, int t)
 	if (s->kind != YDK_UEV_FAULT)
 		return 0;
 	uint64_t va = s->addr & ~0xfffull;
+	uint64_t lo = (uint64_t)u->hib_lo, hi = (uint64_t)u->hib_hi;
+	if (va < lo || va >= hi)
+		return 0;
+	uint32_t bb = hib_bloom_bit(va & ~0xffffull);
+	if (!((uint64_t)u->hib_bloom[bb >> 6] & (1ull << (bb & 63))))
+		return 0;
 	map_lock(u, "hibfault");
 	uint64_t cur = u->mapped ? ps_val(u->mapped, va) : 0;
 	if (!(cur & PS_HIB)) {

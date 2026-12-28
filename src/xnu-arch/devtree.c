@@ -513,19 +513,37 @@ ydk_devtree_build(uint32_t *len)
 	 */
 	uint64_t smbios_pa = ydk_host->smbios_kv != NULL ? smbios_place() : 0;
 	/* arm64 のプロセスと kext を動かす時 (ydk_a64=1) だけ置く節 (下の /arm-io、/product、/chosen/manifest-properties) */
-	uint32_t a64n = 0;
+	uint32_t a64n = 0, iosn = 0;
 	const char *a64v = cmd_arg("ydk_a64=", &a64n);
+	const char *iosv = cmd_arg("ydk_ios=", &iosn);
 	int a64 = a64v != NULL && a64n == 1 && a64v[0] == '1';
-	dt_node(7 + (serial_len != 0), 4 + (smbios_pa != 0) + (a64 ? 2 : 0));
-	dt_prop_str("name", "device-tree");
-	dt_prop("compatible", compat, compat_len);
-	dt_prop_str("model", model);
-	dt_prop_str("product-name", product);
-	dt_prop_str("target-type", "Mac");
-	dt_prop_str("manufacturer", manu);
-	dt_prop_str("board-id", board);
-	if (serial_len) {
-		dt_prop("serial-number", sm_serial, serial_len);
+	int ios = a64 && iosv != NULL && iosn == 1 && iosv[0] == '1';
+	if (ios) {
+		static const char ios_compat[] = "D93AP\0iPhone17,1\0AppleARM\0yadokari-xnu";
+		dt_node(8 + (serial_len != 0), 4 + (smbios_pa != 0) + 3); /* +/arm-io, /product, /filesystems */
+		dt_prop_str("name", "device-tree");
+		dt_prop("compatible", ios_compat, sizeof(ios_compat));
+		dt_prop_str("model", "iPhone17,1");
+		dt_prop_str("product-name", "iPhone 16 Pro");
+		dt_prop_str("target-type", "D93");
+		dt_prop_str("target-sub-type", "D93AP");
+		dt_prop_str("manufacturer", "Apple Inc.");
+		dt_prop_str("board-id", "D93AP");
+		if (serial_len) {
+			dt_prop("serial-number", sm_serial, serial_len);
+		}
+	} else {
+		dt_node(7 + (serial_len != 0), 4 + (smbios_pa != 0) + (a64 ? 2 : 0));
+		dt_prop_str("name", "device-tree");
+		dt_prop("compatible", compat, compat_len);
+		dt_prop_str("model", model);
+		dt_prop_str("product-name", product);
+		dt_prop_str("target-type", "Mac");
+		dt_prop_str("manufacturer", manu);
+		dt_prop_str("board-id", board);
+		if (serial_len) {
+			dt_prop("serial-number", sm_serial, serial_len);
+		}
 	}
 
 	uint64_t seed[8];
@@ -582,7 +600,7 @@ ydk_devtree_build(uint32_t *len)
 			rootmatch_len = (uint32_t)(hl + rl + sizeof(tail));
 		}
 	}
-	dt_node(6 + (rootsnap_len != 0) + 2 * (bootuuid_len != 0) + (rootmatch_len != 0) + (a64 ? 4 : 0), 1 + (a64 ? 1 : 0)); /* /chosen */
+	dt_node(6 + (rootsnap_len != 0) + 2 * (bootuuid_len != 0) + (rootmatch_len != 0) + (a64 ? 5 : 0) + (ios ? 13 : 0), 1 + (a64 ? 1 : 0)); /* /chosen */
 	dt_prop_str("name", "chosen");
 	if (rootsnap_len) {
 		dt_prop("root-snapshot-name", rootsnap, rootsnap_len);
@@ -606,6 +624,12 @@ ydk_devtree_build(uint32_t *len)
 		 * (cryptexd、mobileassetd、kmutil)
 		 */
 		dt_prop_str("crypto-hash-method", "sha2-384");
+		/*
+		 * /chosen/osenvironment (ydk_a64=1 の時だけ): Apple Silicon の iBoot が置く値 ("macos")。
+		 * /usr/libexec/IOMFB_bics_daemon が起動時に IODeviceTree:/chosen の "osenvironment" を読み、
+		 * NULL チェックより先に CFDataGetLength() を呼ぶため、無いと毎起動 SIGSEGV (0x0) で落ちる
+		 */
+		dt_prop_str("osenvironment", ios ? "iphoneos" : "macos");
 		/*
 		 * /chosen/mac-address-{wifi0,bluetooth0,ethernet0} (ydk_a64=1 の時だけ): arm64 の libMobileGestalt.dylib は
 		 * WifiAddress / BluetoothAddress / UniqueDeviceID を引く時にまず IODeviceTree:/chosen のこれら 6 バイトを読む。
@@ -632,6 +656,24 @@ ydk_devtree_build(uint32_t *len)
 		memset(mac_eth, 0, sizeof(mac_eth));
 		memset(mac_wifi, 0, sizeof(mac_wifi));
 		memset(mac_bt, 0, sizeof(mac_bt));
+	}
+	if (ios) {
+		static const uint32_t u1 = 1, u0 = 0, scale3 = 3, chip_id = 0x8140;
+		static const uint64_t die_id = 0x0000123456789abcULL;
+		static const uint8_t udid[16] = { 0x59, 0x44, 0x4b, 0x69, 0x4f, 0x53, 0x32, 0x37, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01 };
+		dt_prop("protected-data-access", &u1, sizeof(u1));
+		dt_prop("amfi-allows-trust-cache-load", &u1, sizeof(u1));
+		dt_prop("display-scale", &scale3, sizeof(scale3));
+		dt_prop("display-rotation", &u0, sizeof(u0));
+		dt_prop("unique-device-id", udid, sizeof(udid));
+		dt_prop("die-id", &die_id, sizeof(die_id));
+		dt_prop("chip-id", &chip_id, sizeof(chip_id));
+		dt_prop_str("cs-system-policy", "default");
+		dt_prop("effective-production-status-ap", &u0, sizeof(u0));
+		dt_prop("system-trusted", &u1, sizeof(u1));
+		dt_prop("certificate-production-status", &u0, sizeof(u0));
+		dt_prop("certificate-security-mode", &u1, sizeof(u1));
+		dt_prop("effective-security-mode-sep", &u1, sizeof(u1));
 	}
 	memset(seed, 0, sizeof(seed));
 	int has_rd = ydk_host->ramdisk_size != 0;
@@ -789,9 +831,26 @@ ydk_devtree_build(uint32_t *len)
 	 * (iomfb_populate_all_display_infos)。画面の kext を載せなければ数は 0 で、何も待たない
 	 */
 	if (a64) {
-		dt_node(2, 0);                  /* /arm-io */
+		/*
+		 * ydk_displays=N (2〜4): マルチディスプレイ構成の時、ReimsGraphics.kext が MULTI_DISPLAY を取るために
+		 * ファームウェア由来の /arm-io/reims-display0 .. reims-display(N-1) ノードを配置する
+		 * (ReimsGraphicsMobile.cpp の countMobileNodes)。1 画面の時は従来どおり子 0 個のまま
+		 */
+		uint32_t dpn = 0, ndisp = 0;
+		const char *dpv = cmd_arg("ydk_displays=", &dpn);
+		if (dpv != NULL && dpn == 1 && dpv[0] >= '2' && dpv[0] <= '4') {
+			ndisp = (uint32_t)(dpv[0] - '0');
+		}
+		dt_node(2, ndisp);              /* /arm-io */
 		dt_prop_str("name", "arm-io");
 		dt_prop_str("device_type", "arm-io");
+		for (uint32_t d = 0; d < ndisp; d++) {
+			char dnm[24] = "reims-display0";
+			dnm[13] = (char)('0' + d);
+			dt_node(2, 0);
+			dt_prop_str("name", dnm);
+			dt_prop_str("device_type", "display-subsystem");
+		}
 
 		/*
 		 * /product (ydk_a64=1 の時だけ): arm64 の libimage4.dylib (__darwin_el0_init) が起動時に
@@ -800,10 +859,87 @@ ydk_devtree_build(uint32_t *len)
 		 * sub-product-type: libMobileGestalt の ProductTypeDescForAnalytics はこの欄を読むだけの関数で、無いと nil を返す。
 		 * macOS 27 の apsd は nil のまま dict[@"ProductType"] に入れて NSException で落ち、launchd に起こし直されるたびに
 		 * また落ちた (Setup Assistant がその apsd に同期の XPC で聞いて待つ)。値は model と同じ機種名にする
+		 *
+		 * product-name: libMobileGestalt の marketing-name (Z/dqyWS6OZTRy10UcmUAhw) が IODeviceTree:/product の
+		 * product-name を読む。無いと nil を返し、tipsd の -[TPSLocalNotificationController personalizedStringForText:] が
+		 * stringByReplacingOccurrencesOfString:withString:nil で NSInvalidArgumentException (SIGABRT) を繰り返す
 		 */
-		dt_node(2, 0);                  /* /product */
-		dt_prop_str("name", "product");
-		dt_prop_str("sub-product-type", model);
+		if (ios) {
+			static const uint32_t u1 = 1, scale3 = 3, memcls = 8, subtyp = 0x0a3e, acoustic = 8016;
+			dt_node(17, 1);         /* /product (iOS D93AP / iPhone17,1) */
+			dt_prop_str("name", "product");
+			dt_prop_str("product-name", "iPhone 16 Pro");
+			dt_prop_str("product-description", "iPhone 16 Pro");
+			dt_prop_str("sub-product-type", "iPhone17,1");
+			dt_prop_str("unique-model", "D93AP");
+			dt_prop_str("artwork-device-idiom", "phone");
+			dt_prop("artwork-scale-factor", &scale3, sizeof(scale3));
+			dt_prop("artwork-device-subtype", &subtyp, sizeof(subtyp));
+			/*
+			 * 実機は P3 だが、こちらの画面 (reims の scanout) は 8 bit の sRGB。P3 と答えると HasExtendedColorDisplay が YES になり、
+			 * Photos の MTKView が BGR10_XR を選んで CAMetalLayerInvalid で落ちる (reims の bundle は supportsExtendedXR10Formats を持たず、
+			 * runtime は XR10 への blend を断る)。変えたら hostfs_ydk.c の ydk_ios_drop_p3_gestalt も見る (答えはイメージに cache される)
+			 */
+			dt_prop_str("artwork-display-gamut", "sRGB");
+			dt_prop_str("graphics-featureset-class", "APPLE9");
+			dt_prop_str("partition-style", "iOS");
+			dt_prop("single-stage-boot", &u1, sizeof(u1));
+			dt_prop("device-perf-memory-class", &memcls, sizeof(memcls));
+			dt_prop_str("app-macho-architecture", "arm64e");
+			dt_prop("oled-display", &u1, sizeof(u1));
+			dt_prop_str("framebuffer-identifier", "4E5532ED-1470-47D1-BDF4-7AA90C26957A");
+			dt_prop("allow-hactivation", &u1, sizeof(u1));
+			/*
+			 * MobileGestalt の AcousticID。VirtualAudio はこれで調整のフォルダ (/Library/Audio/Tunings/AID8016) を選ぶ。
+			 * (初期化の "Need valid DSPConfig for webcam recording" はこれでは直らない。src/a64/tbfile.h)
+			 * 実機のほかの欄 (supports-barge-in など) は、支えるものが無いので置かない
+			 */
+			dt_node(2, 0);          /* /product/audio */
+			dt_prop_str("name", "audio");
+			dt_prop("acoustic-id", &acoustic, sizeof(acoustic));
+
+			/*
+			 * /filesystems/fstab (iOS /sbin/mount -P 1 / -P 2 が IODeviceTree:/filesystems/fstab から読む)。
+			 * DeviceTree.d93ap.im4p の 7 ボリューム構成そのまま。
+			 * 注意: e-apfs を置くと usermanagerd が Enhanced APFS (別 User Volume + usersession.kb) モードに入り
+			 * "no UserSessions to Load" で panic するため、e-apfs は置かない (通常の Data ボリューム構成にする)
+			 */
+			static const uint32_t os_env = 1, max_fs = 7;
+			static const struct {
+				const char *node, *name, *file, *type, *opts;
+				uint32_t role, passno, mntorder;
+			} fstab[7] = {
+				{ "system-vol",   "System",        "/",                                  "ro", "",                       0x0001, 1, 0 },
+				{ "preboot-vol",  "Preboot",       "/private/preboot",                   "ro", "nosuid,nodev,nobrowse",  0x0010, 1, 1 },
+				{ "xart-vol",     "xART",          "/private/xarts",                     "rw", "nosuid,nodev,nobrowse",  0x0100, 1, 2 },
+				{ "data-vol",     "Data",          "/private/var",                       "rw", "nosuid,nodev",           0x0040, 2, 3 },
+				{ "baseband-vol", "Baseband-Data", "/private/var/wireless/baseband_data","rw", "nosuid,nodev,nobrowse",  0x0080, 2, 4 },
+				{ "update-vol",   "Update",        "/private/var/MobileSoftwareUpdate",  "rw", "nosuid,nodev,nobrowse",  0x00c0, 2, 5 },
+				{ "hardware-vol", "Hardware",      "/private/var/hardware",              "rw", "nosuid,nodev,nobrowse",  0x0140, 2, 6 },
+			};
+			dt_node(1, 1);          /* /filesystems */
+			dt_prop_str("name", "filesystems");
+			dt_node(3, 7);          /* /filesystems/fstab */
+			dt_prop_str("name", "fstab");
+			dt_prop("os_env_type", &os_env, sizeof(os_env));
+			dt_prop("max_fs_entries", &max_fs, sizeof(max_fs));
+			for (int i = 0; i < 7; i++) {
+				dt_node(8, 0);
+				dt_prop_str("name", fstab[i].node);
+				dt_prop_str("vol.fs_name", fstab[i].name);
+				dt_prop_str("vol.fs_file", fstab[i].file);
+				dt_prop_str("vol.fs_type", fstab[i].type);
+				dt_prop("vol.fs_mntopts", fstab[i].opts, fstab[i].opts[0] ? (uint32_t)strlen(fstab[i].opts) + 1 : 0);
+				dt_prop("vol.fs_role", &fstab[i].role, sizeof(uint32_t));
+				dt_prop("vol.fs_passno", &fstab[i].passno, sizeof(uint32_t));
+				dt_prop("vol.fs_mntorder", &fstab[i].mntorder, sizeof(uint32_t));
+			}
+		} else {
+			dt_node(3, 0);          /* /product */
+			dt_prop_str("name", "product");
+			dt_prop_str("product-name", product);
+			dt_prop_str("sub-product-type", model);
+		}
 	}
 	if (dt_overflow) {
 		return NULL;

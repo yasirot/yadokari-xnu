@@ -28,6 +28,7 @@
  * 記号で出す。
  * 11 はゲストが電源を切った (reboot(2) の RB_HALT。shutdown -h now など)。12 はゲストが再起動を頼んだ (RB_HALT なし。
  * shutdown -r now など。ydkd-xnu 自身は終わるだけで、起動し直すのは呼んだ側 (tools/play/play.ps1))。
+ * 13 は iOS の窓で強制終了を選んだ (hostfb.c)。
  */
 #include <windows.h>
 #include <stdio.h>
@@ -43,6 +44,7 @@
 #include "hostdisk.h"
 #include "hostfb.h"
 #include "hostinput.h"
+#include "hostseamless.h"
 #include "hostnet.h"
 #include "hostaudio.h"
 #include "hostsmc.h"
@@ -129,6 +131,7 @@ static void __attribute__((noreturn)) host_exit(UINT code)
 	if (ydk_perf)
 		perf_mark("end");
 	cout_flush(3000); /* 溜めたコンソールの行 (panic の文など) を先に書き切る */
+	hostseamless_shutdown(); /* シームレスモードのウィンドウとトレイアイコンを片付ける */
 	cons_restore();
 	uint64_t uc, ub, uf;
 	if (hostdisk_unmap_stats(&uc, &ub, &uf))
@@ -147,6 +150,13 @@ static void __attribute__((noreturn)) host_exit(UINT code)
 	perf_dump();
 	plana_summary();
 	ExitProcess(code);
+}
+
+void host_force_off(void)
+{
+	log_line("窓から強制終了する");
+	hostdisk_flush();
+	host_exit(13);
 }
 
 static void log_line(const char *fmt, ...) __attribute__((format(gnu_printf, 1, 2)));
@@ -2882,6 +2892,16 @@ int main(int argc, char **argv)
 	ydk_perf = perf_env && *perf_env == '1';
 	/* 窓を最小化しても遅くならないように (uproc.c の uproc_no_throttle) */
 	uproc_no_throttle(GetCurrentProcess());
+	/* プロセス全体を Per-Monitor DPI v2 対応にする (fb 窓・IME バー・シームレス窓の座標と鮮明さを一致) */
+	{
+		HMODULE u32 = GetModuleHandleA("user32.dll");
+		if (u32) {
+			typedef BOOL(WINAPI *pfn_pdpi)(void *);
+			pfn_pdpi fn = (pfn_pdpi)(void *)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+			if (fn)
+				fn((void *)(intptr_t)-4 /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */);
+		}
+	}
 	int i = 1;
 	for (; i < argc && argv[i][0] == '-'; i++) {
 		if (!strcmp(argv[i], "--test=missing-call"))
@@ -3500,6 +3520,8 @@ int main(int argc, char **argv)
 		.ushadow_sync_units = host_ushadow_sync_units,
 	};
 	hostinput_init(input_wake);
+	if (a64_dir && strstr(cmdline, "ydk_ios=1"))
+		hostinput_set_ios(a64_dir);
 	hostclip_start();
 	hostinput_ime_start();
 	hostfb_info(&ops.fb_pa, &ops.fb_width, &ops.fb_height, &ops.fb_rowbytes);
@@ -3525,6 +3547,7 @@ int main(int argc, char **argv)
 	}
 	dscfill_set_wake(input_wake); /* 共有キャッシュの中身をゲストに読ませる頼み (dscfill.c、YDK_DSCFILL) */
 	hostfb_start();
+	hostseamless_start();
 	/* STACK_SIZE_PARAM_IS_A_RESERVATION を付けないので、XNU_STACK がそのままコミットされる */
 	HANDLE t = CreateThread(NULL, XNU_STACK, xnu_thread, NULL, 0, &xnu_tid);
 	hcpu[0].thread = t;

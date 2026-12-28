@@ -1,0 +1,24 @@
+From: yadokari-xnu <none@none.com>
+Subject: [PATCH 0072] vfs: allow ydk_a64_dsc_path redirect for kernel lookups when ydk_ios_on()
+
+When ydk_ios=1 is set, RgfxAccelerator (running in kernel_task with UIO_SYSSPACE)
+polls /Library/GPUBundles/reims-graphics.bundle/Contents/MacOS/reims-graphics
+and .../Contents/Resources/wire-version-3 before registering the Metal GPU device.
+Allow namei() to consult ydk_a64_dsc_path() when ydk_ios_on() is true so those
+kernel lookups resolve to /cores/reims-graphics.bundle on the --a64 share.
+Non-iOS boots (ydk_ios_on() == false) are completely unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -446,7 +446,8 @@
+ 	assert((resolve_flags & RESOLVE_CHECKED) && (resolve_prefix_len == 0));
+ 
+ #if defined(YDK_XNU_USER)
+-	if (UIO_SEG_IS_USER_SPACE(ndp->ni_segflg)) {
++	extern bool ydk_ios_on(void);
++	if (UIO_SEG_IS_USER_SPACE(ndp->ni_segflg) || ydk_ios_on()) {
+ 		/*
+ 		 * yadokari-xnu (patch 0050): an arm64 process looks for the arm64e shared cache where an Apple silicon Mac
+ 		 * has it. The installed system is the Intel one and has none there. ydk_a64_dsc=<directory> says where it is.

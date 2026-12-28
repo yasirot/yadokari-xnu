@@ -26,6 +26,7 @@
 #include "elog.h"
 #include "hostfb.h"
 #include "hostinput.h"
+#include "hostseamless.h"
 #include "hostgpu.h"
 #include "physmem.h"
 #include "../xnu-arch/include/ydk_xnu/window.h"
@@ -66,7 +67,10 @@ struct rvg_callbacks {
 	void (*cursor_show)(void *ctx, uint8_t show);
 	void (*cursor_move)(void *ctx);
 	void *route_doorbell, *route_doorbell_page;
-	void *cursor_glyph_at, *cursor_show_at, *cursor_move_at, *pool_add, *pool_remove;
+	void (*cursor_glyph_at)(void *ctx, uint32_t display, const struct rvg_cursor_glyph *glyph);
+	void (*cursor_show_at)(void *ctx, uint32_t display, uint8_t show);
+	void (*cursor_move_at)(void *ctx, uint32_t display);
+	void *pool_add, *pool_remove;
 };
 /* 版 7 の窓 (RvgWindowCallbacks、RvgWindowConfig)。YDK_GPU_WINDOW=1 の時だけ渡す */
 struct rvg_window_callbacks {
@@ -110,7 +114,10 @@ static uint32_t (*p_mmio_read)(rvg_device *, uint64_t);
 static void (*p_mmio_write_taking)(rvg_device *, uint64_t, uint32_t);
 static void (*p_release)(rvg_device *);
 static rvg_status (*p_read_display)(rvg_device *, uint8_t *dst, size_t dst_length, uint32_t *width, uint32_t *height);
+static rvg_status (*p_read_display_at)(rvg_device *, uint32_t display, uint8_t *dst, size_t dst_length, uint32_t *width, uint32_t *height);
 static struct rvg_coord (*p_cursor_position)(const rvg_device *);
+static struct rvg_coord (*p_cursor_position_at)(const rvg_device *, uint32_t display);
+static uint32_t gpu_ndisp = 1;
 static int (*p_quiesce_for_exit)(uint64_t); /* C の bool (1 バイト) を返す。下位 8 ビットだけ見る */
 static void (*p_write_counts)(void);
 
@@ -130,6 +137,11 @@ static struct {
 } msix[1];
 static volatile LONG msix_pending;
 static volatile LONG raises;
+static volatile uint64_t gpu_activity_ms;
+static inline void gpu_touch_activity(void)
+{
+	__atomic_store_n(&gpu_activity_ms, GetTickCount64(), __ATOMIC_RELEASE);
+}
 /* 割り込みを上げるたびに増やす (host ops の gpu_mailbox)。増やしたら CPU 0 を起こす (net_mailbox と同じ) */
 static volatile int32_t mailbox;
 static void (*wake_cpu)(void);
@@ -238,6 +250,7 @@ uint32_t hostgpu_mmio_read(uint64_t off)
 void hostgpu_mmio_write(uint64_t off, uint32_t v)
 {
 	if (off < MSIX_TABLE) {
+		gpu_touch_activity();
 		if (dev)
 			p_mmio_write_taking(dev, off, v);
 		return;
@@ -256,6 +269,7 @@ static void on_raise(void *ctx, uint32_t vector)
 {
 	(void)ctx;
 	(void)vector;
+	gpu_touch_activity();
 	InterlockedIncrement(&raises);
 	/* 表のベクターか全体が覆われていれば PBA に残す。覆いが外れた時に届ける */
 	if ((get16(MSIX_CAP + 2) & 0x4000) || (msix[0].ctrl & 1)) {
@@ -372,11 +386,48 @@ static void on_cursor_glyph(void *ctx, const struct rvg_cursor_glyph *g)
 	hostfb_cursor_glyph(g->rgba, g->width, g->height, g->hot_spot.x, g->hot_spot.y); /* YDK_HOST_CURSOR=1 の時だけ使う */
 }
 
+static void on_cursor_glyph_at(void *ctx, uint32_t display, const struct rvg_cursor_glyph *g)
+{
+	(void)display;
+	gpu_touch_activity();
+	on_cursor_glyph(ctx, g);
+}
+
 static void on_cursor_show(void *ctx, uint8_t show)
 {
 	(void)ctx;
+	gpu_touch_activity();
 	InterlockedExchange(&cur_shown, show ? 1 : 0);
-	hostfb_cursor_show(show);
+	if (show)
+		hostseamless_set_guest_cursor_disp(0);
+	hostfb_cursor_show_disp(0, show);
+}
+
+static void on_cursor_show_at(void *ctx, uint32_t display, uint8_t show)
+{
+	(void)ctx;
+	gpu_touch_activity();
+	if (show)
+		hostseamless_set_guest_cursor_disp(display);
+	hostfb_cursor_show_disp(display, show);
+}
+
+static void on_cursor_move_inner(void);
+
+static void on_cursor_move(void *ctx)
+{
+	(void)ctx;
+	gpu_touch_activity();
+	hostseamless_set_guest_cursor_disp(0);
+	on_cursor_move_inner();
+}
+
+static void on_cursor_move_at(void *ctx, uint32_t display)
+{
+	(void)ctx;
+	gpu_touch_activity();
+	hostseamless_set_guest_cursor_disp(display);
+	on_cursor_move_inner();
 }
 
 /* 入力からゲストのカーソルが動くまで (hostinput.c の hostinput_ptr_t から on_cursor_move まで) の度数 (ms の上限ごと) */
@@ -385,9 +436,9 @@ static const double lat_edge[] = {1, 2, 5, 10, 20, 50, 100, 200, 500, 1e30};
 static volatile LONG64 lat_hist[NLAT], lat_n;
 static double lat_sum_ms, lat_max_ms;
 
-static void on_cursor_move(void *ctx)
+static void on_cursor_move_inner(void)
 {
-	(void)ctx; /* 位置は画面を読むたびに rvg_graphics_device_cursor_position で読む */
+	/* 位置は画面を読むたびに rvg_graphics_device_cursor_position で読む */
 	LONG64 t0 = InterlockedExchange64(&hostinput_ptr_t, 0);
 	if (!t0)
 		return;
@@ -518,69 +569,153 @@ static void on_win_close(void *ctx)
 static DWORD WINAPI display_main(LPVOID arg)
 {
 	(void)arg;
-	size_t cap = (size_t)disp_w * disp_h * 4;
-	uint8_t *buf[2] = {malloc(cap), malloc(cap)};
-	if (!buf[0] || !buf[1])
-		return 1;
+	uint32_t nd = gpu_ndisp;
+	if (nd < 1)
+		nd = 1;
+	if (nd > HOSTFB_MAX_DISP)
+		nd = HOSTFB_MAX_DISP;
+	size_t cap[HOSTFB_MAX_DISP] = {0};
+	uint8_t *buf[HOSTFB_MAX_DISP][2] = {{0}};
+	int cur[HOSTFB_MAX_DISP] = {0}, shown[HOSTFB_MAX_DISP] = {0}, has_prev[HOSTFB_MAX_DISP] = {0};
+	uint32_t lw[HOSTFB_MAX_DISP] = {0}, lh[HOSTFB_MAX_DISP] = {0};
+	uint32_t prev_w[HOSTFB_MAX_DISP] = {0}, prev_h[HOSTFB_MAX_DISP] = {0};
+	uint64_t fails[HOSTFB_MAX_DISP] = {0}, last_read_ms[HOSTFB_MAX_DISP] = {0};
+	for (uint32_t d = 0; d < nd; d++) {
+		cap[d] = (size_t)disp_w * disp_h * 4;
+		buf[d][0] = malloc(cap[d]);
+		buf[d][1] = malloc(cap[d]);
+		lw[d] = disp_w;
+		lh[d] = disp_h;
+		if (!buf[d][0] || !buf[d][1])
+			return 1;
+	}
+	/* 4K / マルチディスプレイのヘッドレス読み戻しはホスト GPU/DWM を圧迫しないよう既定 30 FPS (YDK_GPU_FPS で変更可) */
 	const char *fe = getenv("YDK_GPU_FPS");
-	int fps = fe ? atoi(fe) : 60;
-	DWORD period = fps > 0 && fps <= 240 ? 1000u / (DWORD)fps : 16;
+	int def_fps = (!gpu_window_on() && (nd > 1 || disp_w >= 2560)) ? 30 : 60;
+	int fps = fe ? atoi(fe) : def_fps;
+	DWORD period = fps > 0 && fps <= 240 ? 1000u / (DWORD)fps : 33;
 	int win = gpu_window_on(), dump = getenv("YDK_FB_DUMP") != NULL;
-	int cur = 0, shown = 0;
-	uint32_t lw = disp_w, lh = disp_h;
-	uint64_t frames = 0, fails = 0;
+	int was_seamless = 0;
+	uint32_t last_snap_gen = 0;
+	uint64_t last_act_seen = 0;
+	int idle_tail = 0;
+
 	for (;;) {
 		if (!dev)
 			break;
-		uint32_t w = 0, h = 0;
-		rvg_status st = p_read_display(dev, buf[cur], cap, &w, &h);
-		if (st != 0 && w && h && (size_t)w * h * 4 > cap && (size_t)w * h * 4 <= (512ull << 20)) {
-			/* モードが大きくなった: 新しい 2 枚 (前の 2 枚は放さない) */
-			size_t ncap = (size_t)w * h * 4;
-			uint8_t *n0 = malloc(ncap), *n1 = malloc(ncap);
-			if (n0 && n1) {
-				eprintf("ydkd-xnu: GPU: ゲストのモードが %u x %u になった (読む画を取り直す)\n", w, h);
-				buf[0] = n0;
-				buf[1] = n1;
-				cap = ncap;
-				cur = 0;
-				continue;
-			}
-			free(n0);
-			free(n1);
+		uint64_t now = GetTickCount64();
+		int seamless_on = hostseamless_active();
+		uint32_t sgen = hostseamless_snap_gen();
+		if (seamless_on != was_seamless || sgen != last_snap_gen) {
+			was_seamless = seamless_on;
+			last_snap_gen = sgen;
+			gpu_touch_activity();
+			idle_tail = 3;
 		}
-		if (st == 0 && w && h) {
-			if (w != lw || h != lh) {
-				eprintf("ydkd-xnu: GPU: ゲストのモード %u x %u → %u x %u\n", lw, lh, w, h);
-				lw = w;
-				lh = h;
-			}
-			if (!shown) {
-				/* 全部黒なら、まだゲストが画面を出していない */
-				const uint32_t *p = (const uint32_t *)buf[cur];
-				size_t np = (size_t)w * h;
-				for (size_t i = 0; i < np; i += 97)
-					if (p[i] & 0xffffff) {
-						shown = 1;
-						eprintf("ydkd-xnu: GPU: ゲストの画面が出た (%u x %u)。%s\n", w, h,
-							win ? "Reims の窓に任せ、hostfb の窓を隠す" : "窓を GPU の画面に切り替える");
-						if (win)
-							hostfb_hide();
-						break;
+		uint64_t act = __atomic_load_n(&gpu_activity_ms, __ATOMIC_ACQUIRE);
+		if (act != last_act_seen) {
+			last_act_seen = act;
+			idle_tail = 3; /* 最後の GPU 活動から最大 3 フレーム追従したら完全休止 */
+		}
+		int any_unshown = 0;
+		int login_d = hostfb_login_disp();
+		if (seamless_on) {
+			for (uint32_t d = 0; d < nd; d++)
+				if (!shown[d])
+					any_unshown = 1;
+		} else if (login_d < 0) {
+			any_unshown = 1;
+		}
+
+		/* GPU が 250ms 以上無活動かつ最終フレーム取得済みなら、Vulkan 読み戻しを完全停止してホスト DWM を軽く保つ */
+		if (!any_unshown && idle_tail <= 0 && (now - act) > 250) {
+			Sleep(period);
+			continue;
+		}
+		if (!any_unshown && (now - act) > 120 && idle_tail > 0)
+			idle_tail--;
+
+		uint32_t app_mask = seamless_on ? hostseamless_disp_mask() : 0;
+		uint32_t bar_mask = seamless_on ? hostseamless_bar_mask() : 0;
+
+		for (uint32_t d = 0; d < nd; d++) {
+			if (!seamless_on) {
+				/* ログイン画面 (窓 1 枚): 最初に画が出た 1 画面だけ読み、隠れた他画面の 4K 読み戻しを省く */
+				if (login_d >= 0 && (int)d != login_d)
+					continue;
+			} else {
+				uint32_t bit = 1u << d;
+				if (has_prev[d]) {
+					if (!(app_mask & bit)) {
+						if (!(bar_mask & bit))
+							continue;
+						/* メニューバーしかない画面は 250ms 間隔 (4 FPS) に間引く */
+						if (now - last_read_ms[d] < 250)
+							continue;
 					}
+				}
 			}
-			if (shown) {
-				draw_cursor(buf[cur], w, h);
-				hostfb_set_source_sized(buf[cur], w, h);
-				cur ^= 1;
-				frames++;
+
+			uint32_t w = 0, h = 0;
+			rvg_status st = (nd > 1 && p_read_display_at)
+						? p_read_display_at(dev, d, buf[d][cur[d]], cap[d], &w, &h)
+						: p_read_display(dev, buf[d][cur[d]], cap[d], &w, &h);
+			last_read_ms[d] = now;
+			if (st != 0 && w && h && (size_t)w * h * 4 > cap[d] && (size_t)w * h * 4 <= (512ull << 20)) {
+				size_t ncap = (size_t)w * h * 4;
+				uint8_t *n0 = malloc(ncap), *n1 = malloc(ncap);
+				if (n0 && n1) {
+					eprintf("ydkd-xnu: GPU: display %u のモードが %u x %u になった (読む画を取り直す)\n", d, w, h);
+					buf[d][0] = n0;
+					buf[d][1] = n1;
+					cap[d] = ncap;
+					cur[d] = 0;
+					has_prev[d] = 0;
+					continue;
+				}
+				free(n0);
+				free(n1);
 			}
-		} else if (fails++ < 3) {
-			eprintf("ydkd-xnu: GPU: read_display が %d (%s)、%u x %u\n", st, p_status_message(st), w, h);
+			if (st == 0 && w && h) {
+				if (w != lw[d] || h != lh[d]) {
+					eprintf("ydkd-xnu: GPU: display %u のモード %u x %u → %u x %u\n", d, lw[d], lh[d], w, h);
+					lw[d] = w;
+					lh[d] = h;
+				}
+				if (!shown[d]) {
+					const uint32_t *p = (const uint32_t *)buf[d][cur[d]];
+					size_t np = (size_t)w * h;
+					for (size_t i = 0; i < np; i += 97)
+						if (p[i] & 0xffffff) {
+							shown[d] = 1;
+							eprintf("ydkd-xnu: GPU: display %u の画面が出た (%u x %u)。%s\n", d, w, h,
+								(d == 0 && win) ? "Reims の窓に任せ、hostfb の窓を隠す" : "窓を GPU の画面に切り替える");
+							if (d == 0 && win)
+								hostfb_hide();
+							break;
+						}
+				}
+				if (shown[d]) {
+					if (d == 0)
+						draw_cursor(buf[d][cur[d]], w, h);
+					/* 前フレームと画素が完全一致していれば描画通知を省き DWM / GDI 負荷をゼロにする */
+					size_t nbytes = (size_t)w * (size_t)h * 4;
+					if (!has_prev[d] || w != prev_w[d] || h != prev_h[d] ||
+					    memcmp(buf[d][cur[d]], buf[d][cur[d] ^ 1], nbytes) != 0) {
+						hostfb_set_display_source(d, buf[d][cur[d]], w, h);
+						prev_w[d] = w;
+						prev_h[d] = h;
+						has_prev[d] = 1;
+						cur[d] ^= 1;
+					}
+				}
+			} else if (fails[d]++ < 3) {
+				eprintf("ydkd-xnu: GPU: display %u read_display が %d (%s)、%u x %u\n", d, st, p_status_message(st), w, h);
+			}
 		}
-		if (win && shown) {
+		if (win && shown[0]) {
 			if (!dump)
-				break; /* Reims の窓が出す。読むのは書き出しの時だけ */
+				break;
 			Sleep(1000);
 			continue;
 		}
@@ -662,7 +797,19 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 	GETP(p_quiesce_for_exit, "rvg_quiesce_for_exit");
 	GETP(p_read_display, "rvg_graphics_device_read_display");
 	GETP(p_cursor_position, "rvg_graphics_device_cursor_position");
+	p_read_display_at = (rvg_status (*)(rvg_device *, uint32_t, uint8_t *, size_t, uint32_t *, uint32_t *))(void *)
+		GetProcAddress(lib, "rvg_graphics_device_read_display_at");
+	p_cursor_position_at = (struct rvg_coord (*)(const rvg_device *, uint32_t))(void *)
+		GetProcAddress(lib, "rvg_graphics_device_cursor_position_at");
 	p_write_counts = (void (*)(void))(void *)GetProcAddress(lib, "rvg_write_counts"); /* 無くてもよい */
+	{
+		const char *dc = getenv("YDK_DISPLAY_COUNT");
+		int req = dc ? atoi(dc) : 1;
+		if (!gpu_window_on() && req >= 2 && req <= HOSTFB_MAX_DISP && p_read_display_at)
+			gpu_ndisp = (uint32_t)req;
+		else
+			gpu_ndisp = 1;
+	}
 
 	/* 物理番地: RAM の終わりを 1 GiB に切り上げた所に BAR 2、その後ろに BAR 0 */
 	bars.bar2_pa = (ram + REGION_SIZE - 1) & ~(REGION_SIZE - 1);
@@ -676,9 +823,9 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 		snprintf(err, errlen, "region (BAR 2、物理番地 %#llx) を作れない", (unsigned long long)bars.bar2_pa);
 		return -1;
 	}
-	/* リングとスキャンアウト帯 (先頭 64 MB: 5K 相当まで) は Vulkan の host-memory import が通るよう先にコミットする */
+	/* リングとスキャンアウト帯は Vulkan の host-memory import が通るよう先にコミットする */
 	if (region_reserve)
-		(void)physmem_dev_precommit(bars.bar2_pa, 0, 64ull << 20);
+		(void)physmem_dev_precommit(bars.bar2_pa, 0, gpu_ndisp > 1 ? (160ull << 20) : (64ull << 20));
 	if (physmem_add_mmio(bars.bar0_pa, BAR0_SIZE) != 0) {
 		snprintf(err, errlen, "BAR 0 (物理番地 %#llx) を置けない", (unsigned long long)bars.bar0_pa);
 		return -1;
@@ -724,6 +871,9 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 	cb.cursor_glyph = on_cursor_glyph;
 	cb.cursor_show = on_cursor_show;
 	cb.cursor_move = on_cursor_move;
+	cb.cursor_glyph_at = on_cursor_glyph_at;
+	cb.cursor_show_at = on_cursor_show_at;
+	cb.cursor_move_at = on_cursor_move_at;
 	static struct rvg_config c;
 	c.struct_size = !pool ? offsetof(struct rvg_config, pool_host_address) : reserve ? sizeof c : offsetof(struct rvg_config, pool_host_commit);
 	if (pool && reserve)
@@ -751,6 +901,11 @@ int hostgpu_init(const char *dll, uint64_t ram, char *err, size_t errlen)
 	}
 	c.headless_mode_width = (uint16_t)disp_w;
 	c.headless_mode_height = (uint16_t)disp_h;
+	if (!gpu_window_on() && gpu_ndisp > 1) {
+		c.display_count = gpu_ndisp;
+		hostfb_set_display_count(gpu_ndisp);
+		eprintf("ydkd-xnu: GPU: マルチディスプレイ %u 画面 (ヘッドレス %u x %u)\n", gpu_ndisp, disp_w, disp_h);
+	}
 	/*
 	 * YDK_GPU_WINDOW=1: Reims の DLL 自身の窓。窓の大きさがゲストのモードになり、引っ張るとゲストに知らせる (動的解像度)。
 	 * 絵は GPU の上で窓に描く。入力は今の HID の道 (hostinput.c) に渡す。閉じるボタンはゲストにシステム終了を頼む。

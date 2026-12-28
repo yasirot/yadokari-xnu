@@ -333,6 +333,7 @@ static void set_pos(HWND hw, LPARAM lp)
 		x = w - 1;
 	if (y > h - 1)
 		y = h - 1;
+	/* fb_hwnd はマルチディスプレイ時も全ディスプレイを横並びに描くため、そのまま全幅を 0..YDK_INPUT_ABS_MAX に写す */
 	cur_x = (uint32_t)((uint64_t)x * YDK_INPUT_ABS_MAX / (uint32_t)(w - 1));
 	cur_y = (uint32_t)((uint64_t)y * YDK_INPUT_ABS_MAX / (uint32_t)(h - 1));
 	have_pos = 1;
@@ -445,6 +446,7 @@ int hostinput_message(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
  *   m X,Y    マウスを framebuffer の画素 (X,Y) に動かす
  *   c / r    左 / 右のクリック (押して 80 ms 後に離す。人の手のクリックに近く。前は 2 ms で離していた。12-05 に
  *            システム設定の extension の中の文字の欄が focus を取れない件の疑いで延ばしたが、それは直らなかった)
+ *   D X1,Y1,X2,Y2,ms  左ボタンを押したまま (X1,Y1) から (X2,Y2) へ ms の間に動かして離す (iOS のスワイプの試し)
  *   w N      縦のホイールを N 刻み (上が正)
  *   G Hz,ms,N  別のスレッドで、縦のホイールを 1 秒に Hz 回、ms の間回す (N 回ごとに向きを変える。スクロールの滑らかさを測る)
  *   d SC / u SC  走査コード (16 進。e05b のように e0 で始まれば拡張) のキーを押す / 離す (Command は e05b)
@@ -546,11 +548,41 @@ static void type_text(const char *s)
 }
 
 /*
+ * iOS は下のキーでは終わらない。--a64 のフォルダ (ゲストの /cores) に合図のファイルを置くと、ゲストの root の係
+ * (tools/ios/term/suserv.c) が見つけて、launchd にシステム終了を頼む。起動の途中に置いたものは、係が起きてから効く
+ */
+static char ios_halt[MAX_PATH];
+
+void hostinput_set_ios(const char *a64_dir)
+{
+	if (snprintf(ios_halt, sizeof ios_halt, "%s\\ydk-ipa\\shutdown", a64_dir) >= (int)sizeof ios_halt)
+		ios_halt[0] = 0;
+	else if (!DeleteFileA(ios_halt) && GetFileAttributesA(ios_halt) != INVALID_FILE_ATTRIBUTES)
+		log_line("前の起動のシステム終了の合図を消せない (%lu): %s", GetLastError(), ios_halt);
+}
+
+int hostinput_is_ios(void)
+{
+	return ios_halt[0] != 0;
+}
+
+/*
  * ゲストにシステム終了を頼む: Control + Option + Command + 電源 (Mac の「アプリを終わらせてシステム終了」。保存して
  * いない書類があればアプリが尋ねる)。窓を閉じる時 (hostfb.c) と、入力の項目 S から
  */
-void hostinput_request_shutdown(void)
+int hostinput_request_shutdown(void)
 {
+	if (ios_halt[0]) {
+		HANDLE f = CreateFileA(ios_halt, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS,
+				       FILE_ATTRIBUTE_NORMAL, NULL);
+		if (f == INVALID_HANDLE_VALUE) {
+			log_line("iOS にシステム終了を頼めない (%lu): %s", GetLastError(), ios_halt);
+			return 0;
+		}
+		CloseHandle(f);
+		log_line("iOS にシステム終了を頼む");
+		return 1;
+	}
 	log_line("ゲストにシステム終了を頼む (Control + Option + Command + 電源)");
 	test_key(0x1d, 1);   /* 左 Control */
 	test_key(0x38, 1);   /* 左 Alt (Option) */
@@ -561,6 +593,7 @@ void hostinput_request_shutdown(void)
 	test_key(0xe05b, 0);
 	test_key(0x38, 0);
 	test_key(0x1d, 0);
+	return 1;
 }
 
 /*
@@ -627,6 +660,20 @@ static void run_items(char *items)
 			uint32_t b = item[0] == 'c' ? 1 : 2;
 			test_pointer(mx, my, b);
 			Sleep(80);
+			test_pointer(mx, my, 0);
+			break;
+		}
+		case 'D': {
+			int x1, y1, x2, y2, ms = 200;
+			if (sscanf(item + 1, "%d,%d,%d,%d,%d", &x1, &y1, &x2, &y2, &ms) < 4)
+				break;
+			int steps = ms < 10 ? 1 : (ms > 10000 ? 10000 : ms) / 10;
+			test_pointer(x1, y1, 0);
+			for (int i = 0; i <= steps; i++) {
+				test_pointer(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps, 1);
+				Sleep(8);
+			}
+			mx = x2, my = y2;
 			test_pointer(mx, my, 0);
 			break;
 		}

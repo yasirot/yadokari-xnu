@@ -24,8 +24,11 @@ int hostinput_message(HWND hw, UINT msg, WPARAM wp, LPARAM lp);
 /* 試験の入力 (YDK_INPUT_TEST、YDK_INPUT_FILE)。ウィンドウを作った後で呼ぶ (ウィンドウのスレッド) */
 void hostinput_test_start(HWND hw);
 
-/* ゲストにシステム終了を頼む (Control + Option + Command + 電源)。ウィンドウのスレッドから */
-void hostinput_request_shutdown(void);
+/* ゲストにシステム終了を頼む (macOS: Control + Option + Command + 電源。iOS: 合図のファイル)。頼めなければ 0 */
+int hostinput_request_shutdown(void);
+/* iOS (ydk_ios=1) の起動: 合図のファイルを a64_dir (--a64) の下に置く。前の起動の残りはここで消す */
+void hostinput_set_ios(const char *a64_dir);
+int hostinput_is_ios(void);
 /* ポインタの動きを送った最初の時刻 (QPC。ゲストのカーソルが動いたら hostgpu.c が 0 に戻して差を数える) */
 extern volatile LONG64 hostinput_ptr_t;
 /* ydkd-xnu の起動からの秒 (調べの記録の時刻) */

@@ -423,6 +423,7 @@ static void cfg_load(struct cfg *c)
 	if (!c->fb[0])
 		wcscpy(c->fb, L"1280x800");
 	c->clipboard = ini_int(L"clipboard", c->clipboard);
+	c->seamless = ini_int(L"seamless", c->seamless);
 	c->audio = ini_int(L"audio", c->audio);
 	c->mic = ini_int(L"mic", c->mic);
 	c->perf = ini_int(L"perf", c->perf);
@@ -477,6 +478,7 @@ static void cfg_save(const struct cfg *c)
 	ini_put_int(L"preset", c->preset);
 	ini_put(L"fb", c->fb[0] ? c->fb : L"1280x800");
 	ini_put_int(L"clipboard", c->clipboard);
+	ini_put_int(L"seamless", c->seamless);
 	ini_put_int(L"audio", c->audio);
 	ini_put_int(L"mic", c->mic);
 	ini_put_int(L"perf", c->perf);
@@ -512,7 +514,7 @@ static const wchar_t *W8(const char *s, wchar_t *buf, int cap)
 struct plan {
 	wchar_t image[MAX_PATH], nvram[MAX_PATH], gpu_dll[MAX_PATH], exe[MAX_PATH];
 	struct apfs_bootinfo bi;
-	int real_amfi, real_sbx, gpu, cpus, mem, drives, arm;
+	int real_amfi, real_sbx, gpu, cpus, mem, drives, arm, display_count;
 	int ipsw, ipsw_v27, ipsw_has_aot, ipsw_tbfix_ok;
 	wchar_t ipsw_a64_dir[MAX_PATH], ipsw_aot_file[MAX_PATH], ipsw_aot_root[MAX_PATH], ipsw_ver[32];
 	const wchar_t *play; /* 起こす一式のフォルダ (g_play か g_arm) */
@@ -997,6 +999,55 @@ static void ba_drop_same(wchar_t *ba, const wchar_t *extra)
 	}
 }
 
+struct mon_scan {
+	int count;
+	int max_w, max_h;
+};
+
+static BOOL CALLBACK seamless_mon_cb(HMONITOR hm, HDC hdc, LPRECT r, LPARAM data)
+{
+	(void)hm;
+	(void)hdc;
+	struct mon_scan *ms = (struct mon_scan *)data;
+	int w = r->right - r->left;
+	int h = r->bottom - r->top;
+	if (w >= 640 && h >= 480) {
+		ms->count++;
+		if (w > ms->max_w)
+			ms->max_w = w;
+		if (h > ms->max_h)
+			ms->max_h = h;
+	}
+	return TRUE;
+}
+
+static void probe_seamless_monitors(int *out_cnt, int *out_w, int *out_h)
+{
+	/* Per-Monitor DPI v2 コンテキストで一時的に物理解像度とモニタ数を取得 */
+	HMODULE u32 = GetModuleHandleW(L"user32.dll");
+	typedef void *(WINAPI *pfn_dpi)(void *);
+	pfn_dpi set_dpi = u32 ? (pfn_dpi)(void *)GetProcAddress(u32, "SetThreadDpiAwarenessContext") : NULL;
+	void *prev = set_dpi ? set_dpi((void *)(intptr_t)-4) : NULL;
+	struct mon_scan ms = {0};
+	EnumDisplayMonitors(NULL, NULL, seamless_mon_cb, (LPARAM)&ms);
+	if (set_dpi && prev)
+		set_dpi(prev);
+	int cnt = ms.count > 0 ? ms.count : 1;
+	if (cnt > 4)
+		cnt = 4;
+	int w = ms.max_w >= 1280 ? ms.max_w : 1920;
+	int h = ms.max_h >= 720 ? ms.max_h : 1080;
+	if (w > 3840)
+		w = 3840;
+	if (h > 2160)
+		h = 2160;
+	w &= ~15;
+	h &= ~1;
+	*out_cnt = cnt;
+	*out_w = w;
+	*out_h = h;
+}
+
 /*
  * 起こす行を組み立てる (並びは play.ps1 と同じ)。dry なら何も作らず書かない (--print-args)。誤りなら -1 と err
  */
@@ -1166,6 +1217,12 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 		}
 	}
 
+	/* シームレスモード: 接続モニタ数と最大物理解像度を先に取得して boot-args (ydk_displays) と --fb の両方に使う */
+	p->display_count = 1;
+	int sm_mw = 1920, sm_mh = 1080;
+	if (c->seamless)
+		probe_seamless_monitors(&p->display_count, &sm_mw, &sm_mh);
+
 	/* 起動の引数 (play.ps1 の段 3 の形に、start-macos.ps1 の足すもの、正規の AMFI と Sandbox) */
 	wchar_t ba[2048];
 	wchar_t wsnap[256], wgrp[40], wsys[40];
@@ -1189,6 +1246,11 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 				   : L" ydk_a64=1 ydk_a64_ok=@apps,-Music,-TV,@agents,@daemons,launchd ydk_a64_dsc=/System/Volumes/FieldServiceDiagnostic ydk_a64_shadow=1 ydk_a64_tbfix_k=1 ydk_a64_fast=1");
 	else if (p->arm)
 		wcscat(ba, L" ydk_a64=1 ydk_a64_ok=@apps,-Music,-TV ydk_a64_dsc=/Volumes/.ydk-arm64 ydk_a64_shadow=1 ydk_a64_tbfix_k=1 ydk_a64_fast=1");
+	if (p->arm == 2 && p->display_count >= 2 && wcslen(ba) + 20 < 2048) {
+		wchar_t dbuf[24];
+		swprintf(dbuf, 24, L" ydk_displays=%d", p->display_count);
+		wcscat(ba, dbuf);
+	}
 	if (c->extra_ba[0] && wcslen(ba) + wcslen(c->extra_ba) + 2 < 2048) {
 		ba_drop_same(ba, c->extra_ba);
 		wcscat(ba, L" ");
@@ -1298,7 +1360,7 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 	}
 	if ((share || p->drives) && !c->share_net)
 		arg_append(cmd, cap, L"--share-local");
-	if (c->clipboard)
+	if (c->clipboard || c->seamless)
 		arg_append(cmd, cap, L"--clipboard");
 	if (p->real_sbx) {
 		argf(cmd, cap, L"--kextdir=%ls", use_sb27 ? sb27 : sbx);
@@ -1354,7 +1416,12 @@ static int make_plan(const struct cfg *c, const wchar_t *logdir, int dry, struct
 		if (use_es27)
 			argf(cmd, cap, L"--kextdir=%ls", es27);
 	}
-	argf(cmd, cap, L"--fb=%ls", c->fb[0] ? c->fb : L"1280x800");
+	wchar_t fb_val[32];
+	if (c->seamless && !c->fb_explicit)
+		swprintf(fb_val, 32, L"%dx%d", sm_mw, sm_mh);
+	else
+		swprintf(fb_val, 32, L"%ls", c->fb[0] ? c->fb : L"1280x800");
+	argf(cmd, cap, L"--fb=%ls", fb_val);
 	arg_append(cmd, cap, dylib);
 	return 0;
 }
@@ -1412,6 +1479,15 @@ static wchar_t *build_env(const struct cfg *c, const struct plan *p, const wchar
 		SETVAR(always[i][0], always[i][1], 0);
 	if (c->perf)
 		SETVAR(L"YDK_PERF", L"1", 0);
+	if (c->seamless) {
+		SETVAR(L"YDK_SEAMLESS", L"1", 0);
+		SETVAR(L"YDK_GPU_WINDOW", L"0", 0);
+		if (p && p->display_count > 1) {
+			wchar_t dc[16];
+			swprintf(dc, 16, L"%d", p->display_count);
+			SETVAR(L"YDK_DISPLAY_COUNT", dc, 1);
+		}
+	}
 	if (p && p->arm == 2)
 		SETVAR(L"YDK_GPU_GUEST_ARCH", L"arm64", 1);
 	if (p && p->ipsw) {
@@ -1786,6 +1862,12 @@ static int parse_opts(int argc, wchar_t **argv, int i, struct cfg *c, wchar_t *e
 		} else if (!wcscmp(a, L"--fb")) {
 			TAKE();
 			wcopy(c->fb, 32, v);
+			c->fb_explicit = 1;
+		} else if (!wcscmp(a, L"--seamless")) {
+			c->seamless = 1;
+			c->clipboard = 1;
+		} else if (!wcscmp(a, L"--no-seamless")) {
+			c->seamless = 0;
 		} else if (!wcscmp(a, L"--gpu"))
 			c->gpu = 1;
 		else if (!wcscmp(a, L"--no-gpu"))
@@ -1913,6 +1995,7 @@ static const wchar_t *const usage =
 	L"  --defaults            ini を読まず既定から (スクリプト用)\r\n"
 	L"  --image <img>  --nvram <file>  --cpus <n>  --mem <MB>  --fb <WxH>\r\n"
 	L"  --[no-]gpu  --[no-]real-amfi  --[no-]real-sandbox  --[no-]restart (--no-restart)  --[no-]clipboard\r\n"
+	L"  --[no-]seamless       シームレスモード (macOS を裏で動かしアプリ窓だけ Windows デスクトップに表示)\r\n"
 	L"  --[no-]audio (音を鳴らす。既定は入)  --[no-]mic (マイクをゲストに見せる。既定は切)\r\n"
 	L"  --[no-]arm64          開くアプリを ARM で動かす (build\\play-a64。tools/install-arm.ps1 で作る)\r\n"
 	L"  --arm64-full          ユーザーランド全体をフル ARM64 で動かす (launchd / WindowServer / デーモン含む)\r\n"

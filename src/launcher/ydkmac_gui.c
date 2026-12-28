@@ -64,6 +64,7 @@ enum {
 	ID_AUDIO,
 	ID_MIC,
 	ID_CLIP,
+	ID_SEAMLESS,
 	ID_SHARE_ON,
 	ID_SHARE_LBL,
 	ID_SHARE_PATH,
@@ -518,6 +519,7 @@ static void cfg_to_ui(const struct cfg *c)
 	CheckDlgButton(g_hwnd, ID_AUDIO, c->audio ? BST_CHECKED : BST_UNCHECKED);
 	CheckDlgButton(g_hwnd, ID_MIC, c->mic ? BST_CHECKED : BST_UNCHECKED);
 	CheckDlgButton(g_hwnd, ID_CLIP, c->clipboard ? BST_CHECKED : BST_UNCHECKED);
+	CheckDlgButton(g_hwnd, ID_SEAMLESS, c->seamless ? BST_CHECKED : BST_UNCHECKED);
 	CheckDlgButton(g_hwnd, ID_SHARE_ON, c->share_on ? BST_CHECKED : BST_UNCHECKED);
 	SetDlgItemTextW(g_hwnd, ID_SHARE_PATH, c->share);
 
@@ -566,6 +568,9 @@ static void ui_to_cfg(struct cfg *c)
 	c->audio = IsDlgButtonChecked(g_hwnd, ID_AUDIO) == BST_CHECKED;
 	c->mic = IsDlgButtonChecked(g_hwnd, ID_MIC) == BST_CHECKED;
 	c->clipboard = IsDlgButtonChecked(g_hwnd, ID_CLIP) == BST_CHECKED;
+	c->seamless = IsDlgButtonChecked(g_hwnd, ID_SEAMLESS) == BST_CHECKED;
+	if (c->seamless)
+		c->clipboard = 1;
 	c->share_on = IsDlgButtonChecked(g_hwnd, ID_SHARE_ON) == BST_CHECKED;
 	GetDlgItemTextW(g_hwnd, ID_SHARE_PATH, c->share, MAX_PATH);
 
@@ -1128,7 +1133,8 @@ static void draw_summary_card(const DRAWITEMSTRUCT *dis)
 
 	const wchar_t *kR[3] = {L"画面 / GPU", L"音声 / 共有", L"セキュリティ"};
 	wchar_t vR[3][80];
-	swprintf(vR[0], 80, L"%ls  /  %ls", fb[0] ? fb : L"1280x800", gpu ? L"Metal (Vulkan)" : L"ソフトウェア");
+	int sml = IsDlgButtonChecked(g_hwnd, ID_SEAMLESS) == BST_CHECKED;
+	swprintf(vR[0], 80, L"%ls  /  %ls", sml ? L"シームレス" : (fb[0] ? fb : L"1280x800"), gpu ? L"Metal (Vulkan)" : L"ソフトウェア");
 	swprintf(vR[1], 80, L"音声 %ls  /  共有 %ls", audio ? L"オン" : L"オフ", sh ? L"オン" : L"オフ");
 	wcsncpy(vR[2], sec, 79);
 	vR[2][79] = 0;
@@ -1342,8 +1348,9 @@ static void build_controls(void)
 	add_ctl(L"BUTTON", L"音声出力", WS_TABSTOP | BS_AUTOCHECKBOX, 0, X + 168, y, 110, 22, ID_AUDIO, FONT_BODY, 0);
 	add_ctl(L"BUTTON", L"マイク入力", WS_TABSTOP | BS_AUTOCHECKBOX, 0, X + 292, y, 120, 22, ID_MIC, FONT_BODY, 0);
 	y += 26;
-	add_ctl(L"BUTTON", L"クリップボード共有", WS_TABSTOP | BS_AUTOCHECKBOX, 0, X + 4, y, 152, 22, ID_CLIP, FONT_BODY, 0);
-	add_ctl(L"BUTTON", L"共有フォルダを使う", WS_TABSTOP | BS_AUTOCHECKBOX, 0, X + 168, y, 160, 22, ID_SHARE_ON, FONT_BODY, 0);
+	add_ctl(L"BUTTON", L"クリップボード共有", WS_TABSTOP | BS_AUTOCHECKBOX, 0, X + 4, y, 150, 22, ID_CLIP, FONT_BODY, 0);
+	add_ctl(L"BUTTON", L"共有フォルダを使う", WS_TABSTOP | BS_AUTOCHECKBOX, 0, X + 160, y, 152, 22, ID_SHARE_ON, FONT_BODY, 0);
+	add_ctl(L"BUTTON", L"シームレス (アプリのみ)", WS_TABSTOP | BS_AUTOCHECKBOX, 0, X + 318, y, 170, 22, ID_SEAMLESS, FONT_BODY, 0);
 	y += 28;
 	add_ctl(L"STATIC", L"フォルダ:", 0, 0, X + 4, y + 4, 54, 18, ID_SHARE_LBL, FONT_BODY, 0);
 	add_ctl(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, X + 60, y, W - 140, 24, ID_SHARE_PATH, FONT_BODY, 0);
@@ -1716,6 +1723,13 @@ static LRESULT CALLBACK wnd_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 		case ID_ADV_ARM:
 			if (code == CBN_SELCHANGE)
 				update_preset_summary(g_cfg.preset != YDK_PRESET_CUSTOM);
+			return 0;
+		case ID_SEAMLESS:
+			if (IsDlgButtonChecked(w, ID_SEAMLESS) == BST_CHECKED) {
+				CheckDlgButton(w, ID_CLIP, BST_CHECKED);
+				CheckDlgButton(w, ID_GPU, BST_CHECKED);
+			}
+			invalidate_chrome();
 			return 0;
 		case ID_GPU:
 		case ID_AUDIO:

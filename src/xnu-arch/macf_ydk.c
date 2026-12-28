@@ -167,8 +167,16 @@ ydk_vnode_check_signature(struct vnode *vp, struct label *label, cpu_type_t cpu_
 	if ((flags & MAC_VNODE_CHECK_DYLD_SIM) && ydk_dyld_env()) {
 		*cs_flags |= CS_PLATFORM_BINARY;
 	}
-	if (cs_blob != NULL && cs_blob->csb_cd != NULL && cs_blob->csb_cd->platform != 0) {
+	extern bool ydk_ios_on(void);
+	if (ydk_ios_on()) {
+		extern void ydk_ios_register_edt_fstab(void);
+		ydk_ios_register_edt_fstab();
+	}
+	if ((cs_blob != NULL && cs_blob->csb_cd != NULL && cs_blob->csb_cd->platform != 0) || ydk_ios_on()) {
 		*cs_flags |= CS_PLATFORM_BINARY;
+		if (cs_blob != NULL) {
+			cs_blob->csb_platform_binary = 1;
+		}
 		ydk_cs_platform++;
 	}
 	/*
@@ -222,6 +230,68 @@ static const struct {
 	{1008 /* PRIV_WORK_INTERVAL */, "com.apple.private.kernel.work-interval"},
 };
 
+/*
+ * iOS (ydk_ios=1) の時の特権。本物の Sandbox.kext と同じく、対応する権限 (entitlement) を持つ時だけ許す。
+ * 10004 が無いと、mobile で動く terminusd は NECP の session を作れず、-[NRDPolicySessionManager initManager] の
+ * 確かめ (session の priority が Control1 か) で abort する。起動のたびに 3 回落ちた。
+ * 下の「プラットフォームのバイナリなら許す」道は、XNU の exec が CS_PLATFORM_BINARY を p_csflags に写さないので
+ * (kern_exec.c の ip_csflags の mask) 効いていない。iOS では全部をプラットフォームとしているので、生き返らせると
+ * 権限の無いプロセスにも全部の特権を許すことになる。直さず、ここに 1 件ずつ足す。
+ * 何を聞かれてどう答えたかは、プロセスの名前と番号ごとに 1 回だけ出す (足りないものを次に足すため)
+ */
+static const struct {
+	int priv;
+	const char *ent;
+} ydk_ios_priv_ents[] = {
+	{PRIV_NET_PRIVILEGED_SOCKET_DELEGATE, "com.apple.private.network.socket-delegate"}, /* mDNSResponder、nsurlsessiond、trustd が、頼んだアプリの代わりに通信する */
+	{PRIV_NET_INTERFACE_CONTROL, "com.apple.private.network.interface-control"},
+	{PRIV_NET_PRIVILEGED_NETWORK_STATISTICS, "com.apple.private.network.statistics"}, /* symptomsd */
+	{PRIV_NET_PRIVILEGED_NECP_POLICIES, "com.apple.private.necp.policies"},
+	{PRIV_NET_PRIVILEGED_NECP_MATCH, "com.apple.private.necp.match"},
+	{PRIV_NET_RESTRICTED_AWDL, "com.apple.private.network.awdl.restricted"},
+	{PRIV_NET_PRIVILEGED_NECP_DROP_ALL_BYPASS, "com.apple.private.necp.drop_all_bypass"},
+	{PRIV_NET_RESTRICTED_MANAGEMENT_DATA, "com.apple.private.network.management.data"},
+	{PRIV_NETINET_RESERVEDPORT, "com.apple.private.network.reserved-port"},
+	{PRIV_SKYWALK_REGISTER_USER_PIPE, "com.apple.private.skywalk.register-user-pipe"},
+	{PRIV_SKYWALK_REGISTER_KERNEL_PIPE, "com.apple.private.skywalk.register-kernel-pipe"},
+	{PRIV_SKYWALK_REGISTER_NET_IF, "com.apple.private.skywalk.register-net-if"},
+	{PRIV_SKYWALK_OBSERVE_ALL, "com.apple.private.skywalk.observe-all"},
+	{PRIV_SKYWALK_OBSERVE_STATS, "com.apple.private.skywalk.observe-stats"},
+};
+
+static int
+ydk_ios_priv_grant(int priv)
+{
+	int e = EPERM;
+	for (size_t i = 0; i < sizeof(ydk_ios_priv_ents) / sizeof(ydk_ios_priv_ents[0]); i++) {
+		if (ydk_ios_priv_ents[i].priv == priv) {
+			e = ydk_cur_has_ent(ydk_ios_priv_ents[i].ent) ? 0 : EPERM;
+			break;
+		}
+	}
+	static uint32_t seen[96];
+	static volatile SInt32 nseen;
+	char name[32] = "";
+	proc_selfname(name, sizeof(name));
+	uint32_t h = 2166136261u ^ (uint32_t)priv;
+	for (const char *c = name; *c != 0; c++) {
+		h = (h * 16777619u) ^ (uint8_t)*c;
+	}
+	h = (h << 1) | (e == 0);
+	const SInt32 max = (SInt32)(sizeof(seen) / sizeof(seen[0]));
+	SInt32 n = nseen;
+	for (SInt32 i = 0; i < n && i < max; i++) {
+		if (seen[i] == h) {
+			return e;
+		}
+	}
+	if (n < max && (n = OSIncrementAtomic(&nseen)) < max) {
+		seen[n] = h;
+		kprintf("ydk_priv: iOS: %d %s の特権 %d を%s\n", proc_selfpid(), name, priv, e == 0 ? "許す" : "断る");
+	}
+	return e;
+}
+
 static int
 ydk_priv_grant(kauth_cred_t cred, int priv)
 {
@@ -244,6 +314,10 @@ ydk_priv_grant(kauth_cred_t cred, int priv)
 			}
 		}
 		return 0;
+	}
+	extern bool ydk_ios_on(void);
+	if (ydk_ios_on()) {
+		return ydk_ios_priv_grant(priv);
 	}
 	for (size_t i = 0; i < sizeof(ydk_priv_ents) / sizeof(ydk_priv_ents[0]); i++) {
 		if (ydk_priv_ents[i].priv == priv) {
@@ -323,6 +397,9 @@ ydk_mmap_sandbox_exempt(struct fileglob *fg, uint64_t offset, int sbx_error)
 	static const char *const paths[] = {
 		"/Library/GPUBundles/reims-graphics.bundle/Contents/MacOS/reims-graphics",
 		"/System/Volumes/Data/Library/GPUBundles/reims-graphics.bundle/Contents/MacOS/reims-graphics",
+		"/Library/GPUBundles/reims-graphics.bundle/reims-graphics",
+		"/System/Library/Extensions/reims-graphics.bundle/reims-graphics",
+		"/System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics",
 	};
 	static int on = -1;
 	if (on < 0) {
@@ -629,6 +706,105 @@ ydk_sbx_cpath_set(const char *what, int pid, int pidversion, user_addr_t uid, us
 }
 
 /*
+ * iOS (ydk_ios=1 の時だけ)。iOS の本物の Sandbox.kext は、exec の時に権限と置き場を見て sandbox に入れ、コンテナのパスも自分で
+ * containermanagerd に聞いて持つ (macOS の libsecinit のように、プロセスが call 0 で当てに来ることは無い)。代役は exec で何もしないので、
+ *   - PlugInKit の checkEnvironment: が「plugin has invalid sandbox or container: error %d path %s」を投げ、拡張 (KonaSynthesizer と
+ *     *AUSP、Mail とメモの Intents、Spotlight の拡張など) が起きるたびに abort した (call 4 がコンテナを知らない)
+ *   - BlastDoor が「BlastDoor cannot run unsandboxed.」で止まった (call 2 で操作が NULL)
+ * [どちらもクラッシュの記録の番地を逆アセンブルして読んだ]。自分について聞いた時だけ答える (cfprefsd などがほかのプロセスについて聞く
+ * 道は変えない)。起動の引数 ydk_ios_sbx=0 で切る
+ */
+static bool
+ydk_ios_sbx_on(void)
+{
+	extern bool ydk_ios_on(void);
+	static int on = -1;
+	if (on < 0) {
+		int v = 1;
+		(void)PE_parse_boot_argn("ydk_ios_sbx", &v, sizeof(v));
+		on = v != 0 && ydk_ios_on();
+	}
+	return on > 0;
+}
+
+/*
+ * 今のプロセスが、本物なら sandbox に入っているか (署名の権限と実行ファイルの置き場で見る)。0 入っていない、1 自分の profile だけの
+ * デーモンや XPC サービス (コンテナは無い)、2 コンテナを持つアプリと拡張
+ */
+static int
+ydk_ios_sbx_self_in(void)
+{
+	extern struct cs_blob *csproc_get_blob(struct proc *p);
+	extern void *csblob_os_entitlements_get(struct cs_blob *csblob);
+	extern int ydk_ent_bool(void *ent, const char *name);
+	extern void *ydk_ent_copy(void *ent, const char *name);
+	extern void osobject_release(void *object);
+	extern int vn_getpath(struct vnode *vp, char *pathbuf, int *len);
+	struct proc *p = current_proc();
+	struct cs_blob *b = csproc_get_blob(p);
+	void *ent = b != NULL ? csblob_os_entitlements_get(b) : NULL;
+	if (ent != NULL) {
+		if (ydk_ent_bool(ent, "com.apple.private.security.no-sandbox")) {
+			return 0;
+		}
+		if (ydk_ent_bool(ent, "com.apple.security.app-sandbox") ||
+		    ydk_ent_bool(ent, "com.apple.private.security.container-required")) {
+			return 2;
+		}
+		void *prof = ydk_ent_copy(ent, "com.apple.private.sandbox.profile:embedded");
+		if (prof != NULL) {
+			osobject_release(prof);
+			return 1;
+		}
+	}
+	/* インストールしたアプリとその拡張 */
+	static const char apps[] = "/private/var/containers/Bundle/Application/";
+	bool in = false;
+	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
+	int len = MAXPATHLEN;
+	if (path != NULL && p->p_textvp != NULL && vn_getpath(p->p_textvp, path, &len) == 0) {
+		in = strncmp(path, apps, sizeof(apps) - 1) == 0;
+	}
+	if (path != NULL) {
+		kfree_data(path, MAXPATHLEN);
+	}
+	return in ? 2 : 0;
+}
+
+/*
+ * 今のプロセスのコンテナのパス (out は MAXPATHLEN)。RunningBoard は containermanagerd にコンテナを作らせ、そのパスを HOME と
+ * CFFIXED_USER_HOME で渡す [RunningBoard の文字列から推測] ので、コンテナの置き場を指す時だけそれを使う。でたらめなパスは返さない
+ */
+static bool
+ydk_ios_self_container(char *out)
+{
+	extern bool ydk_self_env(const char *name, char *out, size_t cap);
+	static const char *const names[] = { "CFFIXED_USER_HOME", "HOME" };
+	static uint32_t missed;
+	char *v = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
+	if (v == NULL) {
+		return false;
+	}
+	bool ok = false;
+	for (int i = 0; i < 2 && !ok; i++) {
+		if (!ydk_self_env(names[i], v, MAXPATHLEN)) {
+			continue;
+		}
+		const char *t = strncmp(v, "/private/var/", 13) == 0 ? v + 8 : v;
+		if (strncmp(t, "/var/mobile/Containers/Data/", 28) == 0 || strncmp(t, "/var/containers/Data/", 21) == 0) {
+			ok = snprintf(out, MAXPATHLEN, "/private%s", t) < MAXPATHLEN;
+		}
+	}
+	if (!ok && missed++ < 32) {
+		char name[32] = "";
+		proc_selfname(name, sizeof(name));
+		kprintf("ydk_sbx: iOS のコンテナが環境変数から分からない: %d %s HOME=%s\n", proc_selfpid(), name, v);
+	}
+	kfree_data(v, MAXPATHLEN);
+	return ok;
+}
+
+/*
  * call 4: 覚えたパスがあれば buf に書いて 0。覚えていなければ ENOTSUP、pid のプロセスが無ければ ESRCH (上の注の、本物の
  * Mac で測った答え)。引数がおかしい時と pidversion が合わない時は、測っていないので前のまま 0
  */
@@ -677,6 +853,12 @@ ydk_sbx_cpath_get(user_addr_t arg)
 	}
 	lck_mtx_unlock(&ydk_sbx_cpath_mtx);
 	int err = 0;
+	if (out[0] == 0 && ydk_ios_sbx_on() && pid == proc_selfpid() && ydk_ios_sbx_self_in() == 2 && ydk_ios_self_container(out)) {
+		static uint32_t said;
+		if (said++ < 64) {
+			kprintf("ydk_sbx: iOS container (self): %d %s %s\n", pid, ident ? ident : "", out);
+		}
+	}
 	if (out[0] != 0) {
 		size_t len = strlen(out) + 1;
 		if (len <= a[3]) {
@@ -758,7 +940,8 @@ ydk_sbx_check(user_addr_t arg)
 	if (copyin(arg, a, sizeof(a)) != 0 || a[0] == 0 || a[2] != 0) {
 		return;
 	}
-	if (ydk_sbx_marked_bits((int)a[1], YDK_SBX_IN)) {
+	if (ydk_sbx_marked_bits((int)a[1], YDK_SBX_IN) ||
+	    (ydk_ios_sbx_on() && (int)a[1] == proc_selfpid() && ydk_ios_sbx_self_in() != 0)) {
 		uint64_t one = 1;
 		(void)copyout(&one, (user_addr_t)a[0], sizeof(one));
 	}
@@ -791,6 +974,18 @@ ydk_sbx_syscall(struct proc *p, int call, user_addr_t arg)
 	}
 	if (call == 4 && arg) {
 		ret = ydk_sbx_cpath_get(arg);
+	}
+	if (call == 0x41 && ydk_ios_sbx_on()) {
+		/*
+		 * sandbox_enable_state_flag。0 を返せば成功と見る [libsystem_sandbox を逆アセンブルして読んだ]。BlastDoor は call 2 の
+		 * 確かめを通った後に "blastdoor-post-launch" で呼ぶので、この行が出れば通っている
+		 */
+		static uint32_t flagged;
+		if (flagged++ < 32) {
+			char name[32] = "";
+			proc_selfname(name, sizeof(name));
+			kprintf("ydk_sbx: iOS state flag (call 0x41): %d %s\n", proc_selfpid(), name);
+		}
 	}
 	if (call == 0x42 && arg) {
 		uint64_t a[3];
@@ -878,6 +1073,36 @@ ydk_sbx_vnode_check_readdir(kauth_cred_t cred, struct vnode *dvp, struct label *
 	return hit ? EPERM : 0;
 }
 
+/*
+ * iOS (ydk_ios=1) だけ: audiomxd に BTAudioHALPlugin.driver を読ませない。相手の bluetoothd は止めてある (hostfs_ydk.c の ydk_ios_seed_disabled) ので、
+ * 読むと com.apple.BTAudioHALPlugin.xpc へ 1 秒に約 6,500 回つなぎ直し続け、断る側の launchd と合わせて 2 コア近くを使う (2026-12-28)。
+ * ydk_macf_init が iOS の時だけ登録する
+ */
+static int
+ydk_ios_vnode_check_open(kauth_cred_t cred, struct vnode *vp, struct label *label, int acc_mode)
+{
+	extern int vn_getpath(struct vnode *vp, char *pathbuf, int *len);
+	static const char bt[] = "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver";
+	(void)cred;
+	(void)label;
+	(void)acc_mode;
+	char name[32] = "";
+	proc_selfname(name, sizeof(name));
+	if (vp == NULL || strcmp(name, "audiomxd") != 0) {
+		return 0;
+	}
+	char path[256];
+	int len = sizeof(path);
+	if (vn_getpath(vp, path, &len) != 0 || strncmp(path, bt, sizeof(bt) - 1) != 0 ||
+	    (path[sizeof(bt) - 1] != 0 && path[sizeof(bt) - 1] != '/')) {
+		return 0;
+	}
+	static volatile SInt32 nlog;
+	if (OSIncrementAtomic(&nlog) < 4) {
+		kprintf("ydk_ios: audiomxd に %s を読ませない (bluetoothd が無い)\n", path);
+	}
+	return ENOENT;
+}
 static struct mac_policy_ops ydk_sbx_ops = {
 	.mpo_policy_syscall = ydk_sbx_syscall,
 	.mpo_proc_notify_exit = ydk_sbx_proc_exit,
@@ -990,9 +1215,102 @@ ydk_amfi_lwcr(user_addr_t arg)
 	return 0;
 }
 
+/*
+ * AMFI call 95: _check_cdhash_in_trustcache (iOS の installd / libmis が
+ * /private/var/staged_system_apps/*.app の署名を検証する時に呼ぶ)。
+ * 引数 (0x18 バイト): { user_addr_t cdhash; uint32_t len; uint32_t pad; uint64_t out_flags; }
+ * out_flags の bit 0 (1) = Static/OS TrustCache に含まれる。
+ */
+static int
+ydk_amfi_cdhash_in_trustcache(user_addr_t arg)
+{
+	struct {
+		uint64_t cdhash;
+		uint32_t len;
+		uint32_t pad;
+		uint64_t flags;
+	} req;
+	if (arg == 0) {
+		return EINVAL;
+	}
+	if (copyin(arg, &req, sizeof(req)) != 0) {
+		return EFAULT;
+	}
+	if (req.len < 20 || req.len > 64) {
+		return EINVAL;
+	}
+	uint8_t buf[64];
+	if (copyin((user_addr_t)req.cdhash, buf, req.len) != 0) {
+		return EFAULT;
+	}
+	req.flags = 1; /* bit 0: in static/OS trust cache */
+	static uint32_t tc_logged;
+	if (tc_logged++ < 16) {
+		char name[32] = "";
+		proc_selfname(name, sizeof(name));
+		kprintf("ydk_amfi: %d %s cdhash_in_trustcache (call 95) len=%u -> flags=1\n",
+		    proc_selfpid(), name, req.len);
+	}
+	if (copyout(&req, arg, sizeof(req)) != 0) {
+		return EFAULT;
+	}
+	return 0;
+}
+
+/*
+ * kern.osvariant_status (libsystem_darwin の os_variant_* が起動ごとの覚えとして読む。書くのは launchd だけ) を、iOS の installd にだけ、
+ * 「can has debugger」の欄 (2 ビットの欄の 1 番) を「はい」(3) にして見せる。installd は os_variant_allows_internal_security_policies が
+ * 真でないと、下の call 96 の答えを見ずに ad-hoc の署名を断る (0xe8008014)。ほかの欄と、ほかのプロセスへの答えは変えない。
+ * launchd がまだ書いていない時 (小さな環境) は、ほかの欄を全部「いいえ」(2) とした値にする
+ */
+extern struct sysctl_oid sysctl__kern_osvariant_status;
+static int (*ydk_osvariant_orig)(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req);
+static int
+ydk_osvariant_status(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+	char name[32] = "";
+	proc_selfname(name, sizeof(name));
+	if (req->newptr != 0 || strcmp(name, "installd") != 0) {
+		return ydk_osvariant_orig(oidp, arg1, arg2, req);
+	}
+	uint64_t v = *(uint64_t *)arg1;
+	v = (v != 0 ? v : 0x70000000faaaaaaaULL) | 3ULL << 2;
+	return SYSCTL_OUT(req, &v, sizeof(v));
+}
+
+static void
+ydk_osvariant_init(void)
+{
+	extern bool ydk_ios_on(void);
+	if (ydk_ios_on()) {
+		ydk_osvariant_orig = sysctl__kern_osvariant_status.oid_handler;
+		sysctl__kern_osvariant_status.oid_handler = ydk_osvariant_status;
+	}
+}
+STARTUP(SYSCTL, STARTUP_RANK_MIDDLE, ydk_osvariant_init);
+
+/*
+ * AMFI call 96: _get_configuration_info (lsd / installd が構成フラグ uint64_t を取る)。
+ * installd にだけ 0x2 (どの署名でも許す) を返す: installd は 0x86 のどれかが立っていれば、trust cache にも profile にも無い ad-hoc の署名の
+ * アプリを入れる (-[MIDaemonConfiguration codeSigningEnforcementIsDisabled])。中身の封 (CodeResources) は、立っていても確かめる。
+ * ほかのプロセスには今までどおり 0
+ */
+static int
+ydk_amfi_get_config_info(user_addr_t arg)
+{
+	char name[32] = "";
+	proc_selfname(name, sizeof(name));
+	uint64_t flags = strcmp(name, "installd") == 0 ? 0x2 : 0;
+	if (arg == 0) {
+		return EINVAL;
+	}
+	return copyout(&flags, arg, sizeof(flags));
+}
+
 static int
 ydk_amfi_syscall(struct proc *p, int call, user_addr_t arg)
 {
+	extern bool ydk_ios_on(void);
 	if (call == 90) {
 		uint64_t a[2];
 		if (copyin(arg, a, sizeof(a)) != 0) {
@@ -1003,6 +1321,14 @@ ydk_amfi_syscall(struct proc *p, int call, user_addr_t arg)
 			return EFAULT;
 		}
 		return 0;
+	}
+	if (ydk_ios_on()) {
+		if (call == 95) {
+			return ydk_amfi_cdhash_in_trustcache(arg);
+		}
+		if (call == 96) {
+			return ydk_amfi_get_config_info(arg);
+		}
 	}
 	if (call == 102) {
 		return ydk_amfi_lwcr(arg);
@@ -1541,6 +1867,10 @@ ydk_macf_init(void)
 		kprintf("ydk_cs: mac_policy_register failed: %d\n", e);
 	}
 	if (!realsbx) {
+		extern bool ydk_ios_on(void);
+		if (ydk_ios_on()) {
+			ydk_sbx_ops.mpo_vnode_check_open = ydk_ios_vnode_check_open;
+		}
 		e = mac_policy_register(&ydk_sbx_conf, &ydk_sbx_handle, NULL);
 		if (e != 0) {
 			kprintf("ydk_sbx: mac_policy_register failed: %d\n", e);

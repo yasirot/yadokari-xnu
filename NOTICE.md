@@ -3,7 +3,7 @@
 yadokari-xnu のファイルは、下の表に挙げたものを除いて MIT (ルートの [LICENSE](LICENSE)) で配る。
 ライセンスの全文は [LICENSES/](LICENSES) にある。
 
-このリポジトリは**ソースだけ**を置く。Apple のバイナリ、macOS、KDK の kext、SMC の鍵は含まない。
+このリポジトリは**ソースだけ**を置く。Apple のバイナリ、macOS、iOS、KDK の kext、SMC の鍵は含まない。
 GPL のコードも含まない。
 
 ## このリポジトリの中で MIT でないもの
@@ -16,7 +16,7 @@ GPL のコードも含まない。
 | `tools/wsl/mig-compat/apple-cdefs.h` | APSL-2.0 | XNU の `bsd/sys/cdefs.h` から抜き出したマクロ |
 | `patches/reims-vgpu/` | LGPL-3.0-or-later ([LICENSES/LGPL-3.0.txt](LICENSES/LGPL-3.0.txt)、[LICENSES/GPL-3.0.txt](LICENSES/GPL-3.0.txt)) | reims-vgpu へのパッチと、そのゲストの bundle を作るための見出し |
 | `tools/userland/musl/` | MIT (musl の [LICENSES/musl-COPYRIGHT.txt](LICENSES/musl-COPYRIGHT.txt)、Copyright © 2005-2020 Rich Felker, et al.) | musl 1.2.5 の x86_64 の arch を Darwin 向けに直したもの。`SPDX-License-Identifier: MIT` と yadokari-xnu の説明の付いたファイルは yadokari-xnu のもの、付いていないファイルは musl から写して直したもの。`setjmp.s` と `longjmp.s` は Nicholas J. Kain の著作 (MIT) |
-| `assets/` | (このリポジトリのライセンスの外) | macOS の画面のスクリーンショット。Apple の UI と壁紙のほか、Wikipedia、WebGL Samples (webglsamples.org の aquarium)、VS Code、Windows のタスクマネージャーの画面が写っている |
+| `assets/` | (このリポジトリのライセンスの外) | macOS と iOS の画面のスクリーンショット。Apple の UI、アイコン、壁紙のほか、Wikipedia、WebGL Samples (webglsamples.org の aquarium)、VS Code、Windows のタスクマネージャーの画面が写っている |
 
 `src/core/` の `ucopy.c` と `x86dec.c`、`x86dec.h` は、同じ作者の別のプロジェクト yadokari から写したもので、MIT。
 
@@ -33,7 +33,7 @@ APSL のファイルは、XNU と一緒に `xnu.dylib` に入る (XNU 自身が 
 | hfs、IOGraphics、IOPCIFamily、IOStorageFamily、IONetworkingFamily、IOHIDFamily、IOACPIFamily、libpthread、bootstrap_cmds (mig)、DiskArbitration | github.com/apple-oss-distributions | APSL-2.0 | kext とツールを作る。版はリポジトリの直下の `*_TAG`。`tools/wsl/iopci/build-kext.sh` は作る時に `IOPCIBridge.cpp` の 1 か所 (`return NULL;` → `return false;`) を変える。この変更も APSL-2.0 |
 | IOAudioFamily (740.1) | github.com/apple-oss-distributions | APSL-2.0 | 見出しだけを、オーディオの kext (`src/kexts/ydkaudio`、MIT) を作る時に読む。版は `tools/wsl/audio/build-kext.sh` に書いてある |
 | musl 1.2.5 | musl.libc.org | MIT | 試験用の小さなユーザーランド (`tools/userland`) |
-| busybox 1.37.0 | busybox.net | GPL-2.0 | 試験用のユーザーランドの中のプログラム。yadokari-xnu のバイナリには入らない。作ったものを配る時は GPL-2.0 に従う |
+| busybox 1.37.0 | busybox.net | GPL-2.0 | 試験用のユーザーランドの中のプログラム。iOS のターミナル (`YdkTerm.ipa`) にも、別の実行ファイルとして入れる。ほかの yadokari-xnu のバイナリには入らない。作ったものを配る時は GPL-2.0 に従う |
 | reims-vgpu | github.com/steelbrain/reims-vgpu | `GPL-2.0-or-later OR LGPL-3.0-or-later` のうち LGPL-3.0-or-later を選ぶ | GPU。ホストの側は別の DLL として `LoadLibrary` で読み、こちらで書いた C の口だけで呼ぶ。ゲストの kext と Metal の bundle は別のプログラムとしてゲストに入れる |
 
 ## 実行の時に読むもの
@@ -55,6 +55,7 @@ ydkd-xnu.exe はネットワークのために、MSYS2 (UCRT64) の次の DLL �
 - KDK (Kernel Debug Kit) の kext。macOS 26 の KDK の AMFI、Sandbox、Quarantine、IOAudioFamily などと、macOS 27.3 の KDK の Sandbox、
   EndpointSecurity、FairPlayIOKit
 - ARM64 で使う Apple Silicon 用の共有キャッシュと、macOS 27 の IPSW
+- iOS 27 を試す時の、iPhone 用の IPSW (その中の共有キャッシュとディスクのイメージも)
 
 どれも Apple のもので、このリポジトリには入れず、配らない。これらから作る、arm64e の kext を包んだもの (`tools/a64kext.py`) と、
 先に変換したファイル (`.dmaot`、`.aot`) も、このリポジトリには入れていない。
@@ -63,7 +64,10 @@ macOS 26 は、ゲストの中で動かした Recovery のインストーラー�
 `tools/aea` のツールが、IPSW の要る部分を Apple のサーバーから落とす。IPSW の版の一覧だけは、Apple のものではない
 api.ipsw.me に問い合わせる。
 
-macOS を Apple 以外の機械で動かすことは、macOS の使用許諾の外にあたる場合がある。使う人が自分で確かめること。
+macOS や iOS を Apple 以外の機械で動かすことは、それぞれの使用許諾の外にあたる場合がある。使う人が自分で確かめること。
+
+iOS に入れる `.ipa` も利用者が用意する。`tools/ios/ipa.py` は、FairPlay で暗号化されたものを断り、暗号化を
+解く機能は持たない。`SC_Info` は再署名の時に外す。入れてよいものかどうかは、使う人が自分で確かめること。
 
 ## バイナリを配る時に守ること
 
@@ -76,7 +80,7 @@ macOS を Apple 以外の機械で動かすことは、macOS の使用許諾の�
 - **reims-vgpu (LGPL-3.0)**: LGPL-3.0 と GPL-3.0 の全文、使った版の完全なソース (当てたパッチ、作り方、DLL に静的に入る
   Rust のクレートのソース) を一緒に付ける。利用者が DLL を作り直して差し替えられること
 - **MSYS2 の DLL (LGPL-2.1)**: 各ライセンスの文を付ける (`tools/mkplay.sh` が `licenses/` に写す)。差し替えられる形のまま配る
-- **busybox (GPL-2.0)**: 試験用のユーザーランドを配るなら、GPL-2.0 に従ってソースを付ける
+- **busybox (GPL-2.0)**: 試験用のユーザーランドか、iOS の `YdkTerm.ipa` を配るなら、GPL-2.0 に従ってソースを付ける
 - **MIT と musl**: 著作権の表示とライセンスの文を付ける
 
 この文書は技術的な整理であり、法的な助言ではない。
@@ -84,4 +88,6 @@ macOS を Apple 以外の機械で動かすことは、macOS の使用許諾の�
 ## 商標
 
 Apple、Apple Silicon、App Store、FairPlay、iPad、iPhone、Mac、macOS、Metal、Safari、Xcode は Apple Inc. の商標である。
+iOS は、Cisco の商標または登録商標で、Apple がライセンスを受けて使っている。AMD と Radeon は Advanced Micro Devices, Inc. の
+商標である。
 yadokari-xnu は個人が独自に作っているプロジェクトで、Apple とは関係が無く、Apple が認めたり支えたりしているものではない。

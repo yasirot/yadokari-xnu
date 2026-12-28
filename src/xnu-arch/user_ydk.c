@@ -1187,6 +1187,22 @@ ydk_a64_on(void)
 	return on > 0;
 }
 /*
+ * iOS (PLATFORM_IOS) のユーザーランドを動かすモード。起動の引数 ydk_a64=1 ydk_ios=1 の時だけ有効。
+ * macOS の既定の動作には一切影響しない
+ */
+bool ydk_ios_on(void);
+bool
+ydk_ios_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("ydk_ios", &v, sizeof(v));
+		on = v != 0 && ydk_a64_on();
+	}
+	return on > 0;
+}
+/*
  * ydk_a64_ok の 1 項目と名前が合うか。起動の引数は空白で切れるので、空白は ? と書く (? はどの 1 バイトとも合う)
  */
 static bool
@@ -1613,6 +1629,7 @@ ydk_a64_dsc_dir(void)
 #define A64_ROSETTA_MARK "/Library/Apple/usr/share/rosetta/rosetta"
 #define A64_ROSETTA_RUNTIME "/Library/Apple/usr/libexec/oah/libRosettaRuntime"
 #define A64_ROSETTA_AS "/usr/lib/dyld"
+#define YDK_IPA_AGENT "/private/var/db/ydk/ydkinstalld" /* hostfs_ydk.c と同じ */
 bool ydk_a64_dsc_path(const char *path, char *out, size_t cap);
 bool
 ydk_a64_dsc_path(const char *path, char *out, size_t cap)
@@ -1676,9 +1693,36 @@ ydk_a64_dsc_path(const char *path, char *out, size_t cap)
 			}
 		}
 	}
+	if (ydk_ios_on() && strcmp(rp, "/usr/libexec/peakpowermanagerd") == 0) {
+		/* .ipa を入れるゲスト側のプログラムに読み替える (hostfs_ydk.c の ydk_ios_seed_ipa が写せた時だけ) */
+		extern int ydk_ios_ipa_ready;
+		return __atomic_load_n(&ydk_ios_ipa_ready, __ATOMIC_ACQUIRE) != 0 && (out == NULL || strlcpy(out, YDK_IPA_AGENT, cap) < cap);
+	}
+	if (ydk_ios_on() && ydk_a64_self()) {
+		/*
+		 * iOS の dyld は openat("/", "System/Library/Caches/com.apple.dyld/", O_DIRECTORY) でキャッシュのフォルダを開く。
+		 * Cryptex が載る前 (pid 1 launchd の起動時) はこのフォルダがルートに無いので、ydk_a64_dsc (例: /cores) へ送る
+		 */
+		const char *ip = rp;
+		if (ip[0] == '/') {
+			ip++;
+		}
+		if (strcmp(ip, "System/Library/Caches/com.apple.dyld") == 0 ||
+		    strcmp(ip, "System/Library/Caches/com.apple.dyld/") == 0) {
+			return out == NULL || strlcpy(out, dir, cap) < cap;
+		}
+	}
 	const size_t gd = sizeof(A64_GPU_DIR) - 1, gn = sizeof(A64_GPU_NAME) - 1;
 	if (strncmp(path, A64_GPU_DIR A64_GPU_NAME, gd + gn) == 0 && (path[gd + gn] == 0 || path[gd + gn] == '/')) {
-		return ydk_a64_self() && (out == NULL || (size_t)snprintf(out, cap, "%s%s", dir, path + gd) < cap);
+		return (ydk_a64_self() || ydk_ios_on()) && (out == NULL || (size_t)snprintf(out, cap, "%s%s", dir, path + gd) < cap);
+	}
+	if (ydk_ios_on()) {
+		static const char ios_gpu_pfx[] = "/System/Library/Extensions" A64_GPU_NAME;
+		const size_t igd = sizeof("/System/Library/Extensions") - 1;
+		const size_t ipfx = sizeof(ios_gpu_pfx) - 1;
+		if (strncmp(path, ios_gpu_pfx, ipfx) == 0 && (path[ipfx] == 0 || path[ipfx] == '/')) {
+			return out == NULL || (size_t)snprintf(out, cap, "%s%s", dir, path + igd) < cap;
+		}
 	}
 	const char *name = path;
 	for (const char *p = path; *p != 0; p++) {
@@ -1722,13 +1766,26 @@ ydk_a64_dsc_vnode(struct vnode *vp)
 	extern int vn_getpath(struct vnode *vp, char *pathbuf, int *len);
 	extern int ydk_hostfs_vnode(struct vnode *vp);
 	static const char gpu[] = A64_GPU_DIR A64_GPU_NAME "/Contents/MacOS/";
+	static const char gpu_ios1[] = A64_GPU_DIR A64_GPU_NAME "/";
+	static const char gpu_ios2[] = "/System/Library/Extensions" A64_GPU_NAME "/";
 	const char *dir;
 	char path[512];
 	int len = sizeof(path);
 	if (vp == NULL || !ydk_a64_on() || (dir = a64_dsc_dir()) == NULL || !ydk_a64_self() || vn_getpath(vp, path, &len) != 0) {
 		return false;
 	}
-	if (strncmp(path, gpu, sizeof(gpu) - 1) == 0) {
+	if (strncmp(path, gpu, sizeof(gpu) - 1) == 0 ||
+	    (ydk_ios_on() && (strncmp(path, gpu_ios1, sizeof(gpu_ios1) - 1) == 0 ||
+	     strncmp(path, gpu_ios2, sizeof(gpu_ios2) - 1) == 0))) {
+		if (ydk_ios_on() && ydk_hostfs_vnode(vp) != 0) {
+			static int glog;
+			if (__atomic_add_fetch(&glog, 1, __ATOMIC_RELAXED) <= 8) {
+				extern void proc_selfname(char *buf, int size);
+				char pname[32] = "";
+				proc_selfname(pname, sizeof(pname));
+				kprintf("ydk_ios: allowing hostfs GPU bundle vnode %s (%s)\n", path, pname);
+			}
+		}
 		return ydk_hostfs_vnode(vp) != 0; /* ydk_a64_gpu_name が名前を直したもの。入れてある x86_64 用のものは hostFS に無い */
 	}
 	size_t n = strlen(dir);
@@ -5154,7 +5211,14 @@ static const struct a64_sysctl_ent {
 	{ "kern.exclaves_status", 0xff, NULL },
 	/* macOS 27 (26C62+) launchd が Early boot 完了直後に参照する新設 sysctl。0 = Lockdown Mode OFF */
 	{ "security.mac.lockdown_mode_state_public", 0, NULL },
+	/* ydk_ios=1 専用のオーバーライド (末尾の IOS_SYSCTL_BASE 以降。ydk_ios_on() が真の時だけ使う) */
+	{ "hw.machine", 0, "iPhone17,1" },
+	{ "hw.model", 0, "D93AP" },
+	{ "hw.target", 0, "D93AP" },
+	{ "hw.product", 0, "iPhone17,1" },
+	{ "hw.jetsam_properties_product_type", 0, "iPhone17,1" },
 };
+#define A64_IOS_SYSCTL_COUNT 5
 /*
  * libSystem の sysctlbyname は、名前を番号にする 0.3 (名前は新しい値の所) と、その番号の sysctl の 2 回に分かれる。表にある名前には自前の番号
  * {A64_MIB, 何番目} を渡し、それで聞かれたら答える。0.4 (型) と 0.1 (名前) は sysctl のコマンドが聞く。274 は名前のまま来る形
@@ -5168,7 +5232,16 @@ a64_sysctl_find(user_addr_t uname, uint64_t len)
 		return NULL;
 	}
 	name[len] = 0;
-	for (size_t i = 0; i < sizeof(a64_sysctls) / sizeof(a64_sysctls[0]); i++) {
+	const size_t total = sizeof(a64_sysctls) / sizeof(a64_sysctls[0]);
+	const size_t base = total - A64_IOS_SYSCTL_COUNT;
+	if (ydk_ios_on()) {
+		for (size_t i = base; i < total; i++) {
+			if (strcmp(a64_sysctls[i].name, name) == 0) {
+				return &a64_sysctls[i];
+			}
+		}
+	}
+	for (size_t i = 0; i < base; i++) {
 		if (strcmp(a64_sysctls[i].name, name) == 0) {
 			return &a64_sysctls[i];
 		}
@@ -5219,7 +5292,9 @@ a64_sysctl(x86_saved_state64_t *ss)
 		} else if (ss->rsi == 2 && mib[0] == A64_MIB && mib[1] >= 0 && mib[1] < n && ss->r8 == 0) {
 			e = &a64_sysctls[mib[1]];
 		} else if (ss->rsi == 2 && mib[0] == 6 /* CTL_HW */ && mib[1] == 1 /* HW_MACHINE。uname */ && ss->r8 == 0) {
-			e = &a64_sysctls[0];
+			e = ydk_ios_on() ? &a64_sysctls[n - A64_IOS_SYSCTL_COUNT] : &a64_sysctls[0];
+		} else if (ydk_ios_on() && ss->rsi == 2 && mib[0] == 6 /* CTL_HW */ && mib[1] == 2 /* HW_MODEL */ && ss->r8 == 0) {
+			e = &a64_sysctls[n - A64_IOS_SYSCTL_COUNT + 1];
 		}
 	}
 	if (e == NULL) {
@@ -5296,24 +5371,47 @@ a64_mem_leave(struct ydk_uthread *u, const x86_saved_state64_t *ss)
 #define A64_FL_UNIFIED          1       /* ARM_THREAD_STATE: {flavor, count} と、下のどちらか */
 #define A64_FL_THREAD           6       /* ARM_THREAD_STATE64 */
 #define A64_FL_EXCEPTION        7       /* ARM_EXCEPTION_STATE64 */
+#define A64_FL_EXCEPTION_V2     10      /* ARM_EXCEPTION_STATE64_V2 */
 #define A64_FL_DEBUG            15      /* ARM_DEBUG_STATE64 */
 #define A64_FL_NEON             17      /* ARM_NEON_STATE64 */
+#define A64_FL_PAGEIN           27      /* ARM_PAGEIN_STATE */
+#define A64_FL_LIST             0       /* THREAD_STATE_FLAVOR_LIST */
+#define A64_FL_LIST_NEW         128     /* THREAD_STATE_FLAVOR_LIST_NEW */
+#define A64_FL_LIST_10_9        129     /* THREAD_STATE_FLAVOR_LIST_10_9 */
+#define A64_FL_LIST_10_13       130     /* THREAD_STATE_FLAVOR_LIST_10_13 */
+#define A64_FL_LIST_10_15       131     /* THREAD_STATE_FLAVOR_LIST_10_15 */
 #define A64_N_THREAD            68      /* x0〜x28、fp、lr、sp、pc (u64)、cpsr、flags */
 #define A64_N_NEON              132     /* v0〜v31、fpsr、fpcr、詰め物 */
 #define A64_N_DEBUG             130     /* bvr、bcr、wvr、wcr が 16 個ずつ、mdscr_el1 (u64) */
+#define A64_PCB_MAGIC           0x4136345f52454753ULL /* "A64_REGS" (a64run.c と揃える) */
+static bool
+a64_flavor_known(int flavor)
+{
+	return flavor == A64_FL_UNIFIED || flavor == A64_FL_THREAD || flavor == A64_FL_NEON ||
+	    flavor == A64_FL_EXCEPTION || flavor == A64_FL_EXCEPTION_V2 || flavor == A64_FL_DEBUG ||
+	    flavor == A64_FL_PAGEIN || flavor == A64_FL_LIST ||
+	    (flavor >= A64_FL_LIST_NEW && flavor <= A64_FL_LIST_10_15);
+}
 static bool
 a64_flavor(thread_t th, int flavor, mach_msg_type_number_t count)
 {
-	if (!ydk_a64_on() || (flavor != A64_FL_UNIFIED && flavor != A64_FL_THREAD && flavor != A64_FL_NEON && flavor != A64_FL_EXCEPTION && flavor != A64_FL_DEBUG) ||
+	if (!ydk_a64_on() || !a64_flavor_known(flavor) ||
 	    (th == current_thread() && (flavor != A64_FL_THREAD || count < A64_N_THREAD)) || !ydk_a64_self()) {
 		return false;
 	}
+	task_t task = get_threadtask(th);
+	void *p = get_bsdtask_info(task);
+	if (p == NULL) {
+		/* ReportCrash が検査する corpse タスクは BSD proc を持たない。PCB の印で arm64 を判別する */
+		extern boolean_t task_is_a_corpse(task_t task);
+		if (!task_is_a_corpse(task)) {
+			return false;
+		}
+		x86_saved_state64_t *ss = raw_ss(th);
+		return ss != NULL && ss->r15 == A64_PCB_MAGIC;
+	}
 	cpu_type_t t = 0;
 	cpu_subtype_t st = 0;
-	void *p = get_bsdtask_info(get_threadtask(th));
-	if (p == NULL) {
-		return false;
-	}
 	proc_archinfo_kdp(p, &t, &st);
 	return t == CPU_TYPE_ARM64;
 }
@@ -5356,6 +5454,13 @@ a64_regs_of(thread_t th, struct ydk_a64_regs *r)
 	r->x[4] = ss->r8;
 	r->x[5] = ss->r9;
 	r->sp = ss->isf.rsp;
+	if (ss->r15 == A64_PCB_MAGIC) {
+		r->x[29] = ss->rbp;
+		r->x[30] = ss->r14;
+		if (ss->r13 != 0 && ss->r13 != 0x9e3779b97f4a7c15ULL) {
+			r->sp = ss->r13;
+		}
+	}
 	r->pc = ss->isf.rip;
 	return false;
 }
@@ -5375,8 +5480,33 @@ ydk_a64_get_state(thread_t th, int flavor, uint32_t *st, mach_msg_type_number_t 
 	if (!a64_flavor(th, flavor, *count)) {
 		return false;
 	}
+	if (flavor == A64_FL_LIST || (flavor >= A64_FL_LIST_NEW && flavor <= A64_FL_LIST_10_15)) {
+		static const uint32_t fl_old[3] = { A64_FL_UNIFIED, 2 /* ARM_VFP_STATE */, 3 /* ARM_EXCEPTION_STATE */ };
+		static const uint32_t fl_new[4] = { A64_FL_THREAD, A64_FL_NEON, A64_FL_EXCEPTION, A64_FL_DEBUG };
+		static const uint32_t fl_10_15[6] = { A64_FL_THREAD, A64_FL_NEON, A64_FL_EXCEPTION, A64_FL_EXCEPTION_V2, A64_FL_DEBUG, A64_FL_PAGEIN };
+		const uint32_t *src = flavor == A64_FL_LIST ? fl_old : flavor >= A64_FL_LIST_10_13 ? fl_10_15 : fl_new;
+		mach_msg_type_number_t n = flavor == A64_FL_LIST ? 3 : flavor >= A64_FL_LIST_10_13 ? 6 : 4;
+		if (*count < n) {
+			*kr = KERN_INVALID_ARGUMENT;
+			return true;
+		}
+		memcpy(st, src, n * sizeof(*st));
+		*count = n;
+		*kr = KERN_SUCCESS;
+		return true;
+	}
+	if (flavor == A64_FL_PAGEIN) {
+		if (*count < 1) {
+			*kr = KERN_INVALID_ARGUMENT;
+			return true;
+		}
+		st[0] = 0;
+		*count = 1;
+		*kr = KERN_SUCCESS;
+		return true;
+	}
 	mach_msg_type_number_t need = flavor == A64_FL_THREAD ? A64_N_THREAD : flavor == A64_FL_NEON ? A64_N_NEON : flavor == A64_FL_DEBUG ? A64_N_DEBUG :
-	    flavor == A64_FL_EXCEPTION ? 4 : 2 + A64_N_THREAD;
+	    (flavor == A64_FL_EXCEPTION || flavor == A64_FL_EXCEPTION_V2) ? 4 : 2 + A64_N_THREAD;
 	if (*count < need) {
 		*kr = KERN_INVALID_ARGUMENT;
 		return true;
@@ -5410,11 +5540,21 @@ ydk_a64_get_state(thread_t th, int flavor, uint32_t *st, mach_msg_type_number_t 
 		st[129] = r.fpcr;
 		st[130] = st[131] = 0;
 		break;
+	case A64_FL_EXCEPTION_V2: { /* far (u64), esr (u64) */
+		x86_saved_state64_t *ss = raw_ss(th);
+		uint64_t far = ss->cr2;
+		uint64_t esr = ss->isf.trapno == T_PAGE_FAULT ? (0x92000007ULL | ((ss->isf.err & 2) ? 0x40ULL : 0ULL)) :
+		    ss->isf.trapno == T_INVALID_OPCODE ? 0x02000000ULL : 0ULL;
+		memcpy(st, &far, 8);
+		memcpy(st + 2, &esr, 8);
+		break;
+	}
 	default: { /* far、esr、exception。esr は、書きかどうかだけを合わせたデータの変換フォルト */
 		x86_saved_state64_t *ss = raw_ss(th);
 		uint64_t far = ss->cr2;
 		memcpy(st, &far, 8);
-		st[2] = ss->isf.trapno == T_PAGE_FAULT ? 0x92000007u | ((ss->isf.err & 2) ? 0x40 : 0) : 0;
+		st[2] = ss->isf.trapno == T_PAGE_FAULT ? 0x92000007u | ((ss->isf.err & 2) ? 0x40 : 0) :
+		    ss->isf.trapno == T_INVALID_OPCODE ? 0x02000000u : 0;
 		st[3] = 0;
 	}
 	}
@@ -5456,7 +5596,9 @@ ydk_a64_set_state(thread_t th, int flavor, const uint32_t *st, mach_msg_type_num
 		*kr = KERN_SUCCESS;
 		return true;
 	}
-	if (flavor == A64_FL_EXCEPTION || count < (flavor == A64_FL_NEON ? A64_N_NEON : A64_N_THREAD)) {
+	if (flavor == A64_FL_EXCEPTION || flavor == A64_FL_EXCEPTION_V2 || flavor == A64_FL_PAGEIN ||
+	    flavor == A64_FL_LIST || (flavor >= A64_FL_LIST_NEW && flavor <= A64_FL_LIST_10_15) ||
+	    count < (flavor == A64_FL_NEON ? A64_N_NEON : A64_N_THREAD)) {
 		return true;
 	}
 	struct ydk_a64_regs r;
@@ -6951,6 +7093,62 @@ ydk_syscall(x86_saved_state_t *state)
 	}
 	switch (cls) {
 	case SYSCALL_CLASS_UNIX:
+		if (ydk_ios_on()) {
+			uint32_t ios_sno = (uint32_t)(ss->rax & 0xffffffu);
+			static volatile int ios_dis_done = 0;
+			if (!__atomic_load_n(&ios_dis_done, __ATOMIC_ACQUIRE) &&
+			    (ios_sno == 5u || ios_sno == 398u || ios_sno == 463u || ios_sno == 464u)) {
+				extern int proc_pid(struct proc *p);
+				struct proc *cp = current_proc();
+				if (cp != NULL && proc_pid(cp) == 1) {
+					user_addr_t uaddr = (ios_sno == 463u || ios_sno == 464u) ? (user_addr_t)ss->rsi : (user_addr_t)ss->rdi;
+					char lbuf[96];
+					size_t ln = 0;
+					if (copyinstr(uaddr, lbuf, sizeof(lbuf), &ln) == 0 &&
+					    strncmp(lbuf, "/private/var/db/com.apple.xpc.launchd/", 38) == 0) {
+						extern void ydk_ios_seed_disabled(void);
+						kprintf("ydk_ios: launchd open %s\n", lbuf);
+						ydk_ios_seed_disabled();
+						__atomic_store_n(&ios_dis_done, 1, __ATOMIC_RELEASE);
+					}
+				}
+			}
+			if (ios_sno == 216u /* open_dprotected_np(path, flags, class, dpflags, mode) */) {
+				/* 非暗号化 APFS Data 上では open_dprotected_np が ENOTSUP (45) を返すため通常の open(path, flags, mode) に変換する */
+				static volatile int keybags_dir_ok = 0;
+				if ((ss->rsi & 0x200u) && !__atomic_load_n(&keybags_dir_ok, __ATOMIC_ACQUIRE)) {
+					char pbuf[64];
+					size_t pn = 0;
+					if (copyinstr(ss->rdi, pbuf, sizeof(pbuf), &pn) == 0 &&
+					    (strncmp(pbuf, "/private/var/keybags/", 21) == 0 ||
+					     strncmp(pbuf, "/private/var//keybags/", 22) == 0)) {
+						extern int ydk_kmkdir(const char *path);
+						extern void ydk_ios_seed_prefs(void);
+						int mk = ydk_kmkdir("/private/var/keybags");
+						if (mk == 0 || mk == 17 /* EEXIST */) {
+							ydk_ios_seed_prefs();
+							__atomic_store_n(&keybags_dir_ok, 1, __ATOMIC_RELEASE);
+						}
+					}
+				}
+				ss->rax = (2ull << 24) | 5u; /* SYS_open */
+				ss->rdx = ss->r8;            /* mode */
+			} else if (ios_sno == 435u /* pid_hibernate(pid): CONFIG_EMBEDDED 専用 syscall */) {
+				ss->rax = 0;
+				ss->isf.rflags &= ~(uint64_t)EFL_CF;
+				thread_exception_return();
+			} else if (ios_sno == 484u /* guarded_open_dprotected_np(path, guard, guardflags, flags, class, dpflags, mode) */) {
+				uint64_t mode = 0;
+				if (ss->isf.rsp != 0) {
+					(void)copyin((user_addr_t)(ss->isf.rsp + 8), &mode, sizeof(mode));
+				}
+				if (mode == 0 && (ss->r10 & 0x200u)) {
+					mode = 0644;
+				}
+				ss->rax = (2ull << 24) | 441u; /* SYS_guarded_open_np */
+				ss->r8 = mode;
+			}
+		}
 		if (ydk_align64k > 0 && (ss->rax & 0xffffffu) == 197u && ss->rdi == 0 && (ss->r10 & 0x1000u) &&
 		    !(ss->r10 & 0x10u) && ss->rsi >= 0x10000ull && ss->rsi <= 0x100000000ull) {
 			vm_map_t map = current_map();
@@ -7432,6 +7630,10 @@ took:
 			kprintf("ydk: pid %d invalid opcode at rip %#llx rsp %#llx rax %#llx rdi %#llx rbx %#llx\n", strace_pid(),
 			    (unsigned long long)ev->regs.rip, (unsigned long long)ev->regs.gpr[4], (unsigned long long)ev->regs.gpr[0],
 			    (unsigned long long)ev->regs.gpr[7], (unsigned long long)ev->regs.gpr[3]);
+			if (ydk_a64_self()) {
+				struct ydk_a64_regs ar;
+				a64_chain_log(strace_pid(), -1, current_thread(), &ar);
+			}
 			/*
 			 * libdispatch の DISPATCH_CLIENT_CRASH は ud2 の直前にメッセージ (asprintf した文字列) の番地を rbx に持つ
 			 * (12-09。iPad の SpringBoard の dispatch_assert_queue。todo の sbassert)。文字なら出す

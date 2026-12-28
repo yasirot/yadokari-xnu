@@ -25,7 +25,7 @@ enum {
 
 struct cfg {
 	wchar_t image[MAX_PATH];
-	int gpu, no_restart, real_amfi, real_sbx, cpus, mem, clipboard;
+	int gpu, no_restart, real_amfi, real_sbx, cpus, mem, clipboard, seamless;
 	int audio, mic; /* 音を鳴らす (既定は入)、ゲストにマイクを見せる (既定は切) */
 	int arm; /* 0: x86_64、1: アプリだけ ARM (@apps)、2: フル ARM64 (build\\play-a64) */
 	int preset; /* YDK_PRESET_* */
@@ -36,7 +36,7 @@ struct cfg {
 	wchar_t drives_hide[32], drives_write[32]; /* 見せない文字、書ける文字 */
 	/* 引数・詳細設定 (fb は ini にも保存) */
 	wchar_t nvram[MAX_PATH], logdir[MAX_PATH], fb[32], trap[16], extra_ba[1024];
-	int disk_ro, allow_parallel, perf, with_bs, nenv;
+	int fb_explicit, disk_ro, allow_parallel, perf, with_bs, nenv;
 	wchar_t env[32][512]; /* 名前=値 (値が空なら消す) */
 };
 

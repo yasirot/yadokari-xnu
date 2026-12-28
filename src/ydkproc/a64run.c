@@ -41,7 +41,7 @@
 #define FORK_M1 0x59444b4136344631ull
 #define FORK_M2 0x9e3779b97f4a7c15ull
 
-enum { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13 };
+enum { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15 };
 
 /* ゲストの構造 */
 struct g_uctx { /* struct __darwin_ucontext64 (どちらの CPU でも同じ) */
@@ -77,6 +77,7 @@ struct a64_thr {
 	volatile int busy;  /* 1: a64_run の外 (この中のフォルトでシグナルが来たら、途中で捨てずに pend に積む) */
 	int npend;
 	struct ydk_uregs pend[PEND_N];
+	int sig_direct;     /* 1: pend[0] は、変換したコードの途中のフォルトの答え (止められた所は cpu のまま) */
 	/* 積んだシグナルの ucontext と、XNU の作った mcontext の組 (sigreturn で指し直す)。longjmp で抜けた分は古い順に上書きする */
 	struct {
 		uint64_t uctx, mc, mcsize;
@@ -168,6 +169,9 @@ static void __attribute__((noreturn)) give_up(int idx, const char *why)
 		Sleep(INFINITE);
 }
 
+/* arm64 の PCB に FP (RBP)・LR (R14) が入っている目印 (ReportCrash の corpse 検査用。user_ydk.c と揃える) */
+#define A64_PCB_MAGIC 0x4136345f52454753ull
+
 /* main.c の VEH から: インタプリタの中で起きたフォルトを渡す前に、レジスタを arm64 の pc と sp にする */
 void ydk_a64_fill(int idx, struct ydk_uregs *r, const void *context)
 {
@@ -183,6 +187,10 @@ void ydk_a64_fill(int idx, struct ydk_uregs *r, const void *context)
 	memset(r, 0, sizeof *r);
 	r->rip = t->j.cpu.pc;
 	r->gpr[RSP] = t->j.cpu.sp;
+	r->gpr[RBP] = t->j.cpu.x[29];
+	r->gpr[R13] = t->j.cpu.sp;
+	r->gpr[R14] = t->j.cpu.x[30];
+	r->gpr[R15] = A64_PCB_MAGIC;
 	r->rflags = 0x202;
 	r->gsbase = gs;
 }
@@ -231,9 +239,38 @@ static void take_set(int idx)
 	struct a64_thr *t = thr[idx];
 	const struct ydk_uregs *r = &ydk_slot(idx)->regs;
 	InterlockedExchange((volatile LONG *)&ydk_slot(idx)->a64_set, 0);
-	t->npend = 0;
+	t->npend = t->sig_direct = 0;
 	if (r->rip != t->j.cpu.pc || r->gpr[RSP] != t->j.cpu.sp)
 		t->pend[t->npend++] = *r;
+}
+
+static int is_signal(const struct ydk_uregs *r);
+
+/*
+ * XNU が pc だけを動かしたか (sp は同じで、シグナルでもない)。objc_msgSend の仲間は、メソッドの cache を読む所を XNU に登録してある
+ * (task_restartable_ranges_register)。別のスレッドが古い cache を捨てる時、XNU はその中にいるスレッドの pc を「引き直し」の番地へ
+ * 動かす (thread_reset_pcs_ast)。書くのは rip だけなので、ほかのレジスタは今の cpu のまま続ける。前はフォルトの答えをシグナルと取り違え、
+ * signal_frame が x0〜x5 を 0 にして、無い ucontext (0x30) を読み、SpringBoard が objc_msgSendSuper2+120 で落ちた
+ */
+static int pc_only(const struct ydk_uregs *r, uint64_t pc, uint64_t sp)
+{
+	return r->rip != pc && r->gpr[RSP] == sp && !is_signal(r);
+}
+/* pc_only が起きたことを 1 プロセスに 1 回だけ残す */
+static void pc_note(const char *where, uint64_t from, uint64_t to)
+{
+	static volatile LONG n;
+	if (InterlockedIncrement(&n) > 1)
+		return;
+	fprintf(stderr, "ydkproc: arm64: XNU が pc を動かした (%s、%#llx → %#llx)\n", where, (unsigned long long)from, (unsigned long long)to);
+	fflush(stderr);
+}
+/* シグナルの前に pc_only も起きていれば、止められた所 (cpu) の pc を動かした後の番地にする。r0 は XNU に渡した rip。next - 2 (syscall のやり直し) は除く */
+static void sig_pc(struct a64_cpu *c, const struct ydk_uregs *r, uint64_t r0)
+{
+	const struct g_x86_mc *xm = (const struct g_x86_mc *)(uintptr_t)((const struct g_uctx *)(uintptr_t)r->gpr[R8])->mcontext;
+	if (xm->rip != r0 && xm->rsp == c->sp && !(xm->rip & 3))
+		c->pc = xm->rip;
 }
 
 /* main.c の host_wait から: フォルトの答えを見る。1: ホストの例外の所から続ける、0: シグナルを始める (ydk_a64_enter) */
@@ -253,8 +290,18 @@ int ydk_a64_resume(int idx)
 	uint64_t pc = t->npend ? t->pend[t->npend - 1].rip : t->j.cpu.pc, sp = t->npend ? t->pend[t->npend - 1].gpr[RSP] : t->j.cpu.sp;
 	if (r->rip == pc && r->gpr[RSP] == sp)
 		return 1;
+	if (pc_only(r, pc, sp)) { /* フォルトの間に pc を動かされた: 途中の命令は捨て、そこから走り直す (busy なら片付けを続ける) */
+		if (!t->busy)
+			pc_note("フォルト", pc, r->rip);
+		if (t->npend)
+			t->pend[t->npend - 1].rip = r->rip;
+		else
+			t->j.cpu.pc = r->rip;
+		return t->busy;
+	}
 	if (t->npend == PEND_N)
 		give_up(idx, "片付けの途中に来たシグナルが多すぎる");
+	t->sig_direct = !t->busy && !t->npend && is_signal(r);
 	t->pend[t->npend++] = *r;
 	return t->busy; /* busy なら片付けを終えてから (drain) */
 }
@@ -263,8 +310,16 @@ int ydk_a64_resume(int idx)
 static struct ydk_uregs trip(int idx, const struct ydk_uregs *r, uint32_t kind, uint32_t code)
 {
 	struct ydk_uslot *s = ydk_slot(idx);
+	struct a64_thr *t = thr[idx];
 	uint64_t gs = s->regs.gsbase;
 	s->regs = *r;
+	if (t) {
+		s->regs.gpr[RBP] = t->j.cpu.x[29];
+		if (s->regs.gpr[R13] == 0)
+			s->regs.gpr[R13] = t->j.cpu.sp;
+		s->regs.gpr[R14] = t->j.cpu.x[30];
+		s->regs.gpr[R15] = A64_PCB_MAGIC;
+	}
 	s->regs.gsbase = gs;
 	s->regs.rflags = 0x202;
 	s->kind = kind;
@@ -356,6 +411,10 @@ static void drain(int idx)
 		struct ydk_uregs r = t->pend[0];
 		/* 積んでいる間のフォルトも pend の最後の場所を XNU に見せるので、終わってから詰める */
 		struct a64_cpu *c = &t->j.cpu;
+		if (t->sig_direct) {
+			t->sig_direct = 0;
+			sig_pc(c, &r, c->pc);
+		}
 		if (t->npend == 1) {
 			t->npend = 0;
 			signal_frame(idx, &r);
@@ -391,6 +450,12 @@ static void start_state(struct a64_cpu *c, const struct ydk_uregs *r)
 	c->x[3] = r->gpr[RCX];
 	c->x[4] = r->gpr[R8];
 	c->x[5] = r->gpr[R9];
+	/*
+	 * x29 も XNU の答えから (rbp。作業スレッドでは thread_set_wq_state64 が 0 にする)。前の仕事の値を残すと、使い回した作業スレッドの
+	 * _pthread_wqthread が同じ番地にまた枠を作り、その枠が自分自身を指す。鎖をたどる側 (CoreSymbolication) は進んだかを見ないので、
+	 * iOS の ReportCrashService が永久に回った
+	 */
+	c->x[29] = r->gpr[RBP];
 	c->tpidrro_el0 = r->gsbase;
 	c->ex_size = 0;
 }
@@ -400,10 +465,17 @@ static int after(int idx, const struct ydk_uregs *r, uint64_t r0)
 {
 	if (r->rip == r0 && r->gpr[RSP] == thr[idx]->j.cpu.sp)
 		return 1;
-	if (is_signal(r))
+	struct a64_cpu *c = &thr[idx]->j.cpu;
+	if (is_signal(r)) {
+		sig_pc(c, r, r0);
 		signal_frame(idx, r);
-	else
-		start_state(&thr[idx]->j.cpu, r);
+	} else if (pc_only(r, r0, c->sp)) {
+		pc_note("停止", r0, r->rip);
+		c->pc = r->rip;
+		c->ex_size = 0;
+	} else {
+		start_state(c, r);
+	}
 	return 0;
 }
 
@@ -761,8 +833,8 @@ static int tb_enabled(void)
 	return tb_on;
 }
 
-/* 表 fx (番地の順) の nf 個を、番地に slide を足した所へ書く */
-static void tb_apply(int idx, struct a64_cpu *c, const struct tb_fix *fx, size_t nf, uint64_t slide)
+/* 表 fx (番地の順) の nf 個を、番地に slide を足した所へ書く。戻り値は書いた数 */
+static int tb_apply(int idx, struct a64_cpu *c, const struct tb_fix *fx, size_t nf, uint64_t slide)
 {
 	uint64_t task = 0, kr = 0;
 	LARGE_INTEGER q0, q1, qf;
@@ -783,9 +855,9 @@ static void tb_apply(int idx, struct a64_cpu *c, const struct tb_fix *fx, size_t
 		if (!hit)
 			continue;
 		if (!task && !own_trap(idx, c, 28, (const uint64_t[5]){0}, &task)) /* task_self_trap */
-			return;
+			return done;
 		if (!own_trap(idx, c, 14, (const uint64_t[5]){task, pg, 4096, 0, 0x10 | 2 | 1}, &kr)) /* mach_vm_protect: COPY | WRITE | READ */
-			return;
+			return done;
 		if (kr) {
 			fprintf(stderr, "ydkproc: arm64: %s の timebase を直せない (mach_vm_protect %#llx)\n", fx[k0].what, (unsigned long long)kr);
 			continue;
@@ -800,8 +872,10 @@ static void tb_apply(int idx, struct a64_cpu *c, const struct tb_fix *fx, size_t
 			done++;
 		}
 		if (!own_trap(idx, c, 14, (const uint64_t[5]){task, pg, 4096, 0, 1}, &kr)) /* 読みだけに戻す */
-			return;
-		a64_jit_inval(pg, 4096);
+			return done;
+		/* 表に足した後で .dmaot を作り直していなければ、このページはファイルに載っている。a64_jit_inval だとファイルを丸ごと使わなくなるので、ページだけ外す
+		 * (外したプロセスの ydkproc は使い回せない。作り直せば、載っていないので何も起きない) */
+		a64_jit_inval_code(pg, 4096);
 		pages++;
 	}
 	if (stat_on && pages) {
@@ -809,6 +883,7 @@ static void tb_apply(int idx, struct a64_cpu *c, const struct tb_fix *fx, size_t
 		QueryPerformanceFrequency(&qf);
 		fprintf(stderr, "a64tbfix: %d か所 (%d ページ) を直した、%.0f µs\n", done, pages, (double)(q1.QuadPart - q0.QuadPart) * 1e6 / (double)qf.QuadPart);
 	}
+	return done;
 }
 
 static void tb_fix(int idx, struct a64_cpu *c)
@@ -897,8 +972,14 @@ static int tb_mapped(int idx, struct a64_cpu *c, const uint64_t *x)
 		memcpy(lc, h + o, sizeof lc);
 		if (lc[0] == 0x1b) { /* LC_UUID */
 			for (k = 0; k < sizeof tb_files / sizeof *tb_files; k++)
-				if (tb_files[k].text == x[1] && !memcmp(tb_files[k].uuid, h + o + 8, 16))
-					return tb_apply(idx, c, tb_files[k].fx, tb_files[k].n, base), 1;
+				if (tb_files[k].text == x[1] && !memcmp(tb_files[k].uuid, h + o + 8, 16)) {
+					const int done = tb_apply(idx, c, tb_files[k].fx, tb_files[k].n, base);
+					if (tb_files[k].fx == tb_VirtualAudio_ios27) { /* 読むのは audiomxd だけ。当たらないと音が出ないので、いつも書く */
+						fprintf(stderr, "ydkproc: arm64: VirtualAudio を %d / %u か所直した\n", done, tb_files[k].n);
+						fflush(stderr);
+					}
+					return 1;
+				}
 			return 0;
 		}
 		if (lc[1] < 8)
@@ -1266,7 +1347,7 @@ static void __attribute__((noreturn, used)) a64_entry(int idx, int first)
 	if (first) {
 		const struct ydk_uregs r = ydk_slot(idx)->regs; /* 下のフォルトで枠は書き換わる */
 		InterlockedExchange((volatile LONG *)&ydk_slot(idx)->a64_set, 0);
-		t->npend = 0;
+		t->npend = t->sig_direct = 0;
 		t->nrec = 0;
 		t->j.ras_touched = 0; /* 枠再利用で新しい Windows スレッドの別スタックになった時、ガードページを確実に触り直す */
 		st_fault_at[idx] = 0;

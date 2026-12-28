@@ -2283,6 +2283,412 @@ hfs_kmkdir(const char *path, vfs_context_t ctx)
 	return err;
 }
 
+int ydk_kmkdir(const char *path);
+int
+ydk_kmkdir(const char *path)
+{
+	return hfs_kmkdir(path, vfs_context_current());
+}
+
+/* ydk_ios=1: 初回起動の DataMigration / PurpleBuddy (Setup) を通過するための設定 plist を書く */
+static int
+hfs_kwrite_plist(const char *path, const char *text, uid_t uid, gid_t gid, int overwrite, vfs_context_t ctx)
+{
+	vnode_t vp = NULLVP;
+	int flags = overwrite ? (O_CREAT | O_TRUNC | FWRITE) : (O_CREAT | O_EXCL | FWRITE);
+	int err = vnode_open(path, flags, 0644, 0, &vp, ctx);
+	if (err != 0) {
+		return err;
+	}
+	int len = (int)strlen(text);
+	int resid = 0;
+	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)text, len, 0, UIO_SYSSPACE, 0,
+	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+	if (err == 0) {
+		struct vnode_attr va;
+		VATTR_INIT(&va);
+		VATTR_SET(&va, va_uid, uid);
+		VATTR_SET(&va, va_gid, gid);
+		(void)vnode_setattr(vp, &va, ctx);
+	}
+	(void)vnode_close(vp, FWRITE, ctx);
+	return err;
+}
+
+static int
+hfs_kchmod_chown(const char *path, uid_t uid, gid_t gid, mode_t mode, vfs_context_t ctx)
+{
+	vnode_t vp = NULLVP;
+	int err = vnode_lookup(path, 0, &vp, ctx);
+	if (err != 0) {
+		return err;
+	}
+	struct vnode_attr va;
+	VATTR_INIT(&va);
+	VATTR_SET(&va, va_uid, uid);
+	VATTR_SET(&va, va_gid, gid);
+	VATTR_SET(&va, va_mode, mode);
+	err = vnode_setattr(vp, &va, ctx);
+	vnode_put(vp);
+	return err;
+}
+
+static int hfs_each_entry(vnode_t dvp, int (*fn)(const struct dirent *d, void *arg), void *arg, vfs_context_t ctx);
+
+static int
+hfs_ios_stage_chown_cb(const struct dirent *d, void *arg)
+{
+	vfs_context_t ctx = (vfs_context_t)arg;
+	char p[256];
+	int n = snprintf(p, sizeof(p), "/private/var/staged_system_apps/%.*s", (int)d->d_namlen, d->d_name);
+	if (n > 0 && n < (int)sizeof(p)) {
+		(void)hfs_kchmod_chown(p, 501, 501, 0775, ctx);
+	}
+	return 0;
+}
+
+static int
+hfs_kunlink(const char *path, vfs_context_t ctx)
+{
+	struct nameidata nd;
+	NDINIT(&nd, DELETE, OP_UNLINK, LOCKPARENT, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
+	int err = namei(&nd);
+	if (err != 0) {
+		return err;
+	}
+	vnode_t dvp = nd.ni_dvp, vp = nd.ni_vp;
+	if (vp != NULLVP) {
+		err = VNOP_REMOVE(dvp, vp, &nd.ni_cnd, 0, ctx);
+		vnode_put(vp);
+	} else {
+		err = ENOENT;
+	}
+	nameidone(&nd);
+	if (dvp != NULLVP) {
+		vnode_put(dvp);
+	}
+	return err;
+}
+
+/*
+ * MobileGestalt の cache に、画面が P3 だという古い答えが残っていれば消す (無ければ mobilegestalt_helper が作り直す)。
+ * cache は iOS の版だけで有効と見なされ、devtree.c の artwork-display-gamut を変えても作り直されない。中は binary plist で、
+ * 0x52 'P' '3' が 2 文字の文字列 "P3"。作り直した後の cache には無いので、消すのは 1 回だけ
+ */
+static void
+ydk_ios_drop_p3_gestalt(char *buf, int cap, vfs_context_t ctx)
+{
+	static const char path[] = "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache"
+	    "/Library/Caches/com.apple.MobileGestalt.plist";
+	vnode_t vp = NULLVP;
+	int resid = cap, p3 = 0;
+	if (vnode_open(path, FREAD, 0, 0, &vp, ctx) != 0) {
+		return;
+	}
+	int err = vn_rdwr(UIO_READ, vp, buf, cap, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+	(void)vnode_close(vp, FREAD, ctx);
+	for (int i = 0; err == 0 && i + 3 <= cap - resid; i++) {
+		if (buf[i] == 0x52 && buf[i + 1] == 'P' && buf[i + 2] == '3') {
+			p3 = 1;
+			break;
+		}
+	}
+	if (p3) {
+		err = hfs_kunlink(path, ctx);
+		kprintf("ydk_ios: MobileGestalt の cache (P3) を消した err=%d\n", err);
+	}
+}
+
+/*
+ * IconServices の cache に、全部透明の 28 pt @3x の画像が残っていれば、それと索引を消す (無ければ iconservicesagent がアイコンを作り直す)。
+ * CoreImage が使えず (tbfix.h の CIMetalDeviceIsSupported)、Settings の一部のアイコンが空のまま覚えられていた。ファイルの名前は中身の hash なので、
+ * この名前があれば空の画像がある。直した後は作られないので、消すのは 1 回だけ。ほかの画像は残す (同じ中身なら同じ名前に戻る)
+ */
+static void
+ydk_ios_drop_blank_icons(vfs_context_t ctx)
+{
+#define YDK_ICONS "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches" \
+	"/com.apple.IconsCache/481149F7-0FDC-3471-8D22-38C4484802E4/"
+	if (hfs_kunlink(YDK_ICONS "32DCA34A-26BB-3697-A2AB-2B0BB81EF21F.isdata", ctx) != 0) {
+		return;
+	}
+	int e1 = hfs_kunlink(YDK_ICONS "store.index", ctx);
+	int e2 = hfs_kunlink(YDK_ICONS "store-source-registry.map", ctx);
+	kprintf("ydk_ios: IconServices の cache (空のアイコン) を消した err=%d/%d\n", e1, e2);
+#undef YDK_ICONS
+}
+
+/*
+ * iOS の configd (InterfaceNamer) が自分から set と service を作るのは、Apple の仮想マシンの装置 (IOKit の道に /AppleVirtIONetwork/ がある) だけで、
+ * YdkEthernet の en0 は設定されず、DHCP も始まらない。ConfigureNewInterfaces が真なら、どの装置でも作る。もうあれば触らない
+ */
+static void
+ydk_ios_seed_net(vfs_context_t ctx)
+{
+	static const char net_plist[] =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\">\n<dict>\n"
+	    "\t<key>AllowNewInterfaces</key>\n\t<true/>\n"
+	    "\t<key>ConfigureNewInterfaces</key>\n\t<true/>\n"
+	    "</dict>\n</plist>\n";
+	int err = hfs_kwrite_plist("/private/var/preferences/SystemConfiguration/com.apple.InterfaceNamer.control.plist", net_plist, 0, 0, 0, ctx);
+	if (err != EEXIST) {
+		kprintf("ydk_ios: seed_net err=%d\n", err);
+	}
+}
+
+/*
+ * .ipa を入れるゲスト側のプログラム (tools/guest/ydkinstall) を、ホストの置き場 (--a64 のフォルダの ydk-ipa) から Data へ写す。置き場からは
+ * 実行できない (MNT_NOEXEC) ため。置き場に無ければ何もしない。写せたら ydk_ios_ipa_ready を立て、user_ydk.c の ydk_a64_dsc_path が
+ * launchd の起こす /usr/libexec/peakpowermanagerd (Mac の一部の機種だけのもの。iPhone ではいつもすぐ終わる) をこれに読み替える
+ */
+#define YDK_IPA_MAX (4 * 1024 * 1024)
+#define YDK_IPA_AGENT "/private/var/db/ydk/ydkinstalld" /* user_ydk.c と同じ */
+int ydk_ios_ipa_ready;
+static void
+ydk_ios_seed_ipa(vfs_context_t ctx)
+{
+	extern const char *ydk_a64_dsc_dir(void);
+	const char *dir = ydk_a64_dsc_dir();
+	char from[320];
+	vnode_t vp = NULLVP;
+	if (dir == NULL || snprintf(from, sizeof(from), "%s/ydk-ipa/ydkinstalld", dir) >= (int)sizeof(from) ||
+	    vnode_open(from, FREAD, 0, 0, &vp, ctx) != 0) {
+		return;
+	}
+	struct vnode_attr va;
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_data_size);
+	int err = vnode_getattr(vp, &va, ctx), resid = 0;
+	size_t len = err == 0 ? (size_t)va.va_data_size : 0;
+	uint8_t *buf = NULL;
+	if (err == 0 && (len == 0 || len > YDK_IPA_MAX || (buf = kalloc_data(len, Z_WAITOK)) == NULL)) {
+		err = EFBIG;
+	}
+	if (err == 0) {
+		err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)len, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+		err = err == 0 && resid != 0 ? EIO : err;
+	}
+	(void)vnode_close(vp, FREAD, ctx);
+	if (err == 0) {
+		/* 前の起動のものは消してから作る (同じ vnode に残った署名と中身が食い違わないように) */
+		(void)hfs_kmkdir("/private/var/db/ydk", ctx);
+		(void)hfs_kunlink(YDK_IPA_AGENT, ctx);
+		err = vnode_open(YDK_IPA_AGENT, O_CREAT | O_EXCL | FWRITE, 0755, 0, &vp, ctx);
+	}
+	if (err == 0) {
+		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)buf, (int)len, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+		err = err == 0 && resid != 0 ? EIO : err;
+		int e = vnode_close(vp, FWRITE, ctx);
+		err = err == 0 ? e : err;
+	}
+	if (err == 0) {
+		err = hfs_kchmod_chown(YDK_IPA_AGENT, 0, 0, 0755, ctx);
+	}
+	if (buf != NULL) {
+		kfree_data(buf, len);
+	}
+	kprintf("ydk_ios: ydkinstalld を写した (%zu バイト) err=%d\n", len, err);
+	if (err == 0) {
+		__atomic_store_n(&ydk_ios_ipa_ready, 1, __ATOMIC_RELEASE);
+	}
+}
+
+void ydk_ios_seed_disabled(void);
+void
+ydk_ios_seed_disabled(void)
+{
+	static volatile int dis_seeded;
+	if (__atomic_exchange_n(&dis_seeded, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	vfs_context_t ctx = vfs_context_current();
+	ydk_ios_drop_blank_icons(ctx);
+	ydk_ios_seed_net(ctx);
+	(void)hfs_kmkdir("/private/var/db", ctx);
+	(void)hfs_kmkdir("/private/var/db/com.apple.xpc.launchd", ctx);
+	ydk_ios_seed_ipa(ctx);
+	const char *dpath = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+
+	/* 既存の disabled.plist を読んで既存エントリを保持しつつ com.apple.bluetoothd=true を追加する */
+	char *buf = kalloc_data(16384, Z_WAITOK);
+	int existing_len = -1;
+	if (buf != NULL) {
+		ydk_ios_drop_p3_gestalt(buf, 16000, ctx);
+		vnode_t vp = NULLVP;
+		if (vnode_open(dpath, FREAD, 0, 0, &vp, ctx) == 0) {
+			int resid = 0;
+			if (vn_rdwr(UIO_READ, vp, buf, 16000, 0, UIO_SYSSPACE, 0,
+			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0) {
+				existing_len = 16000 - resid;
+				buf[existing_len] = 0;
+			}
+			(void)vnode_close(vp, FREAD, ctx);
+		}
+	}
+	static const char fresh_dis[] =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\">\n<dict>\n"
+	    "\t<key>com.apple.bluetoothd</key>\n\t<true/>\n"
+	    "\t<key>com.apple.aonsensed</key>\n\t<true/>\n"
+	    "\t<key>com.apple.wifip2pd</key>\n\t<true/>\n"
+	    "\t<key>com.apple.fairplayd.H2</key>\n\t<true/>\n"
+	    "\t<key>com.apple.driverkitd</key>\n\t<true/>\n"
+	    "\t<key>com.apple.cameracaptured</key>\n\t<true/>\n"
+	    "\t<key>com.apple.locationd</key>\n\t<true/>\n"
+	    "</dict>\n</plist>\n";
+	int err = 0;
+	if (existing_len <= 0 || buf == NULL) {
+		err = hfs_kwrite_plist(dpath, fresh_dis, 0, 0, 1, ctx);
+		kprintf("ydk_ios: seed_disabled fresh existing=%d err=%d\n", existing_len, err);
+	} else {
+		/* 既に com.apple.aonsensed が含まれているか確認 */
+		const char *needle = "com.apple.aonsensed";
+		size_t nlen = strlen(needle);
+		int found = 0;
+		for (int i = 0; i + (int)nlen <= existing_len; i++) {
+			if (memcmp(buf + i, needle, nlen) == 0) {
+				found = 1;
+				break;
+			}
+		}
+		if (found) {
+			kprintf("ydk_ios: seed_disabled already present len=%d\n", existing_len);
+		} else {
+			err = hfs_kwrite_plist(dpath, fresh_dis, 0, 0, 1, ctx);
+			kprintf("ydk_ios: seed_disabled updated old_len=%d err=%d\n", existing_len, err);
+		}
+	}
+	if (buf != NULL) {
+		kfree_data(buf, 16384);
+	}
+}
+
+void ydk_ios_seed_prefs(void);
+void
+ydk_ios_seed_prefs(void)
+{
+	static volatile int seeded;
+	if (__atomic_exchange_n(&seeded, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	ydk_ios_seed_disabled();
+	vfs_context_t ctx = vfs_context_current();
+	(void)hfs_kmkdir("/private/var/mobile", ctx);
+	(void)hfs_kmkdir("/private/var/mobile/Library", ctx);
+	(void)hfs_kmkdir("/private/var/mobile/Library/Preferences", ctx);
+
+	int eu = hfs_kunlink("/private/var/datamigrator/migrate", ctx);
+
+	static const char dm_plist[] =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\">\n<dict>\n"
+	    "\t<key>LastBuildVersion</key>\n\t<string>24C101</string>\n"
+	    "\t<key>LastSystemVersion</key>\n\t<string>24C101</string>\n"
+	    "\t<key>buildVersion</key>\n\t<string>24C101</string>\n"
+	    "\t<key>previousBuildVersion</key>\n\t<string>24C101</string>\n"
+	    "</dict>\n</plist>\n";
+
+	/* com.apple.datamigrator は com.apple.migration.plist の LastSystemVersion をビルド番号 (24C101) と比較する */
+	static const char mig_plist[] =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\">\n<dict>\n"
+	    "\t<key>LastSystemVersion</key>\n\t<string>24C101</string>\n"
+	    "\t<key>LastBuildVersion</key>\n\t<string>24C101</string>\n"
+	    "\t<key>DMUserDataDisposition</key>\n\t<dict>\n"
+	    "\t\t<key>EraseIsRapidReturnToService</key>\n\t\t<false/>\n"
+	    "\t\t<key>SyntheticDidUpgrade</key>\n\t\t<false/>\n"
+	    "\t\t<key>buildVersion</key>\n\t\t<string>24C101</string>\n"
+	    "\t</dict>\n"
+	    "\t<key>DMLastMigrationResults</key>\n\t<dict>\n"
+	    "\t\t<key>buildVersion</key>\n\t\t<string>24C101</string>\n"
+	    "\t\t<key>success</key>\n\t\t<true/>\n"
+	    "\t</dict>\n"
+	    "</dict>\n</plist>\n";
+
+	static const char pb_plist[] =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\">\n<dict>\n"
+	    "\t<key>ForceNoBuddy</key>\n\t<true/>\n"
+	    "\t<key>SetupDone</key>\n\t<true/>\n"
+	    "\t<key>SetupFinishedAllSteps</key>\n\t<true/>\n"
+	    "\t<key>SetupLastExit</key>\n\t<date>2026-12-27T00:00:00Z</date>\n"
+	    "\t<key>SetupState</key>\n\t<string>Finished</string>\n"
+	    "\t<key>SetupVersion</key>\n\t<integer>9999</integer>\n"
+	    "</dict>\n</plist>\n";
+
+	static const char dark_plist[] =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\">\n<dict>\n"
+	    "\t<key>-ActivationExpired</key>\n\t<false/>\n"
+	    "\t<key>-ActivationState</key>\n\t<string>Activated</string>\n"
+	    "\t<key>-BrickState</key>\n\t<false/>\n"
+	    "\t<key>-BuildVersion</key>\n\t<string>24C101</string>\n"
+	    "\t<key>-DataMigrationCompleted</key>\n\t<true/>\n"
+	    "\t<key>-FactoryDCRTMigrationCompleted</key>\n\t<true/>\n"
+	    "\t<key>-FactorySDCRTMigrationCompleted</key>\n\t<true/>\n"
+	    "\t<key>-MFIFactoryCertificatesMigrationCompleted</key>\n\t<true/>\n"
+	    "\t<key>-PreDawnDataMigrationCompleted</key>\n\t<true/>\n"
+	    "\t<key>-PreSydroDataMigrationCompleted</key>\n\t<true/>\n"
+	    "\t<key>-ProductVersion</key>\n\t<string>27.3.1</string>\n"
+	    "\t<key>-UIKLegacyMigrationCompleted</key>\n\t<true/>\n"
+	    "\t<key>-uuidString</key>\n\t<string>92CC0F03-BCEE-4490-B2F9-B60141BF0831</string>\n"
+	    "</dict>\n</plist>\n";
+
+	static const char sb_plist[] =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\">\n<dict>\n"
+	    "\t<key>SBDontLockEver</key>\n\t<true/>\n"
+	    "\t<key>SBDontDimOrLockOnAC</key>\n\t<true/>\n"
+	    "\t<key>SBDontLockAfterCrash</key>\n\t<true/>\n"
+	    "\t<key>SBDisableIdleSleep</key>\n\t<true/>\n"
+	    "\t<key>SBAllowScreenLongevityAutoDim</key>\n\t<false/>\n"
+	    "\t<key>SBLastSystemVersion</key>\n\t<string>24C101</string>\n"
+	    "\t<key>SBFWebClipUtilitiesLastSanitizedBuildVersionUserDefaultsKey</key>\n\t<string>24C101</string>\n"
+	    "\t<key>SBRecentLocale</key>\n\t<string>en-US</string>\n"
+	    "</dict>\n</plist>\n";
+
+	static const char bb_plist[] =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\">\n<dict>\n"
+	    "\t<key>SupportExternalTouchscreen</key>\n\t<true/>\n"
+	    "</dict>\n</plist>\n";
+
+	int ios_migrate = 0;
+	(void)PE_parse_boot_argn("ydk_ios_migrate", &ios_migrate, sizeof(ios_migrate));
+	int e1 = 0, e2 = 0;
+	if (ios_migrate) {
+		e1 = hfs_kunlink("/private/var/mobile/Library/Preferences/com.apple.DataMigration.plist", ctx);
+		e2 = hfs_kunlink("/private/var/mobile/Library/Preferences/com.apple.migration.plist", ctx);
+		(void)hfs_kunlink("/private/var/installd/Library/MobileInstallation/LastBuildInfo.plist", ctx);
+		(void)hfs_kunlink("/private/var/installd/Library/MobileInstallation/MigrationInfo.plist", ctx);
+		int ec = hfs_kchmod_chown("/private/var/staged_system_apps", 501, 501, 0777, ctx);
+		vnode_t svp = NULLVP;
+		if (vnode_lookup("/private/var/staged_system_apps", 0, &svp, ctx) == 0) {
+			(void)hfs_each_entry(svp, hfs_ios_stage_chown_cb, ctx, ctx);
+			vnode_put(svp);
+		}
+		kprintf("ydk_ios: staged_system_apps chown(501:501) err=%d\n", ec);
+	} else {
+		e1 = hfs_kwrite_plist("/private/var/mobile/Library/Preferences/com.apple.DataMigration.plist", dm_plist, 501, 501, 1, ctx);
+		e2 = hfs_kwrite_plist("/private/var/mobile/Library/Preferences/com.apple.migration.plist", mig_plist, 501, 501, 1, ctx);
+	}
+	int e3 = hfs_kwrite_plist("/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist", pb_plist, 501, 501, 1, ctx);
+	int e4 = hfs_kwrite_plist("/private/var/mobile/Library/Preferences/com.apple.purplebuddy.notbackedup.plist", pb_plist, 501, 501, 1, ctx);
+	int e5 = hfs_kwrite_plist("/private/var/containers/Data/System/159C116B-54E8-4850-B3AD-7CF7619C3275/Library/internal/data_ark.plist", dark_plist, 0, 0, 1, ctx);
+	int e6 = hfs_kwrite_plist("/private/var/mobile/Library/Preferences/com.apple.springboard.plist", sb_plist, 501, 501, 1, ctx);
+	int e7 = hfs_kwrite_plist("/private/var/mobile/Library/Preferences/com.apple.backboardd.plist", bb_plist, 501, 501, 1, ctx);
+	kprintf("ydk_ios: seed_prefs migrate=%d sentinel_rm=%d DataMigration=%d migration=%d purplebuddy=%d/%d data_ark=%d springboard=%d backboardd=%d\n", ios_migrate, eu, e1, e2, e3, e4, e5, e6, e7);
+}
+
 /*
  * フォルダの項目を読み、「.」「..」のほかの名前ごとに fn を呼ぶ (fn が 0 でないものを返したら止めてそれを返す)。
  * 読めなければ -1

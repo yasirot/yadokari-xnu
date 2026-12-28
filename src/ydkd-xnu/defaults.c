@@ -72,6 +72,16 @@ static int plain(void)
 
 void defaults_env(void)
 {
+	/* YDK_SEAMLESS=1: Reims はヘッドレスで動かし、GPU フレームバッファから個別ウィンドウを切り出す */
+	const char *sm = getenv("YDK_SEAMLESS");
+	if (sm && *sm == '1') {
+		SetEnvironmentVariableA("YDK_GPU_WINDOW", "0");
+		_putenv_s("YDK_GPU_WINDOW", "0");
+		SetEnvironmentVariableA("YDK_HOST_CURSOR", "1");
+		_putenv_s("YDK_HOST_CURSOR", "1");
+		SetEnvironmentVariableA("YDK_GPU_HIRES", "1");
+		_putenv_s("YDK_GPU_HIRES", "1");
+	}
 	if (plain())
 		return;
 	for (size_t i = 0; i < sizeof env_def / sizeof env_def[0]; i++) {

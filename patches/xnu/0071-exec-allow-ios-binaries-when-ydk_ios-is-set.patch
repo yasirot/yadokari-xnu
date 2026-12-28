@@ -1,0 +1,53 @@
+From: yasirot <none@none.com>
+Subject: [PATCH 0071] exec: allow PLATFORM_IOS binaries when ydk_ios=1
+
+In a macOS (XNU_TARGET_OS_OSX) RELEASE build, process_signature() rejects any
+PLATFORM_IOS binary with EXEC_EXIT_REASON_WRONG_PLATFORM unless posix_spawn
+explicitly passed psa_platform == PLATFORM_IOS. When running native iOS
+userland binaries directly on yadokari-xnu (boot-args ydk_a64=1 ydk_ios=1),
+both execve() and normal posix_spawn() must be allowed to run PLATFORM_IOS
+executables unmodified.
+
+Gated behind YDK_XNU_USER and ydk_ios_on() (ydk_a64=1 ydk_ios=1), so macOS
+and builds without YDK_XNU_USER are completely unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+This patch contains Modifications of Original Code (xnu-12377.121.6) and is
+subject to the Apple Public Source License Version 2.0 (LICENSES/APSL-2.0.txt
+in this repository). Changed by the yadokari-xnu authors. The changed files
+are the ones in the diff below. Date of change: 2026-12-26.
+
+Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights Reserved.
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8708,7 +8708,13 @@
+ 
+ #if XNU_TARGET_OS_OSX
+ 	/* Check for platform passed in spawn attr if iOS binary is being spawned */
++#if defined(YDK_XNU_USER)
++	/* yadokari-xnu (patch 0071): allow native PLATFORM_IOS binaries when ydk_ios=1 */
++	extern bool ydk_ios_on(void);
++	if (proc_platform(p) == PLATFORM_IOS && !ydk_ios_on()) {
++#else
+ 	if (proc_platform(p) == PLATFORM_IOS) {
++#endif
+ 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
+ 		if (psa == NULL || psa->psa_platform == 0) {
+ 			boolean_t no_sandbox_entitled = FALSE;

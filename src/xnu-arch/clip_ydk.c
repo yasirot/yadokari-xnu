@@ -113,6 +113,67 @@ sysctl_ydk_run SYSCTL_HANDLER_ARGS
 	return error;
 }
 
+/*
+ * シームレスモード用 (clip_call op 3 / op 4):
+ * - kern.ydk_seamless_wins (書くだけ): ゲストの ydkclip が CGWindowList のスナップショット (struct ydk_seamless_snap) を送る
+ * - kern.ydk_seamless_cmd (読むだけ): ホストからの操作要求 (ACTIVATE/CLOSE/OPEN 等) を 1 件取る。シームレス無効時は EIO
+ */
+#define YDK_SEAMLESS_SNAP_MAX 16384
+#define YDK_SEAMLESS_CMD_MAX  256
+
+static int
+sysctl_ydk_seamless_wins SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (req->newptr == USER_ADDR_NULL) {
+		return EPERM;
+	}
+	size_t len = req->newlen;
+	if (len == 0 || len > YDK_SEAMLESS_SNAP_MAX) {
+		return EINVAL;
+	}
+	char *buf = kalloc_data(len, Z_WAITOK);
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	int error = SYSCTL_IN(req, buf, len);
+	if (error == 0 && ydk_host->clip_call(3, buf, len, NULL) < 0) {
+		error = EIO;
+	}
+	kfree_data(buf, len);
+	return error;
+}
+
+static int
+sysctl_ydk_seamless_cmd SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, NULL, YDK_SEAMLESS_CMD_MAX + 1);
+	}
+	if (req->oldlen < YDK_SEAMLESS_CMD_MAX + 1) {
+		return ENOMEM;
+	}
+	char *buf = kalloc_data(YDK_SEAMLESS_CMD_MAX + 1, Z_WAITOK | Z_ZERO);
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	uint64_t need = 0;
+	int64_t r = ydk_host->clip_call(4, buf, YDK_SEAMLESS_CMD_MAX + 1, &need);
+	int error;
+	if (r < 0) {
+		error = EIO;
+	} else {
+		buf[YDK_SEAMLESS_CMD_MAX] = 0;
+		error = SYSCTL_OUT(req, buf, strnlen(buf, YDK_SEAMLESS_CMD_MAX) + 1);
+	}
+	kfree_data(buf, YDK_SEAMLESS_CMD_MAX + 1);
+	return error;
+}
+
 SYSCTL_PROC(_kern, OID_AUTO, ydk_clip_seq, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_NOAUTO, 0, 0,
     sysctl_ydk_clip_seq, "Q", "yadokari-xnu: host clipboard sequence");
 SYSCTL_PROC(_kern, OID_AUTO, ydk_clip_text,
@@ -120,6 +181,12 @@ SYSCTL_PROC(_kern, OID_AUTO, ydk_clip_text,
     sysctl_ydk_clip_text, "A", "yadokari-xnu: host clipboard text");
 SYSCTL_PROC(_kern, OID_AUTO, ydk_run, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_NOAUTO, 0, 0,
     sysctl_ydk_run, "A", "yadokari-xnu: command the host asked to start");
+SYSCTL_PROC(_kern, OID_AUTO, ydk_seamless_wins,
+    CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_NOAUTO, 0, 0,
+    sysctl_ydk_seamless_wins, "S", "yadokari-xnu: guest seamless window list");
+SYSCTL_PROC(_kern, OID_AUTO, ydk_seamless_cmd,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_NOAUTO, 0, 0,
+    sysctl_ydk_seamless_cmd, "A", "yadokari-xnu: host seamless command");
 
 static void
 ydk_clip_sysctl_init(void)
@@ -130,7 +197,9 @@ ydk_clip_sysctl_init(void)
 	sysctl_register_oid_early(&sysctl__kern_ydk_clip_seq);
 	sysctl_register_oid_early(&sysctl__kern_ydk_clip_text);
 	sysctl_register_oid_early(&sysctl__kern_ydk_run);
-	kprintf("ydk: クリップボード: kern.ydk_clip_seq、kern.ydk_clip_text と kern.ydk_run を置いた\n");
+	sysctl_register_oid_early(&sysctl__kern_ydk_seamless_wins);
+	sysctl_register_oid_early(&sysctl__kern_ydk_seamless_cmd);
+	kprintf("ydk: クリップボード: kern.ydk_clip_seq、kern.ydk_clip_text、kern.ydk_run、kern.ydk_seamless_* を置いた\n");
 }
 /* NOAUTO の sysctl は SYSCTL の段の MIDDLE で登録する決まり (macf_ydk.c と同じ) */
 STARTUP(SYSCTL, STARTUP_RANK_MIDDLE, ydk_clip_sysctl_init);
